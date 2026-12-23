@@ -494,7 +494,16 @@ pub struct AuthStore {
     /// a stale error kept login at 503 forever after the operator
     /// had already fixed it.
     load_error: std::sync::Mutex<Option<String>>,
-    write_blocked: bool,
+    /// Revisable by a restore reload / external reset adoption:
+    /// a boot-time persist failure must not block password
+    /// changes forever after the document is repaired.
+    write_blocked: std::sync::Mutex<bool>,
+    /// Retained `OMNIROUTE_ADMIN_PASSWORD` pin: boot re-pins on
+    /// every restart, so a restore reload must re-pin too —
+    /// otherwise a complete restore deleting (or replacing) the
+    /// auth record downgrades login to CHANGEME / the restored
+    /// password until the next restart (Eli BLOCK6 B1).
+    admin_password_env: Option<String>,
     read_only: bool,
     /// Concurrent PBKDF2 verifications admitted; excess gets 429 instead
     /// of saturating every async worker.
@@ -594,6 +603,7 @@ impl AuthStore {
         }
         let env_password = admin_password_env.filter(|p| !p.is_empty());
         let mut using_default = false;
+        let admin_password_env = env_password.clone();
         // Change-gated: an unchanged env password reuses the stored
         // record instead of a fresh salt + rewrite on every boot.
         // (Verification costs the same PBKDF2 run as hashing; the
@@ -726,7 +736,8 @@ impl AuthStore {
             login_lockout: std::sync::Mutex::new(LoginLockout::default()),
             reconfirm_failures: std::sync::Mutex::new((0, 0)),
             load_error: std::sync::Mutex::new(load_error),
-            write_blocked,
+            write_blocked: std::sync::Mutex::new(write_blocked),
+            admin_password_env,
             read_only,
             verify_in_flight: std::sync::atomic::AtomicUsize::new(0),
             normalized_cache: std::sync::Mutex::new(None),
@@ -739,6 +750,14 @@ impl AuthStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn write_blocked(&self) -> bool {
+        *self.write_blocked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_write_blocked(&self, blocked: bool) {
+        *self.write_blocked.lock().unwrap_or_else(|e| e.into_inner()) = blocked;
     }
 
     /// Current password-record generation. Capture BEFORE checking
@@ -772,7 +791,7 @@ impl AuthStore {
                         && cache.kdf_iterations == fresh.kdf_iterations
                 }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.read_only || self.write_blocked
+                self.read_only || self.write_blocked()
             }
             Err(_) => false,
         }
@@ -943,8 +962,13 @@ impl AuthStore {
                         if !rec.is_redacted_placeholder() {
                             // Recovery landed on disk: login is no
                             // longer locked, so the boot-time 503
-                            // must stop.
+                            // must stop, and a stale boot-time
+                            // write block must not outlive the
+                            // repaired document.
                             self.clear_load_error();
+                            if !self.read_only {
+                                self.set_write_blocked(false);
+                            }
                         }
                         *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
                         return rec;
@@ -965,26 +989,34 @@ impl AuthStore {
     }
 
     /// Reload the password record after a backup restore / sqlite
-    /// import, mirroring boot semantics for every on-disk state:
+    /// import, mirroring boot semantics for every on-disk state,
+    /// including the `OMNIROUTE_ADMIN_PASSWORD` pin (Eli BLOCK6
+    /// B1): the pin wins over a restored, absent, corrupt, or
+    /// placeholder record immediately, exactly as boot re-pins —
+    /// never a CHANGEME/restored-password downgrade until restart.
     ///
-    /// - present + valid: adopted (sessions minted under a
-    ///   different record evicted by `current_record`); the stamp
-    ///   cache is cleared first so a restored file that happens
-    ///   to share mtime+len with its predecessor is still read.
-    /// - absent (a complete restore deleted the document): the
-    ///   old password and its sessions must not stay live until
-    ///   restart — login falls back to the loopback-only
+    /// - present + valid, no pin: adopted (sessions minted under
+    ///   a different record evicted by `current_record`); the
+    ///   stamp cache is cleared first so a restored file that
+    ///   happens to share mtime+len with its predecessor is
+    ///   still read. A valid adoption also clears a stale
+    ///   boot-time write_blocked.
+    /// - absent, no pin (a complete restore deleted the
+    ///   document): login falls back to the loopback-only
     ///   CHANGEME default exactly as a fresh boot would, or
     ///   stays locked when a quarantined corrupt record sits
     ///   beside the missing file (boot's fail-closed rule). The
-    ///   fallback record is persisted, as boot persists it.
-    /// - present + invalid / unreadable: locked with a load
-    ///   error, never the stale cached record.
+    ///   fallback record is persisted, as boot persists it; if
+    ///   that persist fails, login locks with a load error
+    ///   instead of running an unpersisted CHANGEME warn-only.
+    /// - present + invalid / unreadable, no pin: locked with a
+    ///   load error, never the stale cached record.
     pub fn reload_after_restore(&self) {
         let Some(dir) = &self.record_data_dir else {
             return;
         };
         let path = dir.join("dashboard-auth.json");
+        let pin = self.admin_password_env.clone();
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 match serde_json::from_str::<DashboardAuth>(&text)
@@ -992,29 +1024,70 @@ impl AuthStore {
                     .and_then(|rec| rec.validate().map(|()| rec))
                 {
                     Ok(rec) => {
+                        if let Some(pin) = &pin {
+                            if rec.verify_password(pin) && !rec.needs_kdf_upgrade() {
+                                // Already the pinned record: adopt
+                                // as usual (no generation move when
+                                // unchanged, so sessions/vault stay).
+                                *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    None;
+                                let _ = self.current_record();
+                                self.clear_load_error();
+                                if !self.read_only {
+                                    self.set_write_blocked(false);
+                                }
+                            } else {
+                                self.adopt_restored_record(hashed(pin), None, true);
+                            }
+                            return;
+                        }
                         *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) =
                             None;
                         let _ = self.current_record();
-                        if !rec.is_redacted_placeholder() {
+                        if rec.is_redacted_placeholder() {
+                            *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(
+                                    "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set"
+                                        .to_string(),
+                                );
+                        } else {
                             self.clear_load_error();
+                        }
+                        if !self.read_only {
+                            self.set_write_blocked(false);
                         }
                     }
                     Err(e) => {
                         // Quarantine the corrupt bytes first, as
                         // boot does; only a freed path may receive
-                        // the locked replacement record.
+                        // the replacement record.
                         let persist = !self.read_only
                             && crate::quarantine_corrupt_file(&path).is_ok();
-                        self.adopt_locked_record(
-                            format!(
-                                "dashboard-auth.json is corrupt ({e}); dashboard login is locked until `omniroute reset-password`"
-                            ),
-                            persist,
-                        );
+                        if !persist && !self.read_only {
+                            self.set_write_blocked(true);
+                        }
+                        if let Some(pin) = &pin {
+                            // Boot: env password is a working
+                            // credential, login is not locked.
+                            self.adopt_restored_record(hashed(pin), None, persist);
+                        } else {
+                            self.adopt_locked_record(
+                                format!(
+                                    "dashboard-auth.json is corrupt ({e}); dashboard login is locked until `omniroute reset-password`"
+                                ),
+                                persist,
+                            );
+                        }
                     }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(pin) = &pin {
+                    // Pin beats both the CHANGEME fallback and
+                    // the quarantine-marker lock, as at boot.
+                    self.adopt_restored_record(hashed(pin), None, true);
+                    return;
+                }
                 let quarantined = std::fs::read_dir(dir)
                     .map(|entries| {
                         entries.flatten().any(|entry| {
@@ -1037,12 +1110,24 @@ impl AuthStore {
                     self.adopt_restored_record(hashed(CHANGEME), None, true);
                 }
             }
-            Err(e) => self.adopt_locked_record(
-                format!(
-                    "dashboard-auth.json cannot be read ({e}); dashboard login is locked until `omniroute reset-password` (or OMNIROUTE_ADMIN_PASSWORD is set)"
-                ),
-                false,
-            ),
+            Err(e) => {
+                if let Some(pin) = &pin {
+                    let persist = !self.read_only
+                        && crate::quarantine_corrupt_file(&path).is_ok();
+                    if !persist && !self.read_only {
+                        self.set_write_blocked(true);
+                    }
+                    self.adopt_restored_record(hashed(pin), None, persist);
+                } else {
+                    self.set_write_blocked(true);
+                    self.adopt_locked_record(
+                        format!(
+                            "dashboard-auth.json cannot be read ({e}); dashboard login is locked until `omniroute reset-password` (or OMNIROUTE_ADMIN_PASSWORD is set)"
+                        ),
+                        false,
+                    );
+                }
+            }
         }
     }
 
@@ -1062,13 +1147,34 @@ impl AuthStore {
         let Some(dir) = &self.record_data_dir else {
             return;
         };
-        if persist && !self.read_only && !self.write_blocked {
-            if let Err(e) = crate::write_secret_file(
+        let mut load_error = load_error;
+        if persist && !self.read_only {
+            // Attempt even when a stale boot verdict says
+            // write-blocked: the caller only asks to persist
+            // onto a path the restore/quarantine freed, and a
+            // successful write is exactly what clears the block.
+            match crate::write_secret_file(
                 &dir.join("dashboard-auth.json"),
                 &serde_json::to_string_pretty(&record).unwrap_or_default(),
             ) {
-                tracing::warn!(error = %e,
-                    "failed to persist dashboard auth record after restore reload");
+                Ok(()) => self.set_write_blocked(false),
+                Err(e) => {
+                    self.set_write_blocked(true);
+                    tracing::error!(error = %e,
+                        "failed to persist dashboard auth record after restore reload");
+                    eprintln!(
+                        "[DASHBOARD] ERROR: failed to persist dashboard auth record after restore: {e}"
+                    );
+                    if record.is_default() && load_error.is_none() {
+                        // Never run an unpersisted CHANGEME
+                        // fallback warn-only: login locks with a
+                        // named error until the record can land
+                        // (reload again, reset-password, or pin).
+                        load_error = Some(format!(
+                            "dashboard-auth.json is absent and the CHANGEME fallback record could not be persisted ({e}); dashboard login is locked until the data directory is writable and the gateway restarts, or `omniroute reset-password` is run"
+                        ));
+                    }
+                }
             }
         }
         {
@@ -1106,7 +1212,16 @@ impl AuthStore {
         if !rec.verify_password(password) {
             return false;
         }
-        if rec.needs_kdf_upgrade() && !self.read_only && !self.write_blocked {
+        // Restore writer gate (Eli BLOCK6 B2): an upgrade write
+        // landing between a restore's snapshot/file-write and
+        // its reload would be overwritten by (or resurrect over)
+        // the restored record. Skip it while a restore is gated;
+        // the next login after the restore upgrades instead.
+        if rec.needs_kdf_upgrade()
+            && !self.read_only
+            && !self.write_blocked()
+            && !crate::server::backup::restore_writer_gate_held()
+        {
             let upgraded = hashed(password);
             // Hold the record lock across disk+cache update: otherwise a
             // concurrent current_record() sees disk != cache, treats our
@@ -1170,6 +1285,15 @@ impl AuthStore {
         expected_generation: u64,
     ) -> Result<bool, ChangePasswordError> {
         let rec = hashed(new_password);
+        // Restore writer gate (Eli BLOCK6 B2): a rotation landing
+        // between a restore's pre-restore snapshot and its reload
+        // would be silently overwritten by the restored record
+        // (or resurrect over it). Block until the gated section
+        // finishes; the generation recheck below then refuses a
+        // proof captured before the restore moved the record.
+        // Hashing happens before the gate so PBKDF2 does not hold
+        // up a restore queued behind this change.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         // sessions_io first, then the record lock: the established
         // order (persist_sessions_locked takes record read under
         // sessions_io), and it makes keeper check + publish +
@@ -1194,7 +1318,7 @@ impl AuthStore {
         // Persist first, publish second: a failed write must be a
         // failed change (old password still works), never a false
         // success that a restart silently reverts.
-        if self.write_blocked || self.read_only {
+        if self.write_blocked() || self.read_only {
             return Err(ChangePasswordError::Persist(
                 "auth store is write-blocked/read-only; password not changed".into(),
             ));
@@ -1742,8 +1866,7 @@ pub struct ApiKeyStore {
     /// configured: disabling/revoking every key must not reopen it, and
     /// a corrupt file counts as configured (fail closed).
     ever_configured: std::sync::atomic::AtomicBool,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
     read_only: bool,
     /// In-flight spend reservations per key id (USD). Admission reserves
     /// the estimated maximum so a concurrent burst cannot all pass a cap
@@ -2034,8 +2157,7 @@ impl ApiKeyStore {
             last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
             last_spend_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
             ever_configured: std::sync::atomic::AtomicBool::new(ever_configured),
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
             read_only,
             spend_reservations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             rotate_in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2048,8 +2170,8 @@ impl ApiKeyStore {
             || !self.list().is_empty()
     }
 
-    pub fn load_error(&self) -> Option<&str> {
-        self.load_error.as_deref()
+    pub fn load_error(&self) -> Option<String> {
+        self.health.load_error()
     }
 
     /// Reload from disk after a backup restore, so restored keys are
@@ -2069,7 +2191,8 @@ impl ApiKeyStore {
             .persisted_generation = generation;
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
-                if let Ok(mut keys) = serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
+                match serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
+                    Ok(mut keys) => {
                     for entry in keys.iter_mut() {
                         entry.allowed_providers =
                             normalize_allowed_providers(entry.allowed_providers.clone());
@@ -2113,6 +2236,13 @@ impl ApiKeyStore {
                             .store(marker, std::sync::atomic::Ordering::SeqCst);
                     }
                     *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
+                    if !self.read_only {
+                        self.health.clear_after_reload();
+                    }
+                    }
+                    Err(e) => self.health.block_after_reload(format!(
+                        "api-keys.json is corrupt ({e}); writes blocked"
+                    )),
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2124,8 +2254,13 @@ impl ApiKeyStore {
                     .unwrap_or(false);
                 self.ever_configured
                     .store(marker, std::sync::atomic::Ordering::SeqCst);
+                if !self.read_only {
+                    self.health.clear_after_reload();
+                }
             }
-            Err(_) => {}
+            Err(e) => self.health.block_after_reload(format!(
+                "api-keys.json cannot be read ({e}); writes blocked"
+            )),
         }
     }
 
@@ -2184,14 +2319,17 @@ impl ApiKeyStore {
         &self,
         apply: impl FnOnce(&mut Vec<ApiKeyEntry>) -> Option<T>,
     ) -> Result<Option<T>, String> {
-        if self.write_blocked || self.read_only {
+        if self.read_only {
             return Err(format!(
                 "persist blocked: {}",
-                self.load_error
-                    .clone()
+                self.health
+                    .load_error()
                     .unwrap_or_else(|| "api key store is read-only".to_string())
             ));
         }
+        self.health
+            .check_persist("api key store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
         // Writer gate across mutate+persist: a credential change
         // racing a restore + reload must apply to the restored
         // keys, never persist a pre-restore snapshot over them.
@@ -2224,7 +2362,7 @@ impl ApiKeyStore {
 
     /// Persist pending `touch` counters now (shutdown / tests).
     pub fn flush(&self) -> Result<(), String> {
-        if self.write_blocked || self.read_only {
+        if self.health.write_blocked() || self.read_only {
             return Ok(());
         }
         let _writer_gate = crate::server::backup::restore_writer_gate();
@@ -3116,7 +3254,8 @@ mod auth_tests {
         // password + sessions die immediately, CHANGEME fallback
         // is live and persisted, exactly as a fresh boot.
         let dir = tempdir().unwrap();
-        let auth = AuthStore::new(dir.path(), Some("old-password".into()));
+        let auth = AuthStore::new(dir.path(), None);
+        auth.change_password("old-password", None, auth.record_generation()).unwrap();
         let session = auth.login("old-password").expect("login");
         assert!(auth.session_valid(&session));
         std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
@@ -3133,7 +3272,8 @@ mod auth_tests {
 
         // Present + changed record: adopted, old sessions evicted.
         let dir = tempdir().unwrap();
-        let auth = AuthStore::new(dir.path(), Some("first-password".into()));
+        let auth = AuthStore::new(dir.path(), None);
+        auth.change_password("first-password", None, auth.record_generation()).unwrap();
         let session = auth.login("first-password").expect("login");
         let other = tempdir().unwrap();
         let _ = AuthStore::new(other.path(), Some("second-password".into()));
@@ -3156,7 +3296,8 @@ mod auth_tests {
         // Absent beside a quarantined corrupt record: locked,
         // never CHANGEME, sessions evicted.
         let dir = tempdir().unwrap();
-        let auth = AuthStore::new(dir.path(), Some("old-password".into()));
+        let auth = AuthStore::new(dir.path(), None);
+        auth.change_password("old-password", None, auth.record_generation()).unwrap();
         let session = auth.login("old-password").expect("login");
         std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
         std::fs::write(
@@ -3173,7 +3314,8 @@ mod auth_tests {
         // Present + corrupt: locked, corrupt bytes quarantined,
         // stale cached password dead.
         let dir = tempdir().unwrap();
-        let auth = AuthStore::new(dir.path(), Some("old-password".into()));
+        let auth = AuthStore::new(dir.path(), None);
+        auth.change_password("old-password", None, auth.record_generation()).unwrap();
         let session = auth.login("old-password").expect("login");
         std::fs::write(dir.path().join("dashboard-auth.json"), "{corrupt").unwrap();
         auth.reload_after_restore();
@@ -3190,6 +3332,221 @@ mod auth_tests {
                     .starts_with("dashboard-auth.json.corrupt-")
             });
         assert!(quarantined, "corrupt bytes quarantined, not overwritten");
+    }
+
+    #[test]
+    fn block6_env_pin_wins_reload_matrix() {
+        // B1: reload must mirror boot. With OMNIROUTE_ADMIN_PASSWORD
+        // pinned, no restored/absent/corrupt auth state may downgrade
+        // login to CHANGEME, a restored password, or a lockout.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pinned-password".into()));
+        let session = auth.login("pinned-password").expect("login");
+        // Absent document.
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session), "session evicted");
+        assert!(auth.verify("pinned-password"), "pin re-applied, not CHANGEME");
+        assert!(!auth.verify(CHANGEME));
+        assert!(!auth.is_default_password());
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        assert!(
+            AuthStore::new(dir.path(), None).verify("pinned-password"),
+            "re-pinned record persisted"
+        );
+        // Absent beside a quarantine marker: pin wins over the lock.
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        std::fs::write(
+            dir.path().join("dashboard-auth.json.corrupt-1-2-0"),
+            "{corrupt",
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(auth.verify("pinned-password"), "pin beats quarantine lock");
+        assert!(!auth.verify(CHANGEME));
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        // Present + different restored record: pin overrides it now,
+        // not only at the next restart.
+        let other = tempdir().unwrap();
+        let _ = AuthStore::new(other.path(), Some("restored-password".into()));
+        std::fs::copy(
+            other.path().join("dashboard-auth.json"),
+            dir.path().join("dashboard-auth.json"),
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(auth.verify("pinned-password"), "pin overrides restored record");
+        assert!(!auth.verify("restored-password"));
+        assert!(auth.load_error().is_none());
+        // Present + corrupt: quarantined, pin live, not locked.
+        std::fs::write(dir.path().join("dashboard-auth.json"), "{corrupt").unwrap();
+        auth.reload_after_restore();
+        assert!(auth.verify("pinned-password"), "pin beats corrupt record");
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        // Present + redacted placeholder: pin replaces it.
+        std::fs::write(
+            dir.path().join("dashboard-auth.json"),
+            format!(
+                r#"{{"salt":"ab****","password_sha256":"{}","created_at_ms":1,"redacted_placeholder":true}}"#,
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(auth.verify("pinned-password"), "pin beats placeholder");
+        assert!(!auth.is_redacted_placeholder_password());
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+    }
+
+    #[test]
+    fn block6_auth_writers_wait_for_restore_gate() {
+        // B2: change_password blocks on the restore writer gate (a
+        // rotation mid-restore must not be overwritten/resurrected by
+        // the restore), and the KDF upgrade skips while it is held.
+        let dir = tempdir().unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(dir.path(), None));
+        auth.change_password("first-password", None, auth.record_generation())
+            .unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let result =
+                    auth.change_password("second-password", None, auth.record_generation());
+                let _ = tx.send(result.is_ok());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(700)).is_err(),
+            "change_password must wait out a restore in flight"
+        );
+        drop(gate);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap());
+        writer.join().unwrap();
+        assert!(auth.verify("second-password"));
+
+        // KDF upgrade: legacy record verifies under the gate but the
+        // upgrade write is skipped, leaving the legacy bytes for the
+        // restore to replace; after the gate it upgrades.
+        let dir2 = tempdir().unwrap();
+        let salt = "0123456789abcdef".to_string();
+        let legacy = DashboardAuth {
+            password_sha256: hash_with_salt("legacy-password", &salt),
+            salt,
+            created_at_ms: 1,
+            kdf: None,
+            kdf_iterations: None,
+            default_password: false,
+            redacted_placeholder: false,
+        };
+        std::fs::write(
+            dir2.path().join("dashboard-auth.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let auth2 = std::sync::Arc::new(AuthStore::new(dir2.path(), None));
+        let gate = crate::server::backup::restore_writer_gate();
+        let verifier = {
+            let auth2 = auth2.clone();
+            std::thread::spawn(move || auth2.verify("legacy-password"))
+        };
+        assert!(verifier.join().unwrap(), "verify still succeeds");
+        let on_disk: DashboardAuth = serde_json::from_str(
+            &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk.kdf, None, "KDF upgrade skipped under restore gate");
+        drop(gate);
+        assert!(auth2.verify("legacy-password"));
+        let upgraded: DashboardAuth = serde_json::from_str(
+            &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(upgraded.kdf.as_deref(), Some(PASSWORD_KDF));
+    }
+
+    #[test]
+    fn block6_changeme_persist_failure_locks_and_reload_clears_write_blocked() {
+        // Majors: an unpersistable CHANGEME fallback must surface as
+        // a locked login (load_error), not warn-only; and a later
+        // successful reload clears write_blocked so password change
+        // works again without a restart. Persist failure is
+        // injected with a data dir under a regular file (chmod
+        // does not stop root, and this suite runs as root here).
+        let dir = tempdir().unwrap();
+        let mut auth = AuthStore::new(dir.path(), None);
+        auth.change_password("old-password", None, auth.record_generation())
+            .unwrap();
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        auth.record_data_dir = Some(blocker.join("sub"));
+        auth.adopt_restored_record(hashed(CHANGEME), None, true);
+        assert!(
+            auth.load_error().is_some(),
+            "unpersisted CHANGEME fallback must lock login, not warn only"
+        );
+        assert!(auth.write_blocked());
+        // Writable again: reload persists the fallback and unblocks.
+        auth.record_data_dir = Some(dir.path().to_path_buf());
+        auth.reload_after_restore();
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        assert!(!auth.write_blocked());
+        assert!(auth.verify(CHANGEME));
+        auth.change_password("new-password", None, auth.record_generation())
+            .expect("write_blocked cleared by successful reload");
+        assert!(auth.verify("new-password"));
+    }
+
+    #[test]
+    fn block6_store_write_blocked_clears_on_valid_reload() {
+        // Major family (StoreHealth): a store write-blocked at
+        // boot (corrupt document, quarantine impossible) must
+        // recover when a restore reload lands a valid document,
+        // without a restart; a still-corrupt reload re-blocks.
+        // The boot verdict is injected directly: chmod-based
+        // quarantine failure does not reproduce as root.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("api-keys.json"), "{corrupt").unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        assert!(store.load_error().is_some(), "corrupt boot surfaces load_error");
+        store.health.block_after_reload(
+            "api-keys.json is corrupt and could not be quarantined; writes blocked"
+                .to_string(),
+        );
+        assert!(
+            store
+                .try_create(
+                    "k", "default", None, vec![], vec![], false, false, false, None,
+                    None, false, None,
+                )
+                .is_err(),
+            "write-blocked store refuses mutation"
+        );
+        // Restore lands a valid document; reload unblocks.
+        std::fs::write(dir.path().join("api-keys.json"), "[]").unwrap();
+        store.reload();
+        assert!(store.load_error().is_none(), "{:?}", store.load_error());
+        store
+            .try_create(
+                "k", "default", None, vec![], vec![], false, false, false, None, None,
+                false, None,
+            )
+            .expect("mutation works after valid reload");
+        // Still-corrupt reload re-blocks with a fresh error.
+        std::fs::write(dir.path().join("api-keys.json"), "{corrupt").unwrap();
+        store.reload();
+        assert!(store.load_error().is_some());
+        assert!(
+            store
+                .try_create(
+                    "k2", "default", None, vec![], vec![], false, false, false, None,
+                    None, false, None,
+                )
+                .is_err(),
+            "corrupt reload re-blocks writes"
+        );
     }
 
     #[test]

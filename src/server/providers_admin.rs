@@ -1011,8 +1011,7 @@ pub struct ProviderConnectionStore {
     /// key on it, so a connection edit is visible immediately
     /// instead of after the cache TTL.
     generation: std::sync::atomic::AtomicU64,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
 }
 
 
@@ -1149,31 +1148,39 @@ impl ProviderConnectionStore {
             path,
             extras_path,
             generation: std::sync::atomic::AtomicU64::new(0),
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
         }
     }
 
-    pub fn load_error(&self) -> Option<&str> {
-        self.load_error.as_deref()
+    pub fn load_error(&self) -> Option<String> {
+        self.health.load_error()
     }
 
     pub fn reload(&self) {
         let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        // Health clears only when BOTH documents landed valid
+        // (or legitimately absent); either still corrupt keeps
+        // writes blocked with the fresh reason.
+        let mut reload_error: Option<String> = None;
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
-                if let Ok(mut connections) =
-                    serde_json::from_str::<Vec<ProviderConnection>>(&text)
-                {
-                    // Same revocation as first load: a restore/import
-                    // landing legacy internal records must not re-arm
-                    // them through the reload path.
-                    revoke_inferred_internal_opt_ins(&mut connections);
-                    *self.connections.write().unwrap_or_else(|e| e.into_inner()) =
-                        connections;
-                    self.generation
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match serde_json::from_str::<Vec<ProviderConnection>>(&text) {
+                    Ok(mut connections) => {
+                        // Same revocation as first load: a restore/import
+                        // landing legacy internal records must not re-arm
+                        // them through the reload path.
+                        revoke_inferred_internal_opt_ins(&mut connections);
+                        *self.connections.write().unwrap_or_else(|e| e.into_inner()) =
+                            connections;
+                        self.generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        reload_error = Some(format!(
+                            "provider-connections.json is corrupt ({e}); writes blocked"
+                        ));
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1183,22 +1190,44 @@ impl ProviderConnectionStore {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "provider connections reload failed; keeping live records");
+                reload_error = Some(format!(
+                    "provider-connections.json cannot be read ({e}); writes blocked"
+                ));
             }
         }
         match std::fs::read_to_string(&self.extras_path) {
             Ok(text) => {
-                if let Ok(extras) = serde_json::from_str::<
+                match serde_json::from_str::<
                     std::collections::HashMap<String, ConnectionExtras>,
                 >(&text)
                 {
-                    *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+                    Ok(extras) => {
+                        *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+                    }
+                    Err(e) => {
+                        reload_error.get_or_insert_with(|| {
+                            format!(
+                                "provider-connection-extras.json is corrupt ({e}); writes blocked"
+                            )
+                        });
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.extras.write().unwrap_or_else(|e| e.into_inner()) =
                     std::collections::HashMap::new();
             }
-            Err(_) => {}
+            Err(e) => {
+                reload_error.get_or_insert_with(|| {
+                    format!(
+                        "provider-connection-extras.json cannot be read ({e}); writes blocked"
+                    )
+                });
+            }
+        }
+        match reload_error {
+            Some(error) => self.health.block_after_reload(error),
+            None => self.health.clear_after_reload(),
         }
     }
 
@@ -1236,12 +1265,9 @@ impl ProviderConnectionStore {
                 &unknown,
             ));
         }
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(format!(
-                "persist blocked: {}",
-                self.load_error.clone().unwrap_or_else(|| "provider connection store is read-only".to_string())
-                ));
-        }
+        self.health
+            .check_persist("provider connection store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
         // Bump even if the write then fails: the in-memory roster
         // already changed, and caches must not serve the old one.
         self.generation
@@ -1258,12 +1284,9 @@ impl ProviderConnectionStore {
         &self,
         extras: &std::collections::HashMap<String, ConnectionExtras>,
     ) -> Result<(), String> {
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(format!(
-                "persist blocked: {}",
-                self.load_error.clone().unwrap_or_else(|| "provider connection store is read-only".to_string())
-                ));
-        }
+        self.health
+            .check_persist("provider connection store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // An empty extras row carries no information: drop it so the sidecar

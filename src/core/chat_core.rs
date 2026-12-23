@@ -2962,18 +2962,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // circuit siblings.
                         if let Some((wait, reason, limit)) = truth.quota_verdict() {
                             // Unknown-reset subscription quota (wait 0)
-                            // still unlocks the reserve; it must not
-                            // invent a 1ms Retry-After promise.
-                            if wait > 0 {
-                                quota_gate.note_exhausted(
-                                    wait as u64,
-                                    match reason {
-                                        "free-lane-budget" => "free-lane-budget",
-                                        "subscription-quota" => "subscription-quota",
-                                        _ => limit.unwrap_or("quota"),
-                                    },
-                                );
-                            }
+                            // still unlocks the reserve and names the
+                            // terminal; note_exhausted records it as
+                            // unknown, never an invented reset.
+                            quota_gate.note_exhausted(
+                                wait.max(0) as u64,
+                                match reason {
+                                    "free-lane-budget" => "free-lane-budget",
+                                    "subscription-quota" => "subscription-quota",
+                                    _ => limit.unwrap_or("quota"),
+                                },
+                            );
                             quota_seen = true;
                         } else if let Some(earliest) = truth.earliest_lane() {
                             let wait = earliest.wait_ms().max(1) as u64;
@@ -3101,8 +3100,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 pool_eligible,
                 combo_eligible,
             };
+            // Proven quota inside this candidate's rotation (A
+            // quota-429, B 500 terminal) must survive B's verdict:
+            // it unlocks the quota-only reserve exactly as a
+            // terminal quota verdict does.
+            let mut intra_quota_seen = false;
             let outcome = if is_opencode_free_lane(&cand.provider, &cand.model) {
-                let (account, result, bucket) = try_free_lane_candidate(
+                let (account, result, bucket, quota_proven) = try_free_lane_candidate(
                     &state,
                     &req,
                     cand,
@@ -3116,6 +3120,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     &allowed_lane_ids,
                 )
                 .await;
+                intra_quota_seen = quota_proven;
                 let restriction = if cand.pinned_connection_id.is_some() {
                     Some("step-pinned")
                 } else if !cand.allowed_connection_ids.is_empty() {
@@ -3300,6 +3305,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // and retry the same candidate on the next one; when every
                         // account has refused, fall through to the next candidate
                         // so the chain keeps moving.
+                        if let TryResult::Next(err) = &out {
+                            intra_quota_seen |=
+                                terminal_quota_lane_verdict(&cand.provider, err);
+                        }
                         let Some(err) = quota_refusal(&out) else {
                             break {
                                 let lane_id = combo::lane_id_for(
@@ -3473,6 +3482,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 };
                 outcome
             };
+            quota_seen |= intra_quota_seen;
             let (account, result, selection_reason, dispatched_lane_id) = match outcome {
                 // A candidate whose every account is out of quota is skipped,
                 // never failed: the chain keeps walking, and only when nothing
@@ -4025,7 +4035,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let status = if dispatched_any {
         terminal.as_ref().map(|e| e.status).unwrap_or(502)
     } else if quota_gated {
-        429
+        quota_gate.terminal().0
     } else {
         503
     };
@@ -4104,6 +4114,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         let paired = paired_retry_after_ms(&per_lane);
         if paired > 0 || status != 429 {
             paired
+        } else if quota_gated
+            && quota_gate.earliest_ms().is_none()
+            && lane_signals.iter().all(|(_, _, ms)| *ms <= 0)
+        {
+            // Unknown-reset quota: named 429, no invented wait.
+            0
         } else {
             // A 429 must carry Retry-After: fall back to the
             // earliest known signal/gate rather than dropping
@@ -4205,10 +4221,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         error.rate_limit = t.rate_limit.clone();
     }
     if quota_gated {
-        // Same code upstream's quota classification uses, so clients that
-        // already branch on `quota_exhausted` treat this as a wait, not a bug.
-        error.code = "quota_exhausted".to_string();
-        error.etype = "rate_limit_error".to_string();
+        // Honest terminal naming: only true quota claims
+        // `quota_exhausted`; busy/learned/circuit name themselves.
+        let (_, code, etype) = quota_gate.terminal();
+        error.code = code.to_string();
+        error.etype = etype.to_string();
     }
     let mut resp: axum::response::Response = error.into_response_for(req.inbound_format);
     if retry_after_ms > 0 {
@@ -4884,10 +4901,19 @@ struct QuotaDenial {
     /// unlock and misnamed the terminal verdict). Circuit/
     /// learned cooldowns alone never set it.
     quota: Option<(u64, &'static str)>,
+    /// True quota with an unpublished reset (wait 0): names the
+    /// terminal and unlocks the reserve, promises no instant.
+    unknown_quota: Option<&'static str>,
 }
 
 impl QuotaDenial {
     fn note_exhausted(&mut self, retry_after_ms: u64, limit: &'static str) {
+        if retry_after_ms == 0 && !matches!(limit, "circuit-cooldown" | "learned-rate-limit") {
+            if self.unknown_quota.is_none() || limit == "subscription-quota" {
+                self.unknown_quota = Some(limit);
+            }
+            return;
+        }
         if !matches!(limit, "circuit-cooldown" | "learned-rate-limit")
             && self.quota.is_none_or(|(known, _)| retry_after_ms < known)
         {
@@ -4925,14 +4951,40 @@ impl QuotaDenial {
         if let Some(retry_after_ms) = other.busy_ms {
             self.note_busy(retry_after_ms);
         }
+        if let Some(limit) = other.unknown_quota {
+            self.note_exhausted(0, limit);
+        }
     }
 
     fn quota_exhausted_seen(&self) -> bool {
-        self.quota.is_some()
+        self.quota.is_some() || self.unknown_quota.is_some()
     }
 
     fn any(&self) -> bool {
-        self.exhausted.is_some() || self.busy_ms.is_some()
+        self.exhausted.is_some() || self.busy_ms.is_some() || self.unknown_quota.is_some()
+    }
+
+    /// Terminal (status, code, type) when nothing dispatched.
+    /// Only true quota claims `quota_exhausted`.
+    fn terminal(&self) -> (u16, &'static str, &'static str) {
+        if self.quota_exhausted_seen() {
+            return (429, "quota_exhausted", "rate_limit_error");
+        }
+        // Learned rate-limit naming stands even beside a sooner
+        // busy lane (reason() names the sooner freeing lane); a
+        // busy lane freeing before a circuit gate names busy.
+        if matches!(self.exhausted, Some((_, "learned-rate-limit"))) {
+            return (429, "rate_limit_exceeded", "rate_limit_error");
+        }
+        if let Some(busy) = self.busy_ms {
+            if self.exhausted.is_none_or(|(wait, _)| busy < wait) {
+                return (429, "provider_busy", "rate_limit_error");
+            }
+        }
+        match self.exhausted {
+            Some(_) => (503, "service_unavailable", "server_error"),
+            None => (429, "provider_busy", "rate_limit_error"),
+        }
     }
 
     fn earliest_ms(&self) -> Option<u64> {
@@ -4947,12 +4999,44 @@ impl QuotaDenial {
     /// names (`rpm`, `tpm`, …), so a skip row and a `quota-limits.json` entry
     /// are the same word (`quotaSkipDiagnostics.ts:44-48@v3.8.55`).
     fn reason(&self) -> String {
-        // A true quota budget outranks an earlier circuit/learned
-        // component and a busy sibling in the terminal naming.
-        match self.quota.or(self.exhausted) {
-            Some((retry_after_ms, limit)) => {
-                format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)")
+        let sooner = |named_ms: u64| match self.earliest_ms() {
+            Some(earliest) if earliest < named_ms => {
+                format!("; earliest lane frees in {earliest}ms")
             }
+            _ => String::new(),
+        };
+        if let Some((retry_after_ms, limit)) = self.quota {
+            let claim = if self.earliest_ms() == Some(retry_after_ms) {
+                format!("earliest reset in {retry_after_ms}ms")
+            } else {
+                format!("reset in {retry_after_ms}ms{}", sooner(retry_after_ms))
+            };
+            return format!("quota exhausted ({limit} limit, {claim})");
+        }
+        if let Some(limit) = self.unknown_quota {
+            let base = if limit == "subscription-quota" {
+                "subscription quota exhausted (reset unknown)".to_string()
+            } else {
+                format!("quota exhausted ({limit} limit, reset unknown)")
+            };
+            return match self.earliest_ms() {
+                Some(earliest) => format!("{base}; earliest lane frees in {earliest}ms"),
+                None => base,
+            };
+        }
+        match self.exhausted {
+            Some((retry_after_ms, "learned-rate-limit")) => format!(
+                "rate limited (learned rate-limit gate, retry in {retry_after_ms}ms{})",
+                sooner(retry_after_ms)
+            ),
+            Some((retry_after_ms, "circuit-cooldown")) => format!(
+                "provider cooling (circuit cooldown, retry in {retry_after_ms}ms{})",
+                sooner(retry_after_ms)
+            ),
+            Some((retry_after_ms, limit)) => format!(
+                "quota exhausted ({limit} limit, reset in {retry_after_ms}ms{})",
+                sooner(retry_after_ms)
+            ),
             None => format!(
                 "every account busy in flight (retry in {}ms)",
                 self.busy_ms.unwrap_or(0)
@@ -5575,7 +5659,12 @@ async fn try_free_lane_candidate(
     affinity: &AffinityServeContext,
     // Lane ids lane truth cleared for this draw.
     allowed_lane_ids: &[String],
-) -> (Option<crate::state::AccountCredential>, TryResult, Option<String>) {
+) -> (
+    Option<crate::state::AccountCredential>,
+    TryResult,
+    Option<String>,
+    bool,
+) {
     use crate::opencode_free_budget::{self as budget, Begin};
 
     let mode = state.config.opencode_free_credential_mode;
@@ -5624,18 +5713,21 @@ async fn try_free_lane_candidate(
     // mid-rotation: the cap must stop the fan-out without inventing a new
     // verdict or losing the upstream's own.
     let mut last_free_quota: Option<(ApiError, u128)> = None;
+    // Proven quota in this rotation, carried out even when a
+    // sibling's terminal 500/401 is the returned verdict.
+    let mut quota_proven = false;
     let slot_deadline = Instant::now() + Duration::from_millis(budget::SLOT_WAIT_MS);
     let mut last_account: Option<crate::state::AccountCredential> = None;
     let mut last_bucket: Option<String> = None;
     loop {
         if attempt_budget.exhausted() {
             if let Some((error, retry_after_ms)) = last_free_quota.take() {
-                return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket);
+                return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket, quota_proven);
             }
             if let Some(error) = last_egress_error.take() {
-                return (last_account, TryResult::Next(error), last_bucket);
+                return (last_account, TryResult::Next(error), last_bucket, quota_proven);
             }
-            return (last_account, TryResult::Next(attempt_budget_error()), last_bucket);
+            return (last_account, TryResult::Next(attempt_budget_error()), last_bucket, quota_proven);
         }
         match budget::begin(&credentials, &limits, &tried, now_ms()) {
             Begin::Ready(credential, guard) => {
@@ -5684,6 +5776,7 @@ async fn try_free_lane_candidate(
                 drop(guard);
                 match result {
                     TryResult::FreeQuota(mut error, mut retry_after_ms) => {
+                        quota_proven = true;
                         // A long Retry-After on a session the upstream has not
                         // accepted before is the session-admission quota, not
                         // the request budget. Retry the same body once with an
@@ -5731,6 +5824,7 @@ async fn try_free_lane_candidate(
                                                 },
                                             )),
                                             last_bucket,
+                                            quota_proven,
                                         )
                                     }
                                 };
@@ -5770,6 +5864,7 @@ async fn try_free_lane_candidate(
                                                 retry_account,
                                                 TryResult::Responded(response, usage, post),
                                                 last_bucket,
+                                                quota_proven,
                                             );
                                         }
                                         TryResult::FreeQuota(next_error, next_retry) => {
@@ -5783,7 +5878,7 @@ async fn try_free_lane_candidate(
                                             retry_after_ms = next_retry;
                                             lane_session = warm;
                                         }
-                                        other => return (retry_account, other, last_bucket),
+                                        other => return (retry_account, other, last_bucket, quota_proven),
                                     }
                                 }
                             }
@@ -5830,7 +5925,7 @@ async fn try_free_lane_candidate(
                                 provider = %cand.provider, model = %cand.model,
                                 "opencode free lane: budget is egress-scoped (two credentials answered 429 within the probe window); parking every credential for this UTC window"
                             );
-                            return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket);
+                            return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket, quota_proven);
                         }
                         continue;
                     }
@@ -5842,6 +5937,7 @@ async fn try_free_lane_candidate(
                             credential.account,
                             TryResult::Responded(response, usage, post),
                             Some(credential.bucket.clone()),
+                            quota_proven,
                         );
                     }
                     TryResult::Next(error)
@@ -5867,7 +5963,7 @@ async fn try_free_lane_candidate(
                         last_egress_error = Some(error);
                         continue;
                     }
-                    other => return (credential.account, other, Some(credential.bucket.clone())),
+                    other => return (credential.account, other, Some(credential.bucket.clone()), quota_proven),
                 }
             }
             Begin::Busy => {
@@ -5883,6 +5979,7 @@ async fn try_free_lane_candidate(
                         last_account,
                         free_lane_busy_terminal(last_free_quota.take()),
                         last_bucket,
+                        quota_proven,
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(budget::SLOT_POLL_MS)).await;
@@ -5892,7 +5989,7 @@ async fn try_free_lane_candidate(
                 // 429 is the terminal truth (reserve + Retry-After);
                 // an egress sibling must not discard it.
                 if let Some((error, retry_after_ms)) = last_free_quota.take() {
-                    return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket);
+                    return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket, quota_proven);
                 }
                 // A pool that failed at the transport level is a more useful
                 // verdict than "every credential is spent": no upstream request
@@ -5903,7 +6000,7 @@ async fn try_free_lane_candidate(
                         exits = tried.len(),
                         "opencode free lane: every attempted proxy exit failed; reporting the last egress error"
                     );
-                    return (last_account, TryResult::Next(error), last_bucket);
+                    return (last_account, TryResult::Next(error), last_bucket, quota_proven);
                 }
                 // Egress scope was already logged once when it was learned; a
                 // combo holding many free ids would otherwise repeat the same
@@ -6001,7 +6098,7 @@ async fn try_free_lane_candidate(
                                     warm_session = %warm_prefix,
                                     "opencode free lane: warm probe served; reopening the parked window"
                                 );
-                                return (account.or(last_account), other, last_bucket);
+                                return (account.or(last_account), other, last_bucket, quota_proven);
                             }
                             None => {
                                 // No slot could be reserved for the probe.
@@ -6018,6 +6115,7 @@ async fn try_free_lane_candidate(
                     last_bucket.or_else(|| {
                         credentials.first().map(|c| c.bucket.clone())
                     }),
+                    true,
                 );
             }
         }
@@ -10436,6 +10534,63 @@ mod tests {
     }
 
     #[test]
+    fn block6_terminal_naming_busy_learned_circuit_unknown_subscription() {
+        // Busy/learned/circuit are not quota exhaustion: neither
+        // the message nor the terminal code may claim it.
+        let mut busy = QuotaDenial::default();
+        busy.note_busy(500);
+        assert_eq!(busy.terminal(), (429, "provider_busy", "rate_limit_error"));
+        assert!(!busy.reason().contains("quota exhausted"), "{}", busy.reason());
+
+        let mut learned = QuotaDenial::default();
+        learned.note_exhausted(60_000, "learned-rate-limit");
+        learned.note_busy(500);
+        assert_eq!(
+            learned.terminal(),
+            (429, "rate_limit_exceeded", "rate_limit_error")
+        );
+        assert!(!learned.reason().contains("quota exhausted"), "{}", learned.reason());
+        // Earliest-reset claim must not over-wait a sooner lane.
+        assert!(learned.reason().contains("earliest lane frees in 500ms"), "{}", learned.reason());
+
+        let mut circuit = QuotaDenial::default();
+        circuit.note_exhausted(60_000, "circuit-cooldown");
+        assert_eq!(
+            circuit.terminal(),
+            (503, "service_unavailable", "server_error")
+        );
+        assert!(!circuit.reason().contains("quota exhausted"), "{}", circuit.reason());
+
+        // Unknown-reset subscription quota is named quota truth
+        // (reserve unlock + terminal), never an unnamed 503 and
+        // never an invented reset instant.
+        let mut unknown = QuotaDenial::default();
+        unknown.note_exhausted(0, "subscription-quota");
+        assert!(unknown.quota_exhausted_seen());
+        assert!(unknown.any());
+        assert_eq!(unknown.earliest_ms(), None);
+        assert_eq!(
+            unknown.terminal(),
+            (429, "quota_exhausted", "rate_limit_error")
+        );
+        assert!(unknown.reason().contains("subscription quota exhausted"), "{}", unknown.reason());
+        assert!(unknown.reason().contains("reset unknown"), "{}", unknown.reason());
+        let mut merged = QuotaDenial::default();
+        merged.merge(&unknown);
+        assert!(merged.quota_exhausted_seen() && merged.any());
+
+        // Known quota beside a sooner busy lane: naming stays
+        // quota, the wait claim names the sooner freeing lane.
+        let mut quota = QuotaDenial::default();
+        quota.note_exhausted(60_000, "rpm");
+        quota.note_busy(500);
+        assert_eq!(quota.terminal().1, "quota_exhausted");
+        assert!(quota.reason().contains("rpm limit"), "{}", quota.reason());
+        assert!(quota.reason().contains("earliest lane frees in 500ms"), "{}", quota.reason());
+        assert!(!quota.reason().contains("earliest reset in 60000ms"), "{}", quota.reason());
+    }
+
+    #[test]
     fn block5_probe_claim_is_held_through_stream_body_not_headers() {
         let store = crate::router::circuit::CircuitStore::new();
         let claim = store.try_claim_probe_guard("cand").expect("first claim");
@@ -13267,6 +13422,7 @@ mod quota_dispatch_tests {
         a: AtomicU64,
         b: AtomicU64,
         fail: AtomicU64,
+        quota: AtomicU64,
         limited: AtomicU64,
         flaky: AtomicU64,
     }
@@ -13405,6 +13561,17 @@ mod quota_dispatch_tests {
             .into_response()
     }
 
+    async fn lane_quota(
+        axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>,
+    ) -> axum::response::Response {
+        lanes.quota.fetch_add(1, Ordering::SeqCst);
+        (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({"error": {"message": "insufficient_quota: quota exhausted", "type": "insufficient_quota", "code": "insufficient_quota"}})),
+        )
+            .into_response()
+    }
+
     async fn lane_limited(
         axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>,
     ) -> axum::response::Response {
@@ -13473,6 +13640,7 @@ mod quota_dispatch_tests {
             .route("/a/v1/chat/completions", axum::routing::post(lane_a))
             .route("/b/v1/chat/completions", axum::routing::post(lane_b))
             .route("/fail/v1/chat/completions", axum::routing::post(lane_fail))
+            .route("/quota/v1/chat/completions", axum::routing::post(lane_quota))
             .route(
                 "/limited/v1/chat/completions",
                 axum::routing::post(lane_limited),
@@ -14016,6 +14184,39 @@ mod quota_dispatch_tests {
                 "beta hits with failover_on_429={failover}"
             );
         }
+    }
+
+    /// BLOCK6 L1: intra-candidate rotation A=proven quota 429,
+    /// B=500 terminal. The proven quota must survive B's verdict
+    /// and unlock the quota-only reserve.
+    #[tokio::test]
+    async fn block6_normal_rotation_quota_then_500_unlocks_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![
+                account("conn-quota", &base, "quota"),
+                account("conn-fail", &base, "fail"),
+            ],
+        );
+        let reserve = crate::server::combos_admin::ComboTarget {
+            fallback_only_on_quota_exhaustion: true,
+            ..subset_target(&format!("{BETA}/m2"), &[])
+        };
+        runtime_combo(
+            &state,
+            "block6-reserve",
+            vec![subset_target(&format!("{ALPHA}/m1"), &[]), reserve],
+            0,
+            true,
+        );
+        let resp = handle_chat(state.clone(), req("block6-reserve")).await;
+        assert_eq!(lanes.quota.load(Ordering::SeqCst), 1, "A quota dispatched");
+        assert_eq!(lanes.fail.load(Ordering::SeqCst), 1, "B 500 dispatched");
+        assert_eq!(resp.status(), 200, "reserve must dispatch and serve");
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "reserve lane hit");
     }
 
     /// A shared pool ceiling spent by one member gates every member at

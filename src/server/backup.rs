@@ -703,18 +703,120 @@ pub fn secret_document_names() -> Vec<String> {
 /// handler holds the gate across restore + reload; savers try-lock
 /// and skip (marking dirty) while it is held, then snapshot the
 /// reloaded state on their next save.
-pub(crate) fn restore_writer_gate() -> std::sync::MutexGuard<'static, ()> {
-    restore_gate().lock().unwrap_or_else(|e| e.into_inner())
+///
+/// Reentrant per thread: the restore handler itself must flush
+/// dirty counters into the pre-restore snapshot while holding the
+/// gate (an unflushed snapshot makes undo roll spend/quota back),
+/// and every flush saver takes this same gate — a plain Mutex
+/// deadlocked that flush, and flushing before acquiring the gate
+/// left a window for a touch to dirty counters after the flush.
+/// Reentrancy only ever helps the thread that already owns the
+/// gated section; other threads still block/skip exactly as
+/// before. Poison is recovered on both forms: a panicking restore
+/// must not leave every try-lock saver skipping forever.
+pub(crate) struct RestoreWriterGuard {
+    inner: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for RestoreWriterGuard {
+    fn drop(&mut self) {
+        RESTORE_GATE_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+        drop(self.inner.take());
+    }
+}
+
+thread_local! {
+    static RESTORE_GATE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn restore_writer_gate() -> RestoreWriterGuard {
+    if RESTORE_GATE_DEPTH.with(|depth| depth.get()) > 0 {
+        RESTORE_GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        return RestoreWriterGuard { inner: None };
+    }
+    let guard = restore_gate().lock().unwrap_or_else(|e| e.into_inner());
+    RESTORE_GATE_DEPTH.with(|depth| depth.set(1));
+    RestoreWriterGuard {
+        inner: Some(guard),
+    }
 }
 
 /// Non-blocking form for debounced savers on request paths.
-pub(crate) fn try_restore_writer_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
-    restore_gate().try_lock().ok()
+pub(crate) fn try_restore_writer_gate() -> Option<RestoreWriterGuard> {
+    if RESTORE_GATE_DEPTH.with(|depth| depth.get()) > 0 {
+        RESTORE_GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        return Some(RestoreWriterGuard { inner: None });
+    }
+    match restore_gate().try_lock() {
+        Ok(guard) => {
+            RESTORE_GATE_DEPTH.with(|depth| depth.set(1));
+            Some(RestoreWriterGuard {
+                inner: Some(guard),
+            })
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            RESTORE_GATE_DEPTH.with(|depth| depth.set(1));
+            Some(RestoreWriterGuard {
+                inner: Some(e.into_inner()),
+            })
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Is a restore gated section in flight (held by this thread or
+/// another)? For writers that must skip even when the holder is
+/// the calling thread itself (the auth KDF upgrade: the restore
+/// thread verifying a password must not rewrite the record the
+/// restore is replacing).
+pub(crate) fn restore_writer_gate_held() -> bool {
+    if RESTORE_GATE_DEPTH.with(|depth| depth.get()) > 0 {
+        return true;
+    }
+    match restore_gate().try_lock() {
+        Ok(_guard) => false,
+        Err(std::sync::TryLockError::Poisoned(_)) => false,
+        Err(std::sync::TryLockError::WouldBlock) => true,
+    }
 }
 
 fn restore_gate() -> &'static std::sync::Mutex<()> {
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     &GATE
+}
+
+/// Host auth state a preview/restore warning must be truthful
+/// about (Eli BLOCK6 B1): what login falls back to when a
+/// complete restore deletes `dashboard-auth.json` depends on
+/// this host, not just the backup — an `OMNIROUTE_ADMIN_PASSWORD`
+/// pin re-applies immediately, and a quarantined corrupt record
+/// beside the deleted file keeps login locked. Neither is the
+/// CHANGEME fallback the warning used to claim unconditionally.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostAuthState {
+    pub env_pinned: bool,
+    pub quarantine_marker: bool,
+}
+
+impl HostAuthState {
+    pub fn for_data_dir(data_dir: &Path, env_pinned: bool) -> Self {
+        let quarantine_marker = std::fs::read_dir(data_dir)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("dashboard-auth.json.corrupt-")
+                })
+            })
+            .unwrap_or(false);
+        Self {
+            env_pinned,
+            quarantine_marker,
+        }
+    }
 }
 
 /// Files a backup never carries and the session memo must never
@@ -1258,10 +1360,6 @@ fn mask_proxy_field(
 /// unrestorable even with `allow_redacted`. A bool/number cannot carry
 /// a credential string, so keeping it leaks nothing and keeps the
 /// document shape-valid.
-fn mask_credential_value(slot: &mut serde_json::Value) {
-    mask_credential_value_named(slot, "");
-}
-
 /// As above, with the field name for the numeric rule: a numeric
 /// credential (`{"api_key": 123456789}`, `{"backup_codes": [123456]}`)
 /// is the secret itself, generic names included; numeric
@@ -1517,7 +1615,14 @@ fn mask_embedded_secrets(text: &str) -> String {
             i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if boundary {
             if let Some(found) = crate::credential_assignment_at(text, i) {
-                if found.value_start >= i && found.value_end - found.value_start >= 4 {
+                let value = &text[found.value_start..found.value_end];
+                let numeric_neighbour = !value.trim().is_empty()
+                    && value.trim().chars().all(|c| c.is_ascii_digit())
+                    && !crate::credential_embedded_numeric_is_secret(&found.name);
+                if !numeric_neighbour
+                    && found.value_start >= i
+                    && found.value_end - found.value_start >= 4
+                {
                     out.push_str(&text[i..found.value_start]);
                     out.push_str(&mask(&text[found.value_start..found.value_end]));
                     i = found.value_end;
@@ -1562,12 +1667,10 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
             }
             // One credential-family list, shared with redaction
             // seeding (`credential_shaped_name`).
-            let header_is_credential = object
-                .get("name")
-                .and_then(|v| v.as_str())
-                .is_some_and(crate::credential_shaped_name);
-            if let Some(slot) = object.get_mut("value").filter(|_| header_is_credential) {
-                mask_credential_value(slot);
+            if let Some(pair_name) = crate::credential_pair_name(object) {
+                if let Some(slot) = object.get_mut("value") {
+                    mask_credential_value_named(slot, &pair_name);
+                }
             }
             for (key, slot) in object.iter_mut() {
                 let normalized = crate::normalized_field_name(key);
@@ -1946,8 +2049,25 @@ pub fn preview_backup(
     allow_redacted: bool,
     pending_history_present: bool,
 ) -> Result<BackupPreview, String> {
+    preview_backup_with_host(
+        backup,
+        allow_redacted,
+        pending_history_present,
+        HostAuthState::default(),
+    )
+}
+
+/// [`preview_backup`] with this host's auth state, so the
+/// dashboard-auth warning names the fallback that will actually
+/// happen here (env pin / quarantine lock / CHANGEME).
+pub fn preview_backup_with_host(
+    backup: &Backup,
+    allow_redacted: bool,
+    pending_history_present: bool,
+    host: HostAuthState,
+) -> Result<BackupPreview, String> {
     let (plan, skipped_absent, mut deleted_absent, history_db, mut warnings) =
-        validated_documents(backup, allow_redacted)?;
+        validated_documents(backup, allow_redacted, host)?;
     let mut would_write: Vec<String> =
         plan.into_iter().map(|(name, _)| name.to_string()).collect();
     let action = backup.history_action();
@@ -2597,7 +2717,8 @@ fn combo_document_warnings(text: &str) -> Vec<String> {
 
 fn validated_documents(
     backup: &Backup,
-    allow_redacted: bool
+    allow_redacted: bool,
+    host: HostAuthState,
 ) -> Result<ValidatedRestore, String> {
     backup.check_provenance()?;
     let mut present: Vec<(&'static str, String)> = Vec::new();
@@ -2682,12 +2803,26 @@ fn validated_documents(
         }
     }
     if deleted_absent.iter().any(|n| n == "dashboard-auth.json") {
+        // Host truth, not a canned fallback (Eli BLOCK6 B1): the
+        // env pin re-applies over the deletion immediately, a
+        // quarantine marker locks login, and only a host with
+        // neither falls back to CHANGEME.
         warnings.push(
-            "dashboard-auth.json: recorded absent in this complete backup; the live \
-             dashboard password record will be deleted, existing sessions evicted, \
-             and login will fall back to the loopback-only CHANGEME default until \
-             a new password is set"
-                .to_string(),
+            match (host.env_pinned, host.quarantine_marker) {
+                (true, _) => "dashboard-auth.json: recorded absent in this complete backup; the live \
+                     dashboard password record will be deleted and existing sessions evicted, \
+                     but OMNIROUTE_ADMIN_PASSWORD is set on this host and re-pins the dashboard \
+                     password immediately (no CHANGEME fallback)",
+                (false, true) => "dashboard-auth.json: recorded absent in this complete backup; the live \
+                     dashboard password record will be deleted and existing sessions evicted, \
+                     and a quarantined corrupt record beside it keeps dashboard login locked \
+                     until `omniroute reset-password` (no CHANGEME fallback)",
+                (false, false) => "dashboard-auth.json: recorded absent in this complete backup; the live \
+                     dashboard password record will be deleted, existing sessions evicted, \
+                     and login will fall back to the loopback-only CHANGEME default until \
+                     a new password is set",
+            }
+            .to_string(),
         );
     }
     let mut raw_plan: Vec<(&'static str, String)> = Vec::new();
@@ -2722,6 +2857,14 @@ fn validated_documents(
             warnings.extend(combo_document_warnings(&text));
         }
         plan.push((name, text));
+    }
+    if host.env_pinned && plan.iter().any(|(name, _)| *name == "dashboard-auth.json") {
+        warnings.push(
+            "dashboard-auth.json: OMNIROUTE_ADMIN_PASSWORD is set on this host and \
+             re-pins the dashboard password immediately after restore, overriding \
+             the restored password record"
+                .to_string(),
+        );
     }
     let history_db = validated_history_db(backup, redacted_restore)?;
     Ok((plan, skipped_absent, deleted_absent, history_db, warnings))
@@ -2831,11 +2974,31 @@ pub fn restore_with_session_file(
     allow_redacted: bool,
     session_file: Option<&str>,
 ) -> Result<RestoreReport, String> {
+    restore_with_host_state(
+        data_dir,
+        backup,
+        allow_redacted,
+        session_file,
+        HostAuthState::default(),
+    )
+}
+
+/// [`restore_with_session_file`] with this host's auth state, so
+/// the restore report's dashboard-auth warning matches the
+/// preview the operator confirmed.
+pub fn restore_with_host_state(
+    data_dir: &Path,
+    backup: &Backup,
+    allow_redacted: bool,
+    session_file: Option<&str>,
+    host: HostAuthState,
+) -> Result<RestoreReport, String> {
     restore_with_writer(
         data_dir,
         backup,
         allow_redacted,
         session_file,
+        host,
         &crate::write_secret_file,
     )
 }
@@ -2848,6 +3011,7 @@ fn restore_with_writer(
     backup: &Backup,
     allow_redacted: bool,
     session_file: Option<&str>,
+    host: HostAuthState,
     write_file: &dyn Fn(&Path, &str) -> std::io::Result<()>,
 ) -> Result<RestoreReport, String> {
     let session_path = session_document_path(data_dir, session_file)?;
@@ -2864,7 +3028,7 @@ fn restore_with_writer(
     let _provenance_guard =
         crate::server::free_catalog_admin::onboarding_provenance_lock();
     let (plan, skipped_absent, deleted_absent, history_db, mut warnings) =
-        validated_documents(backup, allow_redacted)?;
+        validated_documents(backup, allow_redacted, host)?;
 
     // ── snapshot current state before writing anything ───────────────────
     // `original: None` means the file does not exist yet, so rolling back
@@ -5023,7 +5187,7 @@ mod backup_tests {
             }
         };
         let err =
-            restore_with_writer(dir.path(), &backup, false, None, &fail_connections).unwrap_err();
+            restore_with_writer(dir.path(), &backup, false, None, HostAuthState::default(), &fail_connections).unwrap_err();
         assert!(err.contains("provider-connections.json"), "{err}");
         assert!(err.contains("rolled back"), "{err}");
         assert_eq!(
@@ -5460,6 +5624,89 @@ mod backup_tests {
         let preview = preview_backup(&filtered, false, false).unwrap();
         assert!(preview.would_delete.is_empty(), "{preview:?}");
     }
+
+    #[test]
+    fn block6_preview_host_auth_state_matrix() {
+        // B1: the absent-auth warning must name this host's actual
+        // fallback — env pin, quarantine lock, or CHANGEME — never
+        // CHANGEME unconditionally.
+        let source = data_dir_with(&[("combos.json", "[]")]);
+        let complete = export(source.path(), false).unwrap();
+        let auth_warning = |host: HostAuthState| {
+            preview_backup_with_host(&complete, false, false, host)
+                .unwrap()
+                .warnings
+                .into_iter()
+                .find(|w| w.starts_with("dashboard-auth.json:"))
+                .expect("absent-auth warning")
+        };
+        let plain = auth_warning(HostAuthState::default());
+        assert!(plain.contains("CHANGEME"), "{plain}");
+        let pinned = auth_warning(HostAuthState {
+            env_pinned: true,
+            quarantine_marker: false,
+        });
+        assert!(pinned.contains("OMNIROUTE_ADMIN_PASSWORD"), "{pinned}");
+        assert!(!pinned.contains("fall back to the loopback-only CHANGEME"), "{pinned}");
+        let pinned_and_marker = auth_warning(HostAuthState {
+            env_pinned: true,
+            quarantine_marker: true,
+        });
+        assert!(
+            pinned_and_marker.contains("OMNIROUTE_ADMIN_PASSWORD"),
+            "pin wins over marker: {pinned_and_marker}"
+        );
+        let marker = auth_warning(HostAuthState {
+            env_pinned: false,
+            quarantine_marker: true,
+        });
+        assert!(marker.contains("locked"), "{marker}");
+        assert!(!marker.contains("fall back to the loopback-only CHANGEME"), "{marker}");
+        // Present restored record + pin: preview says the pin
+        // overrides it immediately, not at next restart.
+        let with_auth = data_dir_with(&[(
+            "dashboard-auth.json",
+            r#"{"salt":"0123456789abcdef","password_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","created_at_ms":1}"#,
+        )]);
+        let backup = export(with_auth.path(), false).unwrap();
+        let preview = preview_backup_with_host(
+            &backup,
+            false,
+            false,
+            HostAuthState {
+                env_pinned: true,
+                quarantine_marker: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|w| w.contains("OMNIROUTE_ADMIN_PASSWORD") && w.contains("overriding")),
+            "{preview:?}"
+        );
+        // Restore report warnings match the preview for the host.
+        let target = tempfile::tempdir().unwrap();
+        let report = restore_with_host_state(
+            target.path(),
+            &complete,
+            false,
+            None,
+            HostAuthState {
+                env_pinned: true,
+                quarantine_marker: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("OMNIROUTE_ADMIN_PASSWORD")),
+            "{report:?}"
+        );
+    }
     #[test]
     fn redacted_export_masks_the_full_credential_family_and_embedded_secrets() {
         // Family members the old backup list missed (access_key,
@@ -5755,6 +6002,87 @@ mod backup_tests {
         for kept in ["777888999", "3600", "authentication required"] {
             assert!(text.contains(kept), "kept {kept}: {text}");
         }
+    }
+
+    #[test]
+    fn block6_backup_crossing_corpus() {
+        // Eli BLOCK6 backup side: same spellings as the
+        // redaction corpus through mask_embedded_secrets and
+        // structured redact_credential_shaped.
+        let canary = "Canary9f8e7d6c5b4a3210";
+        for spelling in [
+            "Authorization: Token abcdefghij".to_string(),
+            "Authorization: ApiKey abcdefghij".to_string(),
+            "Authorization: Bearer abcdefghij".to_string(),
+            "Authorization: Basic abcdefgh".to_string(),
+            "Token abcdefghijklm".to_string(),
+            "ApiKey abcdefghijklm".to_string(),
+            format!("Authorization: Negotiate {canary}"),
+            format!("Authorization: Digest username=\"usercanary123\", response=\"{canary}\""),
+            format!("Bearer \"{canary}\""),
+            "Bearer \"abcdefghij\"".to_string(),
+            format!("X-Api-Key: ApiKey {canary}"),
+            format!("run --api-key={canary} now"),
+            format!("run --token={canary} now"),
+            format!("run --password={canary} now"),
+            format!("run --api-key {canary} now"),
+            format!("{{\"name\":\"api_key\",\"value\":\"{canary}\"}}"),
+            format!("{{\"key\":\"password\",\"value\":\"{canary}\"}}"),
+            format!("{{\"value\":\"{canary}\",\"name\":\"api_key\"}}"),
+            format!("config[\"api_key\"] = \"{canary}\""),
+            format!("config['password'] = '{canary}'"),
+            format!("config[\"auth\"].value = {canary}"),
+            format!("<api_key><value>{canary}</value></api_key>"),
+            format!("users={canary}"),
+            format!("sigs={canary}"),
+            format!("passes={canary}"),
+            format!("keypair={canary}"),
+            format!("refresh={canary}"),
+            "note whsec_abc12345 end".to_string(),
+            format!("api_key: &a.b {canary}"),
+            format!("api_key: !!str.foo {canary}"),
+            format!("x: &a.b {canary}\napi_key: *a.b"),
+            format!("api_key = rb\"\"\"{canary}\"\"\""),
+            "xsrf=123456789".to_string(),
+            "seed=123456789".to_string(),
+            "seed: 123456789".to_string(),
+            "user=123456789".to_string(),
+            format!("-----BEGIN PRIVATE KEY-----\n{canary} \nsecondline123 \n"),
+            format!("-----BEGIN PRIVATE KEY-----\n  {canary}\n\tsecondline123"),
+        ] {
+            let masked = mask_embedded_secrets(&spelling);
+            for gone in [canary, "abcdefgh", "abc12345", "123456789", "secondline123", "usercanary123"] {
+                assert!(!masked.contains(gone), "backup {spelling:?} -> {masked}");
+            }
+        }
+        for doc in [
+            serde_json::json!({"name":"api_key","value":canary}),
+            serde_json::json!({"key":"password","value":canary}),
+            serde_json::json!({"env":"API_KEY","value":canary}),
+            serde_json::json!({"users":canary}),
+            serde_json::json!({"sigs":canary}),
+            serde_json::json!({"passes":canary}),
+            serde_json::json!({"keypair":canary}),
+            serde_json::json!({"refresh":canary}),
+            serde_json::json!({"name":"password","value":123456789}),
+            serde_json::json!({"note": format!("{{\"name\":\"api_key\",\"value\":\"{canary}\"}}")}),
+            serde_json::json!({"base_url":"https://hooks.example/hook/abcdefghijklmnopqrstuv"}),
+        ] {
+            let mut doc = doc;
+            redact_credential_shaped(&mut doc);
+            assert!(!doc.to_string().contains(canary)
+                && !doc.to_string().contains("123456789")
+                && !doc.to_string().contains("abcdefghijklmnopqrstuv"),
+                "backup structured -> {doc}");
+        }
+        // Numeric neighbours and innocuous pairs survive.
+        let masked = mask_embedded_secrets("session_window=3600 token_count=123456");
+        assert!(masked.contains("3600") && masked.contains("123456"),
+            "neighbours masked: {masked}");
+        let mut doc = serde_json::json!({"name":"model","value":"gpt-4o-mini","seed":777888999});
+        redact_credential_shaped(&mut doc);
+        assert!(doc.to_string().contains("gpt-4o-mini")
+            && doc.to_string().contains("777888999"), "kept: {doc}");
     }
 
     #[test]

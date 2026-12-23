@@ -182,16 +182,34 @@ fn admit_passthrough(
     }
 }
 
-fn quota_denied_response(retry_after_ms: u64, limit: &str) -> axum::response::Response {
+fn quota_denied_response(
+    retry_after_ms: u64,
+    limit: &str,
+    earliest_wait_ms: u64,
+) -> axum::response::Response {
+    // A 0/unknown wait still carries Retry-After, floored to a
+    // beat: headerless 429s make clients retry blindly.
+    let retry_after_ms = retry_after_ms.max(1_000);
+    let earliest_wait_ms = earliest_wait_ms.max(1_000).min(retry_after_ms);
+    let sooner = if earliest_wait_ms < retry_after_ms {
+        format!("; earliest lane frees in {earliest_wait_ms}ms")
+    } else {
+        String::new()
+    };
     // In-flight saturation is not quota exhaustion; name it so.
     let (message, code) = if limit == "in-flight" {
         (
-            format!("provider busy (in-flight cap, retry in {retry_after_ms}ms)"),
+            format!("provider busy (in-flight cap, retry in {retry_after_ms}ms{sooner})"),
             "provider_busy",
+        )
+    } else if sooner.is_empty() {
+        (
+            format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)"),
+            "quota_exhausted",
         )
     } else {
         (
-            format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)"),
+            format!("quota exhausted ({limit} limit, reset in {retry_after_ms}ms{sooner})"),
             "quota_exhausted",
         )
     };
@@ -199,13 +217,26 @@ fn quota_denied_response(retry_after_ms: u64, limit: &str) -> axum::response::Re
     err.code = code.to_string();
     err.etype = "rate_limit_error".to_string();
     let mut resp: axum::response::Response = err.into();
-    if retry_after_ms > 0 {
-        let secs = ((retry_after_ms + 999) / 1000).max(1);
-        if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
-            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
-        }
+    let secs = ((earliest_wait_ms + 999) / 1000).max(1);
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
     }
     resp
+}
+
+/// Retry-After to forward on a passthrough response: a 429
+/// always carries one, floored to a beat when upstream sent
+/// none or `0`; other statuses keep the upstream value.
+fn passthrough_retry_after(status: u16, upstream: Option<std::time::Duration>) -> Option<String> {
+    if status == 429 {
+        let secs = upstream
+            .map(|d| (d.as_millis() as u64).div_ceil(1000))
+            .unwrap_or(1)
+            .max(1);
+        Some(secs.to_string())
+    } else {
+        upstream.map(|d| (d.as_millis() as u64).div_ceil(1000).max(1).to_string())
+    }
 }
 
 /// The provider-native id for `model` when it is a routing id addressed
@@ -1973,9 +2004,9 @@ fn search_terminal_error(
 
 /// Fold one search admission denial into the terminal slots.
 /// A true quota denial outranks a Busy (in-flight) sibling in
-/// the naming slot however soon the sibling frees, and only
-/// true quota feeds the terminal Retry-After signal: Busy
-/// masking quota here diverged from dispatch.
+/// the naming slot however soon the sibling frees, but the
+/// Retry-After signal is the earliest freeing lane: naming
+/// quota must not over-wait a busy sibling that frees sooner.
 fn note_search_denial(
     quota_denial: &mut Option<(u64, &'static str, bool)>,
     quota_retry_after_ms: &mut Option<u64>,
@@ -1990,7 +2021,7 @@ fn note_search_denial(
     if replace {
         *quota_denial = Some(denial);
     }
-    if denial.2 && denial.0 > 0 {
+    if denial.0 > 0 {
         *quota_retry_after_ms =
             Some(quota_retry_after_ms.map_or(denial.0, |known| known.min(denial.0)));
     }
@@ -2054,9 +2085,9 @@ async fn execute_search(
     let mut last_provider: Option<String> = None;
     let mut last_account: Option<String> = None;
     let mut quota_denial: Option<(u64, &'static str, bool)> = None;
-    // Earliest quota reset signal (local denial or upstream 429
-    // Retry-After): alternatives free at the earliest reset, so
-    // the terminal 429 promises that, not the last candidate's.
+    // Earliest freeing signal (local denial incl. busy, or
+    // upstream 429 Retry-After): the terminal 429 promises
+    // that, not the last candidate's longer wait.
     let mut quota_retry_after_ms: Option<u64> = None;
     let mut dispatched_any = false;
     // Quota-only combo steps are a reserve: tried only after an earlier
@@ -2301,7 +2332,11 @@ async fn execute_search(
     if !dispatched_any {
         if let Some((retry_after_ms, limit, _quota)) = quota_denial {
             ctx.log(&state, None, None, 429, Default::default());
-            return quota_denied_response(retry_after_ms, limit);
+            return quota_denied_response(
+                retry_after_ms,
+                limit,
+                quota_retry_after_ms.unwrap_or(retry_after_ms),
+            );
         }
     }
     let error = search_terminal_error(last_error, held_quota_only, quota_retry_after_ms);
@@ -3840,7 +3875,7 @@ async fn forward_passthrough_attempt(
         Ok(permit) => permit,
         Err((retry_after_ms, limit, _quota_exhausted)) => {
             ctx.log(&state, Some(&provider), account_label, 429, Default::default());
-            return quota_denied_response(retry_after_ms, limit);
+            return quota_denied_response(retry_after_ms, limit, retry_after_ms);
         }
     };
 
@@ -3969,15 +4004,14 @@ async fn forward_passthrough_attempt(
                 .to_string();
             // Response fidelity: Retry-After, request id, download
             // filename and rate-limit headers used to be stripped.
-            let forward_response_headers: Vec<(String, String)> = r
+            let mut forward_response_headers: Vec<(String, String)> = r
                 .headers()
                 .iter()
                 .filter(|(name, _)| {
                     let name = name.as_str();
                     matches!(
                         name,
-                        "retry-after"
-                            | "x-request-id"
+                        "x-request-id"
                             | "content-disposition"
                             | "content-range"
                             | "accept-ranges"
@@ -3991,6 +4025,9 @@ async fn forward_passthrough_attempt(
                         .map(|v| (name.to_string(), v.to_string()))
                 })
                 .collect();
+            if let Some(value) = passthrough_retry_after(status.as_u16(), retry_after) {
+                forward_response_headers.push(("retry-after".to_string(), value));
+            }
             if (gemini_embedding_model.is_some() || sub == "embeddings") && status.is_success() {
                     let idle = std::time::Duration::from_millis(
                         state.effective_timeouts().stream_idle_ms.max(1),
@@ -4197,8 +4234,8 @@ mod tests {
         let held = super::search_terminal_error(None, true, None);
         assert_eq!(held.status, 503);
         // Denial folding matrix: true quota outranks Busy in
-        // either order and alone feeds Retry-After; Busy alone
-        // still names itself.
+        // naming in either order; Retry-After is the earliest
+        // freeing lane; Busy alone still names itself.
         for (denials, expected) in [
             (vec![(5_000, "in-flight", false), (60_000, "rpm", true)], (60_000, "rpm", true)),
             (vec![(60_000, "rpm", true), (5_000, "in-flight", false)], (60_000, "rpm", true)),
@@ -4207,23 +4244,67 @@ mod tests {
         ] {
             let mut slot = None;
             let mut signal = None;
-            for denial in denials {
-                super::note_search_denial(&mut slot, &mut signal, denial);
+            for denial in &denials {
+                super::note_search_denial(&mut slot, &mut signal, *denial);
             }
             assert_eq!(slot, Some(expected));
-            assert_eq!(signal, expected.2.then_some(expected.0));
+            // Signal is the earliest freeing lane, busy included.
+            let earliest = denials.iter().map(|d| d.0).min();
+            assert_eq!(signal, earliest);
         }
         // Busy (in-flight) denial: still 429 + Retry-After, but
         // it is saturation, not quota exhaustion (admit kind
         // false, so the reserve stays locked).
         for limit in ["in-flight", "rpm"] {
-            let resp = super::quota_denied_response(5_000, limit);
+            let resp = super::quota_denied_response(5_000, limit, 5_000);
             assert_eq!(resp.status(), 429);
             assert_eq!(
                 resp.headers()
                     .get(axum::http::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok()),
                 Some("5")
+            );
+        }
+    }
+
+    #[test]
+    fn block6_search_earliest_wait_and_passthrough_zero_retry_after() {
+        // Naming stays quota, but Retry-After must not over-wait
+        // a busy sibling that frees sooner, in either order.
+        for denials in [
+            vec![(5_000, "in-flight", false), (60_000, "rpm", true)],
+            vec![(60_000, "rpm", true), (5_000, "in-flight", false)],
+        ] {
+            let mut slot = None;
+            let mut signal = None;
+            for denial in denials {
+                super::note_search_denial(&mut slot, &mut signal, denial);
+            }
+            assert_eq!(slot, Some((60_000, "rpm", true)), "quota names terminal");
+            assert_eq!(signal, Some(5_000), "earliest freeing lane is the wait");
+        }
+        // Passthrough 429 with a 0/unknown wait still carries
+        // Retry-After (floored to a beat), for quota and busy.
+        assert_eq!(super::passthrough_retry_after(429, None).as_deref(), Some("1"));
+        assert_eq!(
+            super::passthrough_retry_after(429, Some(std::time::Duration::ZERO)).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            super::passthrough_retry_after(429, Some(std::time::Duration::from_secs(30)))
+                .as_deref(),
+            Some("30")
+        );
+        assert_eq!(super::passthrough_retry_after(500, None), None);
+        for limit in ["rpm", "in-flight", "quota"] {
+            let resp = super::quota_denied_response(0, limit, 0);
+            assert_eq!(resp.status(), 429);
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{limit}"
             );
         }
     }

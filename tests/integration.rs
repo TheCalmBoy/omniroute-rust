@@ -577,6 +577,13 @@ async fn zen_accounts_chat(
         .as_ref()
         .and_then(|plan| plan.get(&token).copied());
     if let Some(remaining) = remaining {
+        if remaining == -2 {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"type":"error","error":{"type":"server_error","message":"mock sibling exploded"}})),
+            )
+                .into_response();
+        }
         if remaining == 0 {
             let mut response = (
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -1967,6 +1974,63 @@ async fn opencode_free_lane_rotates_accounts_and_then_skips_locally() {
         .collect();
     assert!(named.contains(&"account conn-alpha-0001"), "{named:?}");
     assert!(named.contains(&"account conn-bravo-0002"), "{named:?}");
+}
+
+/// BLOCK6 L1 free lane: A=quota 429 rotates, B=500 terminal.
+/// Proven quota must survive B and unlock the quota-only reserve.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn block6_free_rotation_quota_then_500_unlocks_reserve() {
+    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_free_lane_state();
+    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
+    let (mock_base, _seen) = spawn_mock().await;
+    install_free_account_plan(&[("acct-a", 0), ("acct-b", -2)], Some(30));
+    let dir = tempfile::tempdir().unwrap();
+    let state = free_lane_pool_state(
+        dir.path(),
+        &mock_base,
+        &[("conn-alpha-0001", "acct-a"), ("conn-bravo-0002", "acct-b")],
+        |cfg| {
+            cfg.opencode_free_session_fallback = false;
+            cfg.opencode_free_learned_min_samples = 0;
+        },
+    );
+    state.combos.upsert(omniroute_rust::server::combos_admin::ManagedCombo {
+        id: "combo_block6_free".into(),
+        name: "block6-free-reserve".into(),
+        strategy: Some("priority".into()),
+        targets: vec![
+            omniroute_rust::server::combos_admin::ComboTarget {
+                target: "opencode-zen/zen-test-free".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            omniroute_rust::server::combos_admin::ComboTarget {
+                target: "openai-compatible-beta/mock-model".into(),
+                enabled: true,
+                fallback_only_on_quota_exhaustion: true,
+                ..Default::default()
+            },
+        ],
+        enabled: true,
+        ..Default::default()
+    });
+    let gw = spawn_gateway(Arc::new(state)).await;
+    let response = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({
+            "model": "block6-free-reserve",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    assert_eq!(free_account_calls(), vec!["acct-a", "acct-b"], "A quota then B 500");
+    assert_eq!(status, 200, "reserve must dispatch and serve: {body}");
 }
 
 /// Two accounts of the same model answering the daily 429 inside the probe

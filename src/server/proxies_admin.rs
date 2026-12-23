@@ -753,12 +753,10 @@ pub struct ProxyStore {
     write_lock: Mutex<()>,
     path: std::path::PathBuf,
     clients: RwLock<HashMap<String, reqwest::Client>>,
-    /// Set when the on-disk document could not be loaded. Surfaced on
-    /// `GET /v1/proxies` so a lost registry/chain is never silent.
-    load_error: Option<String>,
-    /// True when an unreadable original could not be quarantined: every
-    /// mutation is refused rather than overwriting it.
-    write_blocked: bool,
+    /// Boot load verdict (surfaced on `GET /v1/proxies` so a lost
+    /// registry/chain is never silent), revisable by a restore
+    /// reload that lands a valid document.
+    health: crate::StoreHealth,
 }
 
 impl std::fmt::Debug for ProxyStore {
@@ -992,24 +990,19 @@ impl ProxyStore {
             write_lock: Mutex::new(()),
             path,
             clients: RwLock::new(HashMap::new()),
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
         }
     }
 
     /// Why the on-disk document did not load, if it did not.
-    pub fn load_error(&self) -> Option<&str> {
-        self.load_error.as_deref()
+    pub fn load_error(&self) -> Option<String> {
+        self.health.load_error()
     }
 
     fn ensure_writable(&self) -> Result<(), String> {
-        if self.write_blocked {
-            Err(self
-                .load_error
-                .clone()
-                .unwrap_or_else(|| "proxy store is not writable".to_string()))
-        } else {
-            Ok(())
+        match self.health.persist_blocked("proxy store is not writable") {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -1048,17 +1041,24 @@ impl ProxyStore {
     pub fn reload(&self) {
         let _guard = self.lock_writes();
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => {
-                if let Ok(value) = serde_json::from_str::<StoreFile>(&text) {
+            Ok(text) => match serde_json::from_str::<StoreFile>(&text) {
+                Ok(value) => {
                     *self.inner.write().unwrap_or_else(|e| e.into_inner()) = value;
                     self.clients.write().unwrap_or_else(|e| e.into_inner()).clear();
+                    self.health.clear_after_reload();
                 }
-            }
+                Err(e) => self.health.block_after_reload(format!(
+                    "proxies.json is corrupt ({e}); writes blocked"
+                )),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
                 self.clients.write().unwrap_or_else(|e| e.into_inner()).clear();
+                self.health.clear_after_reload();
             }
-            Err(_) => {}
+            Err(e) => self.health.block_after_reload(format!(
+                "proxies.json cannot be read ({e}); writes blocked"
+            )),
         }
     }
 

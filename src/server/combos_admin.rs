@@ -893,8 +893,7 @@ fn combo_cycle_through(list: &[ManagedCombo], candidate: &ManagedCombo) -> bool 
 pub struct ComboStore {
     combos: RwLock<Vec<ManagedCombo>>,
     path: PathBuf,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
     /// Bumped on every mutation (in `persist`): dashboard caches
     /// key on it so combo edits show immediately, not after TTL.
     generation: std::sync::atomic::AtomicU64,
@@ -932,8 +931,7 @@ impl ComboStore {
         Self {
             combos: RwLock::new(combos),
             path,
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
             generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -945,7 +943,8 @@ impl ComboStore {
     pub fn reload(&self) {
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
-                if let Ok(mut combos) = serde_json::from_str::<Vec<ManagedCombo>>(&text) {
+                match serde_json::from_str::<Vec<ManagedCombo>>(&text) {
+                    Ok(mut combos) => {
                     // Same dedupe as load: duplicate ids/names from a
                     // restore must not resurrect shadow records.
                     let mut seen_ids = std::collections::HashSet::new();
@@ -958,14 +957,22 @@ impl ComboStore {
                     *self.combos.write().unwrap_or_else(|e| e.into_inner()) = combos;
                     self.generation
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.health.clear_after_reload();
+                    }
+                    Err(e) => self.health.block_after_reload(format!(
+                        "combos.json is corrupt ({e}); writes blocked"
+                    )),
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.combos.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
                 self.generation
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.clear_after_reload();
             }
-            Err(_) => {}
+            Err(e) => self.health.block_after_reload(format!(
+                "combos.json cannot be read ({e}); writes blocked"
+            )),
         }
     }
 
@@ -986,14 +993,9 @@ impl ComboStore {
                 }
             }
         }
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(format!(
-                "persist blocked: {}",
-                self.load_error
-                    .clone()
-                    .unwrap_or_else(|| "combo store is read-only".to_string())
-            ));
-        }
+        self.health
+            .check_persist("combo store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Atomic replace (unique tmp + fsync + rename), never a truncating
@@ -1275,8 +1277,7 @@ impl QuotaOverride {
 pub struct QuotaStore {
     overrides: RwLock<Vec<QuotaOverride>>,
     path: PathBuf,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
 }
 
 impl QuotaStore {
@@ -1285,50 +1286,52 @@ impl QuotaStore {
         let mut seen = std::collections::HashSet::new();
         let (overrides, load_error, write_blocked) =
             crate::load_json_array_salvage::<QuotaOverride, _>(&path, |row| {
-                !row.provider.trim().is_empty() && seen.insert(row.provider.clone())
+                row.validate().is_ok() && seen.insert(row.provider.clone())
             });
         Self {
             overrides: RwLock::new(overrides),
             path,
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
         }
     }
 
     pub fn reload(&self) {
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
-                if let Ok(value) = serde_json::from_str::<Vec<QuotaOverride>>(&text) {
-                    // Same salvage predicate as boot: empty-provider
+                match serde_json::from_str::<Vec<QuotaOverride>>(&text) {
+                    Ok(value) => {
+                    // Same salvage predicate as boot: owner-invalid
                     // and duplicate-provider rows are dropped, never
                     // installed raw by a restore reload.
                     let mut seen = std::collections::HashSet::new();
                     let value: Vec<QuotaOverride> = value
                         .into_iter()
                         .filter(|row| {
-                            !row.provider.trim().is_empty()
-                                && seen.insert(row.provider.clone())
+                            row.validate().is_ok() && seen.insert(row.provider.clone())
                         })
                         .collect();
                     *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = value;
+                    self.health.clear_after_reload();
+                    }
+                    Err(e) => self.health.block_after_reload(format!(
+                        "quotas.json is corrupt ({e}); writes blocked"
+                    )),
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                self.health.clear_after_reload();
             }
-            Err(_) => {}
+            Err(e) => self.health.block_after_reload(format!(
+                "quotas.json cannot be read ({e}); writes blocked"
+            )),
         }
     }
 
     fn persist(&self, list: &[QuotaOverride]) -> Result<(), String> {
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(format!(
-                "persist blocked: {}",
-                self.load_error
-                    .clone()
-                    .unwrap_or_else(|| "quota store is read-only".to_string())
-            ));
-        }
+        self.health
+            .check_persist("quota store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
         // Atomic replace, same reasoning as ComboStore::persist: a torn
         // quotas.json parses as "no overrides" on the next boot.
         let text = serde_json::to_string_pretty(list)
@@ -1455,6 +1458,32 @@ mod validation_tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn block6_quota_override_reload_and_boot_validate_rows() {
+        // Reload/boot must apply owner validation, not only
+        // empty/duplicate salvage: invalid cutoff/rpm/concurrent/
+        // balance/label rows never install.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("quotas.json"),
+            r#"[{"provider":"good","cutoff":5},{"provider":"neg","cutoff":-1},{"provider":"huge","cutoff":100001},{"provider":"rpm","rpm":100001},{"provider":"conc","concurrent":10001}]"#,
+        )
+        .unwrap();
+        let store = QuotaStore::new(dir.path());
+        let providers: Vec<String> =
+            store.list().into_iter().map(|row| row.provider).collect();
+        assert_eq!(providers, vec!["good".to_string()], "boot validates");
+        std::fs::write(
+            dir.path().join("quotas.json"),
+            r#"[{"provider":"good2","cutoff":5},{"provider":"neg2","cutoff":-2}]"#,
+        )
+        .unwrap();
+        store.reload();
+        let providers: Vec<String> =
+            store.list().into_iter().map(|row| row.provider).collect();
+        assert_eq!(providers, vec!["good2".to_string()], "reload validates");
     }
 
     #[test]

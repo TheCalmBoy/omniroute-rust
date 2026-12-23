@@ -160,8 +160,7 @@ impl CapabilityOverride {
 pub struct CapabilityOverrideStore {
     overrides: RwLock<Vec<CapabilityOverride>>,
     path: PathBuf,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
 }
 
 impl CapabilityOverrideStore {
@@ -180,24 +179,28 @@ impl CapabilityOverrideStore {
         Self {
             overrides: RwLock::new(overrides),
             path,
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
         }
     }
 
     pub fn reload(&self) {
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => {
-                if let Ok(value) = serde_json::from_str::<Vec<CapabilityOverride>>(&text) {
+            Ok(text) => match serde_json::from_str::<Vec<CapabilityOverride>>(&text) {
+                Ok(value) => {
                     *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = value;
-                    
+                    self.health.clear_after_reload();
                 }
-            }
+                Err(e) => self.health.block_after_reload(format!(
+                    "model-capability-overrides.json is corrupt ({e}); writes blocked"
+                )),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
-                
+                self.health.clear_after_reload();
             }
-            Err(_) => {}
+            Err(e) => self.health.block_after_reload(format!(
+                "model-capability-overrides.json cannot be read ({e}); writes blocked"
+            )),
         }
     }
 
@@ -218,12 +221,7 @@ impl CapabilityOverrideStore {
     }
 
     fn persist(&self, list: &[CapabilityOverride]) -> Result<(), String> {
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(self
-                .load_error
-                .clone()
-                .unwrap_or_else(|| "capability override store is read-only".to_string()));
-        }
+        self.health.check_persist("capability override store is read-only")?;
         let payload = serde_json::to_string_pretty(list)
             .map_err(|e| format!("serialize capability overrides failed: {e}"))?;
         crate::write_secret_file(&self.path, &payload)

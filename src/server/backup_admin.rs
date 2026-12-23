@@ -707,6 +707,9 @@ pub async fn create(
     require_operator(&state, &headers)?;
     let full = q.full_redacted()?;
     let documents = q.documents()?;
+    // Same unflushed-counter rule as the pre-restore snapshot:
+    // a manual snapshot is an undo point too.
+    state.flush_persisted_state();
     let backup = backup::export_filtered_with_session_file(&state.config.data_dir, !full, documents.as_deref(), Some(&state.config.opencode_free_session_memo_file))
         .map_err(export_error)?;
     let snap = write_snapshot(&state.config.data_dir, &backup)?;
@@ -791,6 +794,7 @@ pub async fn export_current(
     require_operator(&state, &headers)?;
     let full = q.full_redacted()?;
     let documents = q.documents()?;
+    state.flush_persisted_state();
     let backup = backup::export_filtered_with_session_file(&state.config.data_dir, !full, documents.as_deref(), Some(&state.config.opencode_free_session_memo_file))
         .map_err(export_error)?;
     // A full export carries every credential: the read itself is
@@ -1020,6 +1024,16 @@ async fn sqlite_restore(
         } else {
             Some(pre_restore_snapshot(&task_state)?)
         };
+        // Panic/rollback reload guard: armed before the import,
+        // disarmed only once the outcome is known and any
+        // landed writes have been reloaded explicitly. A
+        // no-write failure disarms without reloading, so dirty
+        // in-memory counters are not discarded for nothing.
+        let mut reload_guard = if dry_run {
+            None
+        } else {
+            Some(reload_guard(&task_state))
+        };
         let path = upload.path.clone();
         let result = crate::server::sqlite_import::import_sqlite_path_selected(
             &data_dir,
@@ -1033,6 +1047,9 @@ async fn sqlite_restore(
         drop(upload);
         if !dry_run && sqlite_import_landed_writes(&result) {
             reload_after_restore(&task_state);
+        }
+        if let Some(guard) = &mut reload_guard {
+            guard.disarm();
         }
         Ok::<_, ApiError>((pre_restore_snapshot_id, result))
     })
@@ -1127,10 +1144,11 @@ pub async fn inspect(
     // documents= narrows the inspected backup exactly like a
     // selective restore would, instead of being ignored (Eli major).
     let parsed = select_documents(backup::parse_upload(&bytes).map_err(bad_request)?, &q)?;
-    let preview = backup::preview_backup(
+    let preview = backup::preview_backup_with_host(
         &parsed,
         q.allow_redacted()?,
         pending_history_present(&state.config.data_dir),
+        host_auth_state(&state),
     )
     .map_err(bad_request)?;
     let mut value = serde_json::to_value(parsed.summary())
@@ -1154,10 +1172,81 @@ pub async fn inspect(
     Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
 }
 
+/// This host's auth state for preview/restore warnings: what
+/// login actually falls back to if the backup deletes or
+/// replaces the password record (Eli BLOCK6 B1).
+fn host_auth_state(state: &Arc<AppState>) -> backup::HostAuthState {
+    backup::HostAuthState::for_data_dir(
+        &state.config.data_dir,
+        state.config.admin_password.is_some(),
+    )
+}
+
+/// Reload-on-drop guard for restore paths (Eli BLOCK6 major):
+/// a restore that fails after rollback, or panics mid-apply,
+/// must still reload in-memory stores from whatever is on disk
+/// — otherwise stale pre-restore state stays live and the next
+/// mutation overwrites the (rolled-back or partially applied)
+/// documents. Explicit success reload disarms it. The reload
+/// itself is panic-caught so a failing reload during unwind
+/// cannot abort the process.
+struct ReloadGuard<F: FnOnce()> {
+    action: Option<F>,
+}
+
+impl<F: FnOnce()> ReloadGuard<F> {
+    fn arm(action: F) -> Self {
+        Self {
+            action: Some(action),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.action = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for ReloadGuard<F> {
+    fn drop(&mut self) {
+        if let Some(action) = self.action.take() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).is_err() {
+                tracing::error!("reload after failed/panicked restore also panicked");
+            }
+        }
+    }
+}
+
+fn reload_guard(state: &Arc<AppState>) -> ReloadGuard<impl FnOnce()> {
+    let state = Arc::clone(state);
+    ReloadGuard::arm(move || reload_after_restore(&state))
+}
+
 /// Reload in-memory stores after a restore so restored keys/connections/
 /// combos/settings are live immediately and the next mutation cannot
 /// overwrite the restore with stale state. History still needs restart.
 fn reload_after_restore(state: &Arc<AppState>) {
+    // Vault lock on auth generation move (Eli BLOCK6 B3): a
+    // restore that replaces/deletes the password record must
+    // force-lock the redaction vault exactly like a password
+    // change does, or the unlocked key rides through to the
+    // next login under a different (or CHANGEME) password. The
+    // guard runs on panic unwind too; an unchanged record
+    // (filtered restore / sqlite import) leaves the vault be.
+    struct VaultLockOnGenerationMove<'a> {
+        state: &'a Arc<AppState>,
+        generation: u64,
+    }
+    impl Drop for VaultLockOnGenerationMove<'_> {
+        fn drop(&mut self) {
+            if self.state.auth.record_generation() != self.generation {
+                self.state.secret_redaction.lock_vault_forced();
+            }
+        }
+    }
+    let _vault_guard = VaultLockOnGenerationMove {
+        state,
+        generation: state.auth.record_generation(),
+    };
     let mut providers: std::collections::BTreeSet<String> = state
         .provider_connections
         .all_unmasked()
@@ -1227,6 +1316,26 @@ fn reload_after_restore(state: &Arc<AppState>) {
 /// Failure refuses the restore: no snapshot, no overwrite.
 #[allow(clippy::result_large_err)]
 fn pre_restore_snapshot(state: &Arc<AppState>) -> Result<String, ApiError> {
+    // Flush dirty counters first (Eli BLOCK6 major): the export
+    // reads disk, and spend/quota/aggregate counters live in
+    // memory between debounced saves — an unflushed snapshot
+    // makes undo roll them back. Callers hold the restore
+    // writer gate; the gate is reentrant per thread so the
+    // flush savers can take it here instead of deadlocking or
+    // skipping.
+    state.flush_persisted_state();
+    // The one flush that reports failure: if key counters still
+    // cannot land, the snapshot would be a stale undo point —
+    // refuse the restore like any other snapshot failure. (A
+    // second flush after a successful first is a no-op.)
+    state.api_keys.flush().map_err(|e| {
+        ApiError::new(
+            500,
+            format!(
+                "pre-restore snapshot failed, restore refused: api key counters could not be flushed: {e}"
+            ),
+        )
+    })?;
     // History included: this snapshot's whole job is undo, and a
     // restore that staged a bad history.db must be roll-back-able
     // (GAP6 G6). complete:true now means what it says.
@@ -1304,10 +1413,11 @@ pub async fn restore_upload(
     )?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
-        let preview = backup::preview_backup(
+        let preview = backup::preview_backup_with_host(
             &backup,
             allow_redacted,
             pending_history_present(&state.config.data_dir),
+            host_auth_state(&state),
         )
         .map_err(bad_request)?;
         return Ok(no_store(axum::response::IntoResponse::into_response(Json(
@@ -1344,9 +1454,14 @@ pub async fn restore_upload(
     // would resurrect pre-restore counters over restored docs.
     let _writer_gate = backup::restore_writer_gate();
     let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
-    let report = backup::restore_with_session_file(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file))
+    // Armed before the first document write: a rollback error
+    // or panic still reloads from disk instead of leaving
+    // stale in-memory stores live over the rolled-back state.
+    let mut reload_guard = reload_guard(&state);
+    let report = backup::restore_with_host_state(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file), host_auth_state(&state))
         .map_err(bad_request)?;
     reload_after_restore(&state);
+    reload_guard.disarm();
     drop(_writer_gate);
     state.audit(
         "backup.restore",
@@ -1386,10 +1501,11 @@ pub async fn restore_saved(
     let dry_run = q.dry_run()?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
-        let preview = backup::preview_backup(
+        let preview = backup::preview_backup_with_host(
             &backup,
             allow_redacted,
             pending_history_present(&state.config.data_dir),
+            host_auth_state(&state),
         )
         .map_err(bad_request)?;
         return Ok(Json(serde_json::json!({
@@ -1421,9 +1537,14 @@ pub async fn restore_saved(
     // gated section.
     let _writer_gate = backup::restore_writer_gate();
     let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
-    let report = backup::restore_with_session_file(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file))
+    // Armed before the first document write: a rollback error
+    // or panic still reloads from disk instead of leaving
+    // stale in-memory stores live over the rolled-back state.
+    let mut reload_guard = reload_guard(&state);
+    let report = backup::restore_with_host_state(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file), host_auth_state(&state))
         .map_err(bad_request)?;
     reload_after_restore(&state);
+    reload_guard.disarm();
     drop(_writer_gate);
     state.audit(
         "backup.restore",
@@ -1974,5 +2095,146 @@ mod flag_inventory_tests {
         // Absent still defaults.
         assert!(!RestoreQuery::default().allow_redacted().unwrap());
         assert_eq!(FullQuery::default().requested_full().unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod block6_tests {
+    use super::*;
+
+    fn vault_locked(state: &Arc<AppState>) -> bool {
+        state
+            .secret_redaction
+            .document()
+            .pointer("/vault/locked")
+            .and_then(|v| v.as_bool())
+            .expect("vault locked status")
+    }
+
+    #[test]
+    fn block6_vault_locks_when_restore_moves_auth_generation() {
+        // B3: replacing/deleting the password record via restore
+        // force-locks the vault; an unchanged record does not.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        state
+            .secret_redaction
+            .unlock_vault("vault-passphrase".to_string())
+            .unwrap();
+        assert!(!vault_locked(&state));
+        // Unchanged auth record: vault stays unlocked.
+        reload_after_restore(&state);
+        assert!(!vault_locked(&state), "unchanged record keeps vault");
+        // Restored different record: generation moves, vault locks.
+        let other = tempfile::tempdir().unwrap();
+        let _ = crate::server::security::AuthStore::new(
+            other.path(),
+            Some("restored-password".into()),
+        );
+        std::fs::copy(
+            other.path().join("dashboard-auth.json"),
+            dir.path().join("dashboard-auth.json"),
+        )
+        .unwrap();
+        reload_after_restore(&state);
+        assert!(vault_locked(&state), "auth replacement locks vault");
+        // Deleted record (CHANGEME fallback): locks again.
+        state
+            .secret_redaction
+            .unlock_vault("vault-passphrase".to_string())
+            .unwrap();
+        assert!(!vault_locked(&state));
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        reload_after_restore(&state);
+        assert!(vault_locked(&state), "auth deletion locks vault");
+    }
+
+    #[test]
+    fn block6_reload_guard_fires_on_rollback_and_panic_not_on_disarm() {
+        // Major: rollback error / panic paths reload; explicit
+        // success reload disarms.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        // Early return (rollback error shape).
+        {
+            let c = count.clone();
+            let _guard = ReloadGuard::arm(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // Panic unwind.
+        let c = count.clone();
+        let result = std::panic::catch_unwind(move || {
+            let c2 = c.clone();
+            let _guard = ReloadGuard::arm(move || {
+                c2.fetch_add(1, Ordering::SeqCst);
+            });
+            panic!("simulated restore panic");
+        });
+        assert!(result.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // Disarmed after explicit reload: no double reload.
+        {
+            let c = count.clone();
+            let mut guard = ReloadGuard::arm(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+            guard.disarm();
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // A panicking reload during unwind is caught, not abort.
+        let result = std::panic::catch_unwind(|| {
+            let _guard = ReloadGuard::arm(|| panic!("reload panic"));
+            panic!("restore panic");
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn block6_pre_restore_snapshot_flushes_dirty_counters() {
+        // Major: the undo snapshot must carry counters that only
+        // exist in memory (throttled spend), flushed under the
+        // restore writer gate without deadlocking.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let created = state.api_keys.create(
+            "capped",
+            "default",
+            Some("all"),
+            vec![],
+            vec![],
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
+        );
+        // First spend persists (throttle window open); second is
+        // dirty in memory only.
+        state.api_keys.record_spend(&created.id, Some(0.5));
+        state.api_keys.record_spend(&created.id, Some(0.25));
+        let _writer_gate = backup::restore_writer_gate();
+        let snapshot_id = pre_restore_snapshot(&state).unwrap();
+        drop(_writer_gate);
+        let snapshot = load_snapshot(dir.path(), &snapshot_id).unwrap();
+        let keys_doc = snapshot
+            .file("api-keys.json")
+            .and_then(|f| f.json.as_deref())
+            .expect("snapshot carries api-keys.json");
+        let keys: serde_json::Value = serde_json::from_str(keys_doc).unwrap();
+        let cost = keys[0]["cost_usd"].as_f64().unwrap();
+        assert!(
+            (cost - 0.75).abs() < 1e-9,
+            "snapshot cost {cost} must include unflushed spend"
+        );
     }
 }
