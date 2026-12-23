@@ -843,6 +843,29 @@ impl AuthStore {
         }
     }
 
+    /// Is a session+password proof captured at `generation` still
+    /// current? The check half of [`Self::apply_with_current_proof`]
+    /// for gated writers that hold the writer gate themselves
+    /// across recheck+write (Eli BLOCK8 credential-proof choke):
+    /// every in-process revoker (restore reload, rotation, logout,
+    /// adoption) crosses that gate, so a current verdict under it
+    /// cannot be revoked before the writer lands. The on-disk
+    /// record is checked too, so an unadopted external reset
+    /// refuses even when its mtime+len stamp would fool
+    /// `session_valid`'s fast path.
+    pub fn proof_current(&self, session: &str, generation: u64) -> bool {
+        let _io = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        let record = self.record.read().unwrap_or_else(|e| e.into_inner());
+        if self.record_generation() != generation || !self.disk_record_matches(&record) {
+            return false;
+        }
+        let now = now_ms();
+        match self.sessions.get(&session_key(session)) {
+            Some(entry) => entry.0 > now && entry.1 == generation,
+            None => false,
+        }
+    }
+
     fn clear_load_error(&self) {
         *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

@@ -630,6 +630,18 @@ fn require_operator(
     crate::server::auth::require_operator(state, headers, "backup")
 }
 
+/// Stale operator proof (Eli BLOCK8): the session was evicted
+/// (or the open-dev default closed) by a restore/rotation that
+/// landed while this request streamed its upload or waited on
+/// the writer gate. Nothing was written; log in and retry.
+#[allow(clippy::result_large_err)]
+fn stale_operator_proof() -> ApiError {
+    ApiError::new(
+        401,
+        "operator session is no longer current; log in again and retry",
+    )
+}
+
 
 /// One state-replacing apply at a time across backup restore and sqlite
 /// import: two tabs (or an import racing a restore) must not interleave
@@ -704,9 +716,21 @@ pub async fn create(
     headers: HeaderMap,
     Query(q): Query<FullQuery>,
 ) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
+    // Proof captured before authorization (Eli BLOCK8): the
+    // flush below waits on the writer gate, so the proof is
+    // rechecked inside that gate and held across flush +
+    // export + write — a session evicted by the restore it
+    // waited out must not snapshot the restored credentials.
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     require_operator(&state, &headers)?;
     let full = q.full_redacted()?;
     let documents = q.documents()?;
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        return Err(stale_operator_proof());
+    };
     // Same unflushed-counter rule as the pre-restore snapshot:
     // a manual snapshot is an undo point too.
     state.flush_persisted_state();
@@ -722,6 +746,7 @@ pub async fn create(
             tracing::info!(target: "backup", pruned = removed.len(), keep, "snapshot store pruned");
         }
     }
+    drop(writer_gate);
     state.audit(
         "backup.create",
         format!("id={} mode={} full={full}", snap.id, snap.mode),
@@ -791,12 +816,24 @@ pub async fn export_current(
     headers: HeaderMap,
     Query(q): Query<FullQuery>,
 ) -> Result<Response, ApiError> {
+    // Proof captured before authorization, rechecked inside
+    // the writer gate across flush + export (Eli BLOCK8; see
+    // create): a stale session must not download the restored
+    // credentials after waiting out a restore in the flush.
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     require_operator(&state, &headers)?;
     let full = q.full_redacted()?;
     let documents = q.documents()?;
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        return Err(stale_operator_proof());
+    };
     state.flush_persisted_state();
     let backup = backup::export_filtered_with_session_file(&state.config.data_dir, !full, documents.as_deref(), Some(&state.config.opencode_free_session_memo_file))
         .map_err(export_error)?;
+    drop(writer_gate);
     // A full export carries every credential: the read itself is
     // audited, like a key reveal.
     state.audit("backup.export", format!("full={full}"), true);
@@ -981,6 +1018,7 @@ async fn sqlite_restore(
     upload: UploadTemp,
     dry_run: bool,
     guard: Option<ApplyGuard>,
+    proof: Option<crate::server::auth::CredentialProof>,
 ) -> Result<Response, ApiError> {
     q.reject_json_only_flags()?;
     let allow_without = bool_flag(&q.allow_without_credentials)?;
@@ -1014,10 +1052,28 @@ async fn sqlite_restore(
     // so cancellation cannot skip it after writes landed.
     let (pre_restore_snapshot_id, result) = tokio::task::spawn_blocking(move || {
         let _guard = guard;
+        // Proof recheck (Eli BLOCK8): the operator check ran
+        // before the streamed upload; a session evicted during
+        // the upload or the gate wait must not import. Apply
+        // rechecks inside the writer gate, before the
+        // pre-restore snapshot; dry-run rechecks before the
+        // preview reads live state.
         let _writer_gate = if dry_run {
+            if !proof
+                .as_ref()
+                .is_some_and(|proof| proof.still_current(&task_state))
+            {
+                return Err(stale_operator_proof());
+            }
             None
         } else {
-            Some(backup::restore_writer_gate())
+            match proof
+                .as_ref()
+                .and_then(|proof| proof.acquire_writer_gate(&task_state))
+            {
+                Some(guard) => Some(guard),
+                None => return Err(stale_operator_proof()),
+            }
         };
         // Generation captured at gate acquisition, before the
         // snapshot/import (Eli BLOCK7; see reload_after_restore).
@@ -1129,6 +1185,10 @@ pub async fn inspect(
     Query(q): Query<RestoreQuery>,
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
+    // Proof captured before authorization + streamed upload
+    // (Eli BLOCK8), rechecked before the preview reads live
+    // state.
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     require_operator(&state, &headers)?;
     // Inspect never writes: an explicit dry_run=0 asks for an apply
     // this endpoint cannot do, so it is refused by name.
@@ -1140,13 +1200,19 @@ pub async fn inspect(
     }
     let upload = stream_upload_for(&state.config.data_dir, &headers, body, true).await?;
     if upload.is_sqlite() {
-        return sqlite_restore(&state, &headers, &q, upload, true, None).await;
+        return sqlite_restore(&state, &headers, &q, upload, true, None, proof).await;
     }
     q.reject_sqlite_only_flags()?;
     let bytes = json_upload_bytes(&upload)?;
     // documents= narrows the inspected backup exactly like a
     // selective restore would, instead of being ignored (Eli major).
     let parsed = select_documents(backup::parse_upload(&bytes).map_err(bad_request)?, &q)?;
+    if !proof
+        .as_ref()
+        .is_some_and(|proof| proof.still_current(&state))
+    {
+        return Err(stale_operator_proof());
+    }
     let preview = backup::preview_backup_with_host(
         &parsed,
         q.allow_redacted()?,
@@ -1394,6 +1460,13 @@ pub async fn restore_upload(
     Query(q): Query<RestoreQuery>,
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
+    // Proof captured before authorization + streamed upload
+    // (Eli BLOCK8): rechecked inside the writer gate before
+    // the pre-restore snapshot (apply) or before the preview
+    // (dry-run), so a session evicted during the upload or
+    // the gate wait cannot restore over the state that
+    // evicted it.
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     require_operator(&state, &headers)?;
     let dry_run = q.dry_run()?;
     // Acquire before streaming gigabytes: the loser of a concurrent apply
@@ -1418,7 +1491,7 @@ pub async fn restore_upload(
     };
     let upload = stream_upload_for(&state.config.data_dir, &headers, body, dry_run).await?;
     if upload.is_sqlite() {
-        return sqlite_restore(&state, &headers, &q, upload, dry_run, guard).await;
+        return sqlite_restore(&state, &headers, &q, upload, dry_run, guard, proof).await;
     }
     let _guard = guard;
     q.reject_sqlite_only_flags()?;
@@ -1429,6 +1502,12 @@ pub async fn restore_upload(
     )?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
+        if !proof
+            .as_ref()
+            .is_some_and(|proof| proof.still_current(&state))
+        {
+            return Err(stale_operator_proof());
+        }
         let preview = backup::preview_backup_with_host(
             &backup,
             allow_redacted,
@@ -1468,7 +1547,19 @@ pub async fn restore_upload(
     // landing between snapshot and restore would make the undo
     // snapshot miss live state, and one landing after restore
     // would resurrect pre-restore counters over restored docs.
-    let _writer_gate = backup::restore_writer_gate();
+    // The operator proof is rechecked inside the gate, before
+    // the snapshot (Eli BLOCK8).
+    let Some(_writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "backup.restore",
+            "stale operator proof refused; nothing restored",
+            false,
+        );
+        return Err(stale_operator_proof());
+    };
     // Generation captured at gate acquisition, before the
     // snapshot/restore (Eli BLOCK7; see reload_after_restore).
     let generation_at_gate = state.auth.record_generation();
@@ -1514,12 +1605,22 @@ pub async fn restore_saved(
     AxPath(id): AxPath<String>,
     Query(q): Query<RestoreQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Proof captured before authorization + snapshot load
+    // (Eli BLOCK8); rechecked inside the writer gate before
+    // the pre-restore snapshot, as in restore_upload.
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     require_operator(&state, &headers)?;
     q.reject_sqlite_only_flags()?;
     let backup = select_documents(load_snapshot(&state.config.data_dir, &id)?, &q)?;
     let dry_run = q.dry_run()?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
+        if !proof
+            .as_ref()
+            .is_some_and(|proof| proof.still_current(&state))
+        {
+            return Err(stale_operator_proof());
+        }
         let preview = backup::preview_backup_with_host(
             &backup,
             allow_redacted,
@@ -1553,8 +1654,19 @@ pub async fn restore_saved(
     backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
     // Writer gate before the pre-restore snapshot, as in
     // restore_upload: snapshot, restore and reload are one
-    // gated section.
-    let _writer_gate = backup::restore_writer_gate();
+    // gated section, and the operator proof is rechecked
+    // inside it before the snapshot (Eli BLOCK8).
+    let Some(_writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "backup.restore",
+            "stale operator proof refused; nothing restored",
+            false,
+        );
+        return Err(stale_operator_proof());
+    };
     // Generation captured at gate acquisition, before the
     // snapshot/restore (Eli BLOCK7; see reload_after_restore).
     let generation_at_gate = state.auth.record_generation();
@@ -1653,6 +1765,11 @@ pub async fn delete_snapshot(
     AxPath(id): AxPath<String>,
     Query(q): Query<DeleteQuery>,
 ) -> Result<StatusCode, ApiError> {
+    // Proof captured before authorization, rechecked inside
+    // the writer gate across the delete (Eli BLOCK8): a
+    // queued delete must not destroy a snapshot (possibly the
+    // pre-restore undo point) after its session was evicted.
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     require_operator(&state, &headers)?;
     if q.force.is_some() {
         return Err(ApiError::new(
@@ -1661,8 +1778,16 @@ pub async fn delete_snapshot(
         ));
     }
     let id = sanitize_id(&id)?;
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        return Err(stale_operator_proof());
+    };
     let path = snapshot_path(&state.config.data_dir, &id);
-    std::fs::remove_file(&path).map_err(|e| {
+    let removed = std::fs::remove_file(&path);
+    drop(writer_gate);
+    removed.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ApiError::new(404, format!("backup '{id}' not found"))
         } else {
@@ -2388,6 +2513,377 @@ mod block6_tests {
         assert!(
             (cost - 0.75).abs() < 1e-9,
             "snapshot cost {cost} must include unflushed spend"
+        );
+    }
+
+    #[test]
+    fn block8_backup_writers_recheck_operator_proof_after_gate_wait() {
+        // Writers x gate x proof matrix (Eli BLOCK8): restore
+        // upload (JSON + sqlite), restore saved, snapshot
+        // create/export/delete authorized by a session that a
+        // rotation evicts during the gate wait all refuse 401
+        // before any snapshot/write; the marker key and the
+        // snapshot store are untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let mut password = "first-password".to_string();
+        state
+            .auth
+            .change_password(&password, None, state.auth.record_generation())
+            .unwrap();
+        // A full snapshot to restore/delete, taken before the
+        // marker key exists: a landed restore would remove it.
+        let full = backup::export_with_session_file(
+            &state.config.data_dir,
+            false,
+            Some(&state.config.opencode_free_session_memo_file),
+        )
+        .unwrap();
+        let snap = write_snapshot(&state.config.data_dir, &full).unwrap();
+        let upload_text = serde_json::to_string(&full).unwrap();
+        let marker = state
+            .api_keys
+            .try_create("marker", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let snapshot_count = || {
+            std::fs::read_dir(snapshot_dir(&state.config.data_dir))
+                .map(|entries| entries.flatten().count())
+                .unwrap_or(0)
+        };
+        assert_eq!(snapshot_count(), 1);
+
+        for writer in [
+            "restore-upload",
+            "restore-sqlite",
+            "restore-saved",
+            "create",
+            "export",
+            "delete",
+        ] {
+            let stale = state.auth.login(&password).unwrap();
+            let gate = backup::restore_writer_gate();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let queued_state = state.clone();
+            let snap_id = snap.id.clone();
+            let upload_text = upload_text.clone();
+            let queued = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {stale}").parse().unwrap(),
+                );
+                let status = runtime.block_on(async move {
+                    match writer {
+                        "restore-upload" => restore_upload(
+                            State(queued_state),
+                            headers,
+                            Query(RestoreQuery::default()),
+                            axum::body::Body::from(upload_text),
+                        )
+                        .await
+                        .map(|resp| resp.status().as_u16())
+                        .unwrap_or_else(|e| e.status),
+                        "restore-sqlite" => {
+                            let mut bytes = b"SQLite format 3\0".to_vec();
+                            bytes.resize(100, 0);
+                            restore_upload(
+                                State(queued_state),
+                                headers,
+                                Query(RestoreQuery::default()),
+                                axum::body::Body::from(bytes),
+                            )
+                            .await
+                            .map(|resp| resp.status().as_u16())
+                            .unwrap_or_else(|e| e.status)
+                        }
+                        "restore-saved" => restore_saved(
+                            State(queued_state),
+                            headers,
+                            AxPath(snap_id),
+                            Query(RestoreQuery::default()),
+                        )
+                        .await
+                        .map(|_| 200)
+                        .unwrap_or_else(|e| e.status),
+                        "create" => create(
+                            State(queued_state),
+                            headers,
+                            Query(FullQuery {
+                                full: None,
+                                redacted: None,
+                                documents: None,
+                                docs: None,
+                            }),
+                        )
+                        .await
+                        .map(|(status, _)| status.as_u16())
+                        .unwrap_or_else(|e| e.status),
+                        "export" => export_current(
+                            State(queued_state),
+                            headers,
+                            Query(FullQuery {
+                                full: None,
+                                redacted: None,
+                                documents: None,
+                                docs: None,
+                            }),
+                        )
+                        .await
+                        .map(|resp| resp.status().as_u16())
+                        .unwrap_or_else(|e| e.status),
+                        _ => delete_snapshot(
+                            State(queued_state),
+                            headers,
+                            AxPath(snap_id),
+                            Query(DeleteQuery { force: None }),
+                        )
+                        .await
+                        .map(|status| status.as_u16())
+                        .unwrap_or_else(|e| e.status),
+                    }
+                });
+                let _ = tx.send(status);
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+                "{writer} must wait out the gated section"
+            );
+            // Rotation inside the gated section evicts the
+            // queued writer's session.
+            password = format!("rotated-{writer}-password");
+            state
+                .auth
+                .change_password(&password, None, state.auth.record_generation())
+                .unwrap();
+            drop(gate);
+            let status = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+            queued.join().unwrap();
+            assert_eq!(status, 401, "{writer} with stale operator proof refused");
+            assert!(
+                state.api_keys.reveal(&marker.id).is_some(),
+                "{writer} must not restore over the marker key"
+            );
+            assert_eq!(
+                snapshot_count(),
+                1,
+                "{writer} must not create/delete snapshots or litter a pre-restore snapshot"
+            );
+        }
+    }
+
+    #[test]
+    fn block8_redaction_writers_recheck_none_proofs_after_gate_wait() {
+        // Writers x gate x proof matrix (Eli BLOCK8): the
+        // None-session proofs (master / admin / open-dev) on
+        // the secret-redaction config + vault writers were
+        // never rechecked. Open-dev put/unlock/lock/rekey
+        // refuse after the first key closes the default in
+        // the gate; a revoked admin put refuses; a master put
+        // still lands after a rotation.
+        fn queued(
+            gate: backup::RestoreWriterGuard,
+            handler: impl FnOnce() -> u16 + Send + 'static,
+            inside: impl FnOnce(),
+        ) -> u16 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let queued = std::thread::spawn(move || {
+                let _ = tx.send(handler());
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+                "writer must wait out the gated section"
+            );
+            inside();
+            drop(gate);
+            let status = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+            queued.join().unwrap();
+            status
+        }
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+        fn open_dev_state(dir: &std::path::Path) -> Arc<AppState> {
+            let mut raw = AppState::for_tests(Vec::new(), Some(dir.to_path_buf()));
+            raw.auth.login_enabled = false;
+            Arc::new(raw)
+        }
+        fn close_open_dev(state: &Arc<AppState>) {
+            state
+                .api_keys
+                .try_create("first", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+                .unwrap();
+        }
+
+        for writer in ["put", "unlock", "lock", "rekey"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = open_dev_state(dir.path());
+            if writer == "lock" || writer == "rekey" {
+                state
+                    .secret_redaction
+                    .unlock_vault("vault-passphrase".to_string())
+                    .unwrap();
+            }
+            let gate = backup::restore_writer_gate();
+            let queued_state = state.clone();
+            let status = queued(
+                gate,
+                move || {
+                    runtime().block_on(async move {
+                        match writer {
+                            "put" => crate::server::secret_redaction::put_config(
+                                State(queued_state),
+                                HeaderMap::new(),
+                                axum::body::Bytes::from(r#"{"enabled":true}"#),
+                            )
+                            .await
+                            .status()
+                            .as_u16(),
+                            "unlock" => crate::server::secret_redaction::unlock_vault(
+                                State(queued_state),
+                                HeaderMap::new(),
+                                axum::body::Bytes::from(
+                                    r#"{"passphrase":"vault-passphrase"}"#,
+                                ),
+                            )
+                            .await
+                            .status()
+                            .as_u16(),
+                            "lock" => crate::server::secret_redaction::lock_vault(
+                                State(queued_state),
+                                HeaderMap::new(),
+                            )
+                            .await
+                            .status()
+                            .as_u16(),
+                            _ => crate::server::secret_redaction::rekey_vault(
+                                State(queued_state),
+                                HeaderMap::new(),
+                                axum::body::Bytes::from(
+                                    r#"{"current_passphrase":"vault-passphrase","new_passphrase":"new-passphrase"}"#,
+                                ),
+                            )
+                            .await
+                            .status()
+                            .as_u16(),
+                        }
+                    })
+                },
+                || close_open_dev(&state),
+            );
+            assert_eq!(status, 401, "open-dev {writer} refused after default closed");
+            match writer {
+                "put" => assert_eq!(
+                    state.secret_redaction.document()["enabled"],
+                    serde_json::json!(false),
+                    "config unchanged"
+                ),
+                "unlock" => assert!(vault_locked(&state), "vault stays locked"),
+                "lock" => assert!(!vault_locked(&state), "vault stays unlocked"),
+                _ => {
+                    state.secret_redaction.lock_vault().unwrap();
+                    state
+                        .secret_redaction
+                        .unlock_vault("vault-passphrase".to_string())
+                        .expect("old passphrase still works after refused rekey");
+                }
+            }
+        }
+
+        // Admin put, admin revoked inside the gate (the
+        // require_management touch itself queues on the gate;
+        // the proof recheck is what refuses the write).
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let gate = backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let (admin_id, admin_key) = (admin.id.clone(), admin.key.clone());
+        let status = queued(
+            gate,
+            move || {
+                runtime().block_on(async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {admin_key}").parse().unwrap(),
+                    );
+                    crate::server::secret_redaction::put_config(
+                        State(queued_state),
+                        headers,
+                        axum::body::Bytes::from(r#"{"enabled":true}"#),
+                    )
+                    .await
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                state.api_keys.revoke(&admin_id).unwrap();
+            },
+        );
+        assert_eq!(status, 401, "revoked admin put refused");
+        assert_eq!(
+            state.secret_redaction.document()["enabled"],
+            serde_json::json!(false)
+        );
+
+        // Master put queued behind a rotation still lands.
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        raw.config.api_key = Some("master-secret".into());
+        let state = Arc::new(raw);
+        let gate = backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let status = queued(
+            gate,
+            move || {
+                runtime().block_on(async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer master-secret".parse().unwrap(),
+                    );
+                    crate::server::secret_redaction::put_config(
+                        State(queued_state),
+                        headers,
+                        axum::body::Bytes::from(r#"{"enabled":true}"#),
+                    )
+                    .await
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                state
+                    .auth
+                    .change_password(
+                        "rotated-password",
+                        None,
+                        state.auth.record_generation(),
+                    )
+                    .unwrap();
+            },
+        );
+        assert_eq!(status, 200, "master put still current after rotation");
+        assert_eq!(
+            state.secret_redaction.document()["enabled"],
+            serde_json::json!(true)
         );
     }
 }

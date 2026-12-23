@@ -4398,48 +4398,25 @@ impl SecretRedactionStore {
     }
 }
 
-/// Run a vault/config writer with the operator proof rechecked
-/// inside the writer gate (Eli BLOCK7). `generation` and the
-/// session are captured before the handler's authorization
-/// check; if a restore or a password-change/force-lock
-/// composite landed while this request waited on the gate, the
-/// session is evicted / the generation moved and the writer
-/// never runs — a stale session cannot re-unlock or rekey the
-/// vault after the force-lock. The unconfigured local-dev
-/// default has no session proof; it still crosses the gate.
-/// `None` is the stale-proof refusal.
-fn writer_with_operator_proof<T>(
+/// Run a vault/config writer with the credential proof
+/// rechecked inside the writer gate (Eli BLOCK7 session proof;
+/// BLOCK8 every proof kind). The proof is captured before the
+/// handler's authorization check; if a restore or a
+/// password-change/force-lock composite landed while this
+/// request waited on the gate, the proof is stale and the
+/// writer never runs — a stale session cannot re-unlock or
+/// rekey the vault after the force-lock, a revoked admin key
+/// cannot write config, and a closed open-dev default cannot
+/// downgrade redaction. `None` is the stale-proof refusal.
+fn writer_with_proof<T>(
     state: &Arc<AppState>,
-    session: Option<String>,
-    generation: u64,
+    proof: Option<crate::server::auth::CredentialProof>,
     apply: impl FnOnce() -> T,
 ) -> Option<T> {
-    match session {
-        Some(session) => {
-            state
-                .auth
-                .apply_with_current_proof(&session, generation, apply)
-        }
-        None => Some(state.auth.with_writer_gate(apply)),
-    }
-}
-
-/// Capture the proof a vault/config handler will recheck:
-/// generation first, then the session if it is currently
-/// valid (an invalid token riding the open-dev default is not
-/// a proof and must not turn into a stale-proof refusal).
-fn capture_operator_proof(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-) -> (u64, Option<String>) {
-    let generation = state.auth.record_generation();
-    let session = if crate::server::auth::explicit_api_key_bearer(headers) {
-        None
-    } else {
-        crate::server::auth::session_token(headers)
-            .filter(|t| state.auth.session_valid(t))
-    };
-    (generation, session)
+    let _writer_gate = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(state))?;
+    Some(apply())
 }
 
 /// `PUT /v1/security/secret-redaction` — full replace of the editable
@@ -4450,7 +4427,10 @@ pub async fn put_config(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
-    let (generation, session) = capture_operator_proof(&state, &headers);
+    // Management proof: session, master, admin key, or the
+    // open-dev default — every kind rechecked inside the gate
+    // (Eli BLOCK8), not just the session kind.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -4468,23 +4448,16 @@ pub async fn put_config(
     // Merge, downgrade-check and write under one store lock:
     // separate get-then-replace let a stale admin no-op land
     // after an operator tightening and silently undo it.
-    // Proof/credential rechecked inside the writer gate (Eli
-    // BLOCK7): a session evicted by a restore/password change,
-    // or an admin key revoked by the password-change composite
-    // while this PUT waited, must not write — and a revoked
-    // admin key must not fall through to the master/open-dev
-    // downgrade allowance.
-    let admin_credential =
-        crate::server::auth::is_admin_key_credential(&state, &headers);
-    let applied = writer_with_operator_proof(&state, session, generation, || {
-        if admin_credential
-            && !crate::server::auth::is_admin_key_credential(&state, &headers)
-        {
-            return Err(ApiError::new(
-                401,
-                "admin API key is no longer current; log in again and retry",
-            ));
-        }
+    // Proof rechecked inside the writer gate (Eli BLOCK8): a
+    // session evicted by a restore/password change, an admin
+    // key revoked by the password-change composite, or an
+    // open-dev default closed while this PUT waited must not
+    // write — and a revoked admin key must not fall through to
+    // the master/open-dev downgrade allowance. The admin
+    // classification comes from the captured proof kind; the
+    // closure only runs after that proof rechecks current.
+    let admin_credential = proof.as_ref().is_some_and(|proof| proof.is_admin());
+    let applied = writer_with_proof(&state, proof, || {
         state
             .secret_redaction
             .replace_merged_checked(&patch, admin_credential)
@@ -4522,7 +4495,7 @@ pub async fn unlock_vault(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
-    let (generation, session) = capture_operator_proof(&state, &headers);
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
         return e.into();
     }
@@ -4536,7 +4509,7 @@ pub async fn unlock_vault(
             return ApiError::new(400, "body must be {\"passphrase\": \"…\"}").into();
         }
     };
-    let applied = writer_with_operator_proof(&state, session, generation, || {
+    let applied = writer_with_proof(&state, proof, || {
         state.secret_redaction.unlock_vault(body.passphrase)
     });
     let applied = match applied {
@@ -4567,11 +4540,11 @@ pub async fn unlock_vault(
 /// settings-unlocked vault, wiping the in-memory key.
 #[allow(clippy::result_large_err)]
 pub async fn lock_vault(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let (generation, session) = capture_operator_proof(&state, &headers);
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
         return e.into();
     }
-    let applied = writer_with_operator_proof(&state, session, generation, || {
+    let applied = writer_with_proof(&state, proof, || {
         state.secret_redaction.lock_vault()
     });
     let applied = match applied {
@@ -4598,7 +4571,7 @@ pub async fn rekey_vault(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
-    let (generation, session) = capture_operator_proof(&state, &headers);
+    let proof = crate::server::auth::capture_operator_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
         return e.into();
     }
@@ -4617,7 +4590,7 @@ pub async fn rekey_vault(
             .into();
         }
     };
-    let applied = writer_with_operator_proof(&state, session, generation, || {
+    let applied = writer_with_proof(&state, proof, || {
         state
             .secret_redaction
             .rekey_vault(body.current_passphrase, body.new_passphrase)

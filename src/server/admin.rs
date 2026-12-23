@@ -446,6 +446,24 @@ pub async fn change_password(
     // stale vault unlock could land after the change but
     // before the force-lock. Each step reenters the gate.
     let _writer_gate = crate::server::backup::restore_writer_gate();
+    // Open-dev sibling (Eli BLOCK8): a session proof is
+    // rechecked with the generation inside change_password,
+    // but the no-session open-dev proof was only checked
+    // before the gate wait. A restore/first-key creation that
+    // closed the unconfigured default while this change queued
+    // must not let it rotate the now-configured password.
+    if session.is_none() && !crate::server::auth::open_dev_default(&state) {
+        state.audit(
+            "auth.change_password",
+            "stale open-dev proof refused; password unchanged",
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "the unconfigured local-dev default no longer applies; log in and retry",
+        )
+        .into();
+    }
     let sessions_degraded = match state
         .auth
         .change_password(new_password, session.as_deref(), generation)
@@ -750,6 +768,10 @@ pub async fn api_keys_create(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Proof captured before authorization (Eli BLOCK8): the
+    // writer below waits on the restore gate inside `mutate`, so
+    // the proof is rechecked inside that gate before minting.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -997,6 +1019,27 @@ pub async fn api_keys_create(
             .or_else(|| body.get(snake))
             .and_then(|x| x.as_f64())
     };
+    // Gate + proof recheck (Eli BLOCK8), held across the mint
+    // and the enabled=false follow-up write: a session evicted
+    // or an open-dev default closed by a restore/rotation that
+    // landed while this create queued must not mint a key on
+    // the restored state. (Admin proofs never reach here:
+    // require_not_admin_key above refused them.)
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "api_key.create",
+            "stale credential proof refused; no key created",
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
     let entry = match state.api_keys.try_create_scoped(
         name,
         role,
@@ -1026,6 +1069,7 @@ pub async fn api_keys_create(
     } else {
         entry
     };
+    drop(writer_gate);
     state.audit(
         "api_key.create",
         format!(
@@ -1051,6 +1095,9 @@ pub async fn api_keys_update(
     Path(id): Path<String>,
     bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Proof captured before authorization (Eli BLOCK8); see
+    // api_keys_create.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -1257,13 +1304,35 @@ pub async fn api_keys_update(
     if let Err(e) = parse_expires_at_ms(&body) {
         return e.into();
     }
+    // Gate + proof recheck (Eli BLOCK8), held across the
+    // checked patch: a queued PATCH must not land after a
+    // restore/rotation revoked the session or admin key that
+    // authorized it. The admin classification comes from the
+    // rechecked proof, never a bool captured before the gate
+    // wait — a revoked admin key must not fall through to the
+    // operator widening allowance, and a still-current admin
+    // key keeps the tighten-only check below.
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "api_key.update",
+            format!("id={id} stale credential proof refused; key unchanged"),
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
+    let admin_credential = proof.as_ref().is_some_and(|proof| proof.is_admin());
     // Check-and-apply atomically in the store: every stateful
     // gate below judges the exact entry the patch lands on.
     // Separate reveal-then-write let a stale admin no-op
     // (enabled:true on an enabled key) land after an operator
     // tightening and silently undo it.
-    let admin_credential =
-        crate::server::auth::is_admin_key_credential(&state, &headers);
     let body_for_check = body.clone();
     let checked = state.api_keys.update_fields_checked(&id, &body, |existing| {
         let body = &body_for_check;
@@ -1386,6 +1455,7 @@ pub async fn api_keys_update(
             return crate::errors::ApiError::new(500, e).into();
         }
     };
+    drop(writer_gate);
     if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
         state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true);
     }
@@ -1431,6 +1501,9 @@ pub async fn api_keys_revoke(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    // Proof captured before authorization (Eli BLOCK8); see
+    // api_keys_create.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -1439,6 +1512,24 @@ pub async fn api_keys_revoke(
     {
         return e.into();
     }
+    // Gate + proof recheck (Eli BLOCK8): a queued revoke must
+    // not delete a restored key after the authorizing session
+    // was evicted by the restore/rotation it waited out.
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "api_key.revoke",
+            format!("id={id} stale credential proof refused; key unchanged"),
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
     let revoked = match state.api_keys.revoke(&id) {
         Ok(revoked) => revoked,
         Err(e) => {
@@ -1446,6 +1537,7 @@ pub async fn api_keys_revoke(
             return crate::errors::ApiError::new(500, e).into();
         }
     };
+    drop(writer_gate);
     if revoked {
         state.audit("api_key.revoke", format!("id={id}"), true);
         (
@@ -6582,6 +6674,9 @@ pub async fn api_keys_rotate(
     Path(id): Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
+    // Proof captured before authorization (Eli BLOCK8); see
+    // api_keys_create.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -6590,7 +6685,27 @@ pub async fn api_keys_rotate(
     {
         return e.into();
     }
-    match state.api_keys.rotate(&id) {
+    // Gate + proof recheck (Eli BLOCK8), before rotate marks
+    // the key in flight: a queued rotate must not mint a fresh
+    // secret for a restored key under an evicted session.
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "api_key.rotate",
+            format!("id={id} stale credential proof refused; key unchanged"),
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
+    let rotated = state.api_keys.rotate(&id);
+    drop(writer_gate);
+    match rotated {
         Ok(Some(entry)) => {
             state.audit("api_key.rotate", format!("id={id}"), true);
             (
@@ -8347,5 +8462,269 @@ mod tests {
         assert!(!errors.contains_key("b"), "later success clears the error");
         assert!(!errors.contains_key("c") && !errors.contains_key("d"),
             "a shared display name is not attributed to either connection");
+    }
+
+    fn block8_headers(bearer: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(bearer) = bearer {
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {bearer}").parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    /// Run one handler on a thread behind the held writer
+    /// gate, assert it queues, run `inside` in the gated
+    /// section, release, and return the handler status.
+    fn block8_queued_writer(
+        gate: crate::server::backup::RestoreWriterGuard,
+        handler: impl FnOnce() -> u16 + Send + 'static,
+        inside: impl FnOnce(),
+    ) -> u16 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued = std::thread::spawn(move || {
+            let _ = tx.send(handler());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "writer must wait out the gated section"
+        );
+        inside();
+        drop(gate);
+        let status = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+        queued.join().unwrap();
+        status
+    }
+
+    fn block8_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn block8_api_key_writers_recheck_proof_after_gate_wait() {
+        // Writers x gate x proof matrix (Eli BLOCK8): create /
+        // update / revoke / rotate authorized by a session that
+        // a rotation evicts during the gate wait all refuse
+        // 401 and write nothing; an admin-authorized update
+        // refuses after the admin key is revoked in the gate;
+        // a master-authorized create still lands after a
+        // rotation; open-dev create and change-password refuse
+        // after the first key closes the default in the gate.
+        for writer in ["create", "update", "revoke", "rotate"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::for_tests(
+                Vec::new(),
+                Some(dir.path().to_path_buf()),
+            ));
+            state
+                .auth
+                .change_password("first-password", None, state.auth.record_generation())
+                .unwrap();
+            let keeper = state.auth.login("first-password").unwrap();
+            let stale = state.auth.login("first-password").unwrap();
+            let target = state
+                .api_keys
+                .try_create("target", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+                .unwrap();
+            let gate = crate::server::backup::restore_writer_gate();
+            let queued_state = state.clone();
+            let target_id = target.id.clone();
+            let status = block8_queued_writer(
+                gate,
+                move || {
+                    let runtime = block8_runtime();
+                    let headers = block8_headers(Some(&stale));
+                    runtime.block_on(async move {
+                        match writer {
+                            "create" => api_keys_create(
+                                State(queued_state),
+                                headers,
+                                axum::body::Bytes::from(r#"{"name":"queued"}"#),
+                            )
+                            .await
+                            .into_response()
+                            .status()
+                            .as_u16(),
+                            "update" => api_keys_update(
+                                State(queued_state),
+                                headers,
+                                Path(target_id),
+                                axum::body::Bytes::from(r#"{"enabled":false}"#),
+                            )
+                            .await
+                            .into_response()
+                            .status()
+                            .as_u16(),
+                            "revoke" => api_keys_revoke(
+                                State(queued_state),
+                                headers,
+                                Path(target_id),
+                            )
+                            .await
+                            .into_response()
+                            .status()
+                            .as_u16(),
+                            _ => api_keys_rotate(
+                                State(queued_state),
+                                headers,
+                                Path(target_id),
+                            )
+                            .await
+                            .status()
+                            .as_u16(),
+                        }
+                    })
+                },
+                || {
+                    state
+                        .auth
+                        .change_password(
+                            "second-password",
+                            Some(&keeper),
+                            state.auth.record_generation(),
+                        )
+                        .unwrap();
+                },
+            );
+            assert_eq!(status, 401, "{writer} with stale session proof refused");
+            let keys = state.api_keys.list();
+            assert_eq!(keys.len(), 1, "{writer} wrote nothing: {keys:?}");
+            assert_eq!(keys[0].id, target.id);
+            assert_eq!(keys[0].key, target.key, "{writer} did not rotate");
+            assert!(keys[0].enabled, "{writer} did not patch");
+        }
+
+        // Admin-authorized tighten-only update, admin revoked
+        // inside the gate: 401, target untouched (no fall
+        // through to the operator allowance).
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let target = state
+            .api_keys
+            .try_create("target", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let (admin_id, admin_key, target_id) =
+            (admin.id.clone(), admin.key.clone(), target.id.clone());
+        let status = block8_queued_writer(
+            gate,
+            move || {
+                block8_runtime().block_on(async move {
+                    api_keys_update(
+                        State(queued_state),
+                        block8_headers(Some(&admin_key)),
+                        Path(target_id),
+                        axum::body::Bytes::from(r#"{"enabled":false}"#),
+                    )
+                    .await
+                    .into_response()
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                state.api_keys.revoke(&admin_id).unwrap();
+            },
+        );
+        assert_eq!(status, 401, "revoked admin proof refused");
+        assert!(state.api_keys.reveal(&target.id).unwrap().enabled);
+
+        // Master-authorized create queued behind a rotation
+        // still lands: the master proof is config-static.
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        raw.config.api_key = Some("master-secret".into());
+        let state = Arc::new(raw);
+        let gate = crate::server::backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let status = block8_queued_writer(
+            gate,
+            move || {
+                block8_runtime().block_on(async move {
+                    api_keys_create(
+                        State(queued_state),
+                        block8_headers(Some("master-secret")),
+                        axum::body::Bytes::from(r#"{"name":"by-master"}"#),
+                    )
+                    .await
+                    .into_response()
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                state
+                    .auth
+                    .change_password(
+                        "rotated-password",
+                        None,
+                        state.auth.record_generation(),
+                    )
+                    .unwrap();
+            },
+        );
+        assert_eq!(status, 201, "master proof still current after rotation");
+        assert_eq!(state.api_keys.list().len(), 1);
+
+        // Open-dev create + change-password queued behind the
+        // first key creation: both refuse, nothing written.
+        for writer in ["create", "change-password"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+            raw.auth.login_enabled = false;
+            let state = Arc::new(raw);
+            let gate = crate::server::backup::restore_writer_gate();
+            let queued_state = state.clone();
+            let status = block8_queued_writer(
+                gate,
+                move || {
+                    block8_runtime().block_on(async move {
+                        match writer {
+                            "create" => api_keys_create(
+                                State(queued_state),
+                                block8_headers(None),
+                                axum::body::Bytes::from(r#"{"name":"queued"}"#),
+                            )
+                            .await
+                            .into_response()
+                            .status()
+                            .as_u16(),
+                            _ => change_password(
+                                State(queued_state),
+                                block8_headers(None),
+                                axum::body::Bytes::from(
+                                    r#"{"current_password":"CHANGEME","new_password":"new-password"}"#,
+                                ),
+                            )
+                            .await
+                            .status()
+                            .as_u16(),
+                        }
+                    })
+                },
+                || {
+                    state
+                        .api_keys
+                        .try_create("first", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+                        .unwrap();
+                },
+            );
+            assert_eq!(status, 401, "open-dev {writer} refused after default closed");
+            assert_eq!(state.api_keys.list().len(), 1, "only the direct key exists");
+            assert!(state.auth.is_default_password(), "password unchanged");
+        }
     }
 }

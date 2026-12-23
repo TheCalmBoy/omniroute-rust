@@ -831,30 +831,36 @@ pub async fn get_settings(
 
 /// Apply a settings replace, rechecking a reconfirm proof
 /// atomically when one was required. `Err(resp)` is the stale
-/// proof refusal; nothing was saved.
+/// proof refusal; nothing was saved. `None` means no reconfirm
+/// was required (the CORS allowlist did not change); a CORS
+/// change under the open-dev default carries an explicit
+/// OpenDev proof (Eli BLOCK8), rechecked inside the writer
+/// gate like the session proof — previously it fell into the
+/// ungated `None` arm and could widen CORS after the default
+/// closed during a restore.
 fn replace_with_proof(
     state: &Arc<AppState>,
-    proof: Option<(u64, String)>,
+    proof: Option<crate::server::auth::CredentialProof>,
     next: Settings,
 ) -> Result<Result<Settings, String>, Response> {
     match proof {
-        Some((generation, session)) => state
-            .auth
-            .apply_with_current_proof(&session, generation, || store(state).replace(next))
-            .ok_or_else(|| {
+        Some(proof) => {
+            let Some(_writer_gate) = proof.acquire_writer_gate(state) else {
                 state.audit(
                     "settings.cors_allowed_origins",
                     "stale session/password proof refused; allowlist unchanged",
                     false,
                 );
-                (
+                return Err((
                     StatusCode::UNAUTHORIZED,
                     axum::Json(serde_json::json!({
                         "error": "session or password proof is no longer current; log in again and retry",
                     })),
                 )
-                    .into_response()
-            }),
+                    .into_response());
+            };
+            Ok(store(state).replace(next))
+        }
         None => Ok(store(state).replace(next)),
     }
 }
@@ -868,14 +874,14 @@ fn require_password_reconfirm(
     state: &AppState,
     headers: &HeaderMap,
     current_password: Option<&str>,
-) -> Result<Option<(u64, String)>, Response> {
+) -> Result<Option<crate::server::auth::CredentialProof>, Response> {
     // Capture before any proof check; the caller rechecks at
-    // apply time (apply_with_current_proof), so a rotation or
+    // apply time inside the writer gate, so a rotation or
     // revocation landing after this proof cannot be ridden.
     let generation = state.auth.record_generation();
     let open_dev = crate::server::auth::open_dev_default(state);
     if open_dev {
-        return Ok(None);
+        return Ok(Some(crate::server::auth::CredentialProof::OpenDev));
     }
     let session = if crate::server::auth::ambiguous_credentials(headers)
         || crate::server::auth::explicit_api_key_bearer(headers)
@@ -916,7 +922,10 @@ fn require_password_reconfirm(
     match current_password {
         Some(pw) if state.auth.verify(pw) => {
             state.auth.record_successful_reconfirm();
-            Ok(session.map(|t| (generation, t)))
+            Ok(session.map(|t| crate::server::auth::CredentialProof::Session {
+                token: t,
+                generation,
+            }))
         }
         _ => {
             // A missing password is the normal first step of the confirm
@@ -2604,6 +2613,69 @@ mod live_group_tests {
         assert_eq!(
             patch(op_headers, "http://proxy.example.com:3128").await,
             StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn block8_open_dev_cors_proof_rechecked_inside_gate() {
+        // Eli BLOCK8 sibling: a CORS widening authorized by
+        // the open-dev default queued behind the writer gate
+        // must refuse when the first key closes the default
+        // inside the gate; a still-open default still applies.
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        raw.auth.login_enabled = false;
+        let state = Arc::new(raw);
+        let mut next = Settings::default();
+        next.security.cors_allowed_origins = vec!["https://example.com".into()];
+
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued_state = state.clone();
+        let queued_next = next.clone();
+        let queued = std::thread::spawn(move || {
+            let result = replace_with_proof(
+                &queued_state,
+                Some(crate::server::auth::CredentialProof::OpenDev),
+                queued_next,
+            );
+            let _ = tx.send(result.map(|_| ()).map_err(|resp| resp.status().as_u16()));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "open-dev CORS writer must wait out the gated section"
+        );
+        state
+            .api_keys
+            .try_create("first", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        drop(gate);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            Err(401),
+            "stale open-dev proof refused"
+        );
+        queued.join().unwrap();
+        assert!(
+            store(&state).load().security.cors_allowed_origins.is_empty(),
+            "allowlist unchanged"
+        );
+
+        // Still-open default applies.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir2.path().to_path_buf()));
+        raw.auth.login_enabled = false;
+        let state = Arc::new(raw);
+        let saved = replace_with_proof(
+            &state,
+            Some(crate::server::auth::CredentialProof::OpenDev),
+            next,
+        )
+        .expect("current open-dev proof applies")
+        .unwrap();
+        assert_eq!(
+            saved.security.cors_allowed_origins,
+            vec!["https://example.com".to_string()]
         );
     }
 }

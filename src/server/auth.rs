@@ -785,6 +785,149 @@ pub fn require_management(
     management_allowed(state, headers)
 }
 
+/// The credential proof that authorized one gated writer, captured
+/// BEFORE the handler's authorization check (Eli BLOCK8). A writer
+/// that authorizes once and then waits on the restore writer gate
+/// inside its store must recheck the proof after the gate acquire:
+/// a restore or password rotation landing during the wait evicts
+/// the session / revokes the admin key / closes the open-dev
+/// default, and the queued write must not land on the restored
+/// state under the stale proof. Each kind rechecks what can
+/// actually go stale for it: session = token + record generation
+/// (+ on-disk record), admin = same key id still active admin
+/// under the presented secret, master = presented secret still
+/// the configured master key, open-dev = the unconfigured default
+/// still holds. Secrets ride in memory only, exactly as in the
+/// request headers; never log or persist a proof.
+pub enum CredentialProof {
+    Session { token: String, generation: u64 },
+    Master { key: String },
+    Admin { id: String, key: String },
+    OpenDev,
+}
+
+impl CredentialProof {
+    pub fn is_admin(&self) -> bool {
+        matches!(self, CredentialProof::Admin { .. })
+    }
+
+    /// Is the proof still current right now? Callers that write
+    /// must use [`Self::acquire_writer_gate`] instead, so the
+    /// recheck and the write are atomic against every gated
+    /// revoker (restore, rotation composite, logout, key CRUD);
+    /// this bare form is for read-only previews after a long
+    /// upload, where no gate is held.
+    pub fn still_current(&self, state: &Arc<AppState>) -> bool {
+        match self {
+            CredentialProof::Session { token, generation } => {
+                state.auth.proof_current(token, *generation)
+            }
+            CredentialProof::Master { key } => state
+                .config
+                .api_key
+                .as_deref()
+                .is_some_and(|expected| crate::constant_time_eq(key, expected)),
+            CredentialProof::Admin { id, key } => {
+                state.api_keys.by_key(key).is_some_and(|e| {
+                    e.id == *id
+                        && e.role == "admin"
+                        && e.is_active_at(crate::server::security::now_ms())
+                })
+            }
+            CredentialProof::OpenDev => open_dev_default(state),
+        }
+    }
+
+    /// Take the restore writer gate, then recheck the proof
+    /// inside it. `Some(guard)` = proof current; hold the guard
+    /// across the whole writer so no gated revoker can interleave
+    /// between the recheck and the write (store writers reenter
+    /// the gate on the same thread). `None` = stale proof; the
+    /// writer must not run and the caller answers 401.
+    pub fn acquire_writer_gate(
+        &self,
+        state: &Arc<AppState>,
+    ) -> Option<crate::server::backup::RestoreWriterGuard> {
+        let guard = crate::server::backup::restore_writer_gate();
+        if self.still_current(state) {
+            Some(guard)
+        } else {
+            None
+        }
+    }
+}
+
+/// Capture the management proof a request presents, mirroring
+/// `management_allowed` precedence exactly (one credential
+/// decides): non-session Bearer first (master, then active admin
+/// key), then a valid session, then the open-dev default. `None`
+/// means no management proof was presented; the handler's
+/// `require_management` produces the refusal. Capture BEFORE that
+/// check: its admin `touch` and the session adoption check can
+/// themselves wait on the writer gate.
+pub fn capture_management_proof(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Option<CredentialProof> {
+    let generation = state.auth.record_generation();
+    if ambiguous_credentials(headers) {
+        return None;
+    }
+    if let Some(b) = bearer(headers).filter(|b| !b.starts_with("sess_")) {
+        if let Some(expected) = state.config.api_key.as_deref() {
+            if crate::constant_time_eq(&b, expected) {
+                return Some(CredentialProof::Master { key: b });
+            }
+        }
+        if let Some(e) = state.api_keys.by_key(&b) {
+            if e.is_active_at(crate::server::security::now_ms()) && e.role == "admin" {
+                return Some(CredentialProof::Admin { id: e.id, key: b });
+            }
+        }
+        return None;
+    }
+    if let Some(t) = session_token(headers) {
+        if state.auth.session_valid(&t) {
+            return Some(CredentialProof::Session {
+                token: t,
+                generation,
+            });
+        }
+    }
+    if open_dev_default(state) {
+        return Some(CredentialProof::OpenDev);
+    }
+    None
+}
+
+/// Capture the operator proof a request presents, mirroring
+/// `require_operator` exactly: an explicit API-key Bearer is
+/// never an operator proof (not even beside a valid cookie or
+/// under the open-dev default); a valid session is, and the
+/// open-dev default is when no session was presented. Capture
+/// BEFORE the operator check / any long upload.
+pub fn capture_operator_proof(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Option<CredentialProof> {
+    let generation = state.auth.record_generation();
+    if ambiguous_credentials(headers) || explicit_api_key_bearer(headers) {
+        return None;
+    }
+    if let Some(t) = session_token(headers) {
+        if state.auth.session_valid(&t) {
+            return Some(CredentialProof::Session {
+                token: t,
+                generation,
+            });
+        }
+    }
+    if open_dev_default(state) {
+        return Some(CredentialProof::OpenDev);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,5 +1514,139 @@ mod ambiguous_credential_tests {
         assert!(!ambiguous_credentials(&h));
         assert!(inference_allowed(&state, &h));
         assert!(management_allowed(&state, &h).is_ok());
+    }
+
+    #[test]
+    fn block8_credential_proof_matrix_rechecks_every_kind() {
+        // Writers x gate x proof-recheck matrix, proof half
+        // (Eli BLOCK8): every credential kind that can authorize
+        // a gated writer is captured before authorization and
+        // rechecked inside the gate; each revocation shape that
+        // can land during the gate wait makes it stale, and a
+        // still-current proof still acquires.
+        fn headers_with_bearer(value: Option<&str>) -> HeaderMap {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = value {
+                headers.insert(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {v}").parse().unwrap(),
+                );
+            }
+            headers
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        raw.config.api_key = Some("master-secret".into());
+        let state = Arc::new(raw);
+        state
+            .auth
+            .change_password("first-password", None, state.auth.record_generation())
+            .unwrap();
+
+        // Session: current, then stale after logout; fresh
+        // session stale after a rotation evicts it (generation).
+        let token = state.auth.login("first-password").unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&token))).unwrap();
+        assert!(matches!(proof, CredentialProof::Session { .. }));
+        assert!(proof.still_current(&state));
+        assert!(proof.acquire_writer_gate(&state).is_some());
+        state.auth.logout(&token).unwrap();
+        assert!(!proof.still_current(&state), "logout revokes the proof");
+        let token = state.auth.login("first-password").unwrap();
+        let proof =
+            capture_operator_proof(&state, &headers_with_bearer(Some(&token))).unwrap();
+        state
+            .auth
+            .change_password("second-password", None, state.auth.record_generation())
+            .unwrap();
+        assert!(!proof.still_current(&state), "rotation evicts the proof");
+
+        // Admin key: stale after rotate (secret), demote,
+        // disable, and revoke. Operator capture never yields
+        // an admin (or master) proof.
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let admin_headers = headers_with_bearer(Some(&admin.key));
+        assert!(capture_operator_proof(&state, &admin_headers).is_none());
+        let proof = capture_management_proof(&state, &admin_headers).unwrap();
+        assert!(proof.is_admin() && proof.still_current(&state));
+        state.api_keys.rotate(&admin.id).unwrap().unwrap();
+        assert!(!proof.still_current(&state), "rotated admin secret is stale");
+        let admin = state.api_keys.reveal(&admin.id).unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&admin.key))).unwrap();
+        state
+            .api_keys
+            .update_fields(&admin.id, &serde_json::json!({"type": "standard"}))
+            .unwrap();
+        assert!(!proof.still_current(&state), "demoted admin is stale");
+        state
+            .api_keys
+            .update_fields(&admin.id, &serde_json::json!({"type": "admin"}))
+            .unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&admin.key))).unwrap();
+        state.api_keys.set_enabled(&admin.id, false).unwrap();
+        assert!(!proof.still_current(&state), "disabled admin is stale");
+        state.api_keys.set_enabled(&admin.id, true).unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&admin.key))).unwrap();
+        state.api_keys.revoke(&admin.id).unwrap();
+        assert!(!proof.still_current(&state), "revoked admin is stale");
+
+        // Master: config-static, still current across the
+        // rotation + admin revocation above; never operator.
+        let master_headers = headers_with_bearer(Some("master-secret"));
+        assert!(capture_operator_proof(&state, &master_headers).is_none());
+        let proof = capture_management_proof(&state, &master_headers).unwrap();
+        assert!(matches!(proof, CredentialProof::Master { .. }));
+        assert!(proof.still_current(&state));
+        assert!(proof.acquire_writer_gate(&state).is_some());
+
+        // Gate wait: a session proof queued behind the gate is
+        // refused when a rotation lands inside the gated
+        // section; the writer never acquires.
+        let token = state.auth.login("second-password").unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&token))).unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued_state = state.clone();
+        let queued = std::thread::spawn(move || {
+            let _ = tx.send(proof.acquire_writer_gate(&queued_state).is_some());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "proof writer must wait out the gated section"
+        );
+        state
+            .auth
+            .change_password("third-password", None, state.auth.record_generation())
+            .unwrap();
+        drop(gate);
+        assert!(
+            !rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            "stale session proof must not acquire after rotation"
+        );
+        queued.join().unwrap();
+
+        // Open-dev: current only while unconfigured; the first
+        // key creation closes it and stales the proof.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir2.path().to_path_buf()));
+        raw.auth.login_enabled = false;
+        let state = Arc::new(raw);
+        let proof = capture_operator_proof(&state, &HeaderMap::new()).unwrap();
+        assert!(matches!(proof, CredentialProof::OpenDev));
+        assert!(proof.still_current(&state));
+        state
+            .api_keys
+            .try_create("first", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        assert!(!proof.still_current(&state), "first key closes open-dev");
+        assert!(capture_operator_proof(&state, &HeaderMap::new()).is_none());
     }
 }
