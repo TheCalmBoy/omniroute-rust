@@ -1492,7 +1492,7 @@
               <label for="cb-f-retries">Retries per step</label>
               <input class="ui-input" id="cb-f-retries" type="number" min="0" max="5" step="1" value=${st.maxRetries}
                 onInput=${(e) => patch({ maxRetries: Number(e.currentTarget.value) })} />
-              <span class="ui-help">Extra attempts after a 429, timeout or 5xx. 0 = fail over at once.</span>
+              <span class="ui-help">Extra attempts after a rate-limited (429) reply, a timeout or a 5xx. 0 = fail over at once.</span>
             </div>
             <div class="ui-field">
               <label for="cb-f-retry-delay">Retry delay (ms)</label>
@@ -1500,9 +1500,9 @@
                 onInput=${(e) => patch({ retryDelayMs: Number(e.currentTarget.value) })} />
             </div>
             <div class="ui-field">
-              <${SwitchField} id="cb-f-failover-429" label="Fail over on 429" checked=${st.failoverOn429 !== false}
+              <${SwitchField} id="cb-f-failover-429" label="Fail over when rate-limited (429)" checked=${st.failoverOn429 !== false}
                 onChange=${(v) => patch({ failoverOn429: v })} />
-              <span class="ui-help">Off: after retries, the 429 is returned to the caller.</span>
+              <span class="ui-help">Off: after retries, the rate-limited (429) reply is returned to the caller.</span>
             </div>
           </div>
         <//>
@@ -2173,10 +2173,13 @@
             }
             if (act === 'del') {
               if (combo.source === 'config') return;
-              if (!window.uiArmConfirm(btn)) return;
+              // One confirm only: nested refs get the explanatory dialog,
+              // plain deletes get the inline arm — never both in sequence.
               const refs = referrersOf(combo.name, combo.id);
-              if (refs.length && !await window.uiConfirmDialog('Delete nested combo?',
-                `${refs.length} combo${refs.length === 1 ? ' nests' : 's nest'} “${combo.name}” as a step: ${referrerText(refs)}. That step will break in each parent. Delete anyway?`, 'Delete')) return;
+              if (refs.length) {
+                if (!await window.uiConfirmDialog('Delete nested combo?',
+                  `${refs.length} combo${refs.length === 1 ? ' nests' : 's nest'} “${combo.name}” as a step: ${referrerText(refs)}. That step will break in each parent. Delete anyway?`, 'Delete')) return;
+              } else if (!window.uiArmConfirm(btn)) return;
               try {
                 await api(`/v1/combos/managed/${encodeURIComponent(combo.id)}`, { method: 'DELETE' });
                 toast(`${combo.name} deleted`);

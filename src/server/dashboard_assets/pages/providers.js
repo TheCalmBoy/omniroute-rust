@@ -63,9 +63,9 @@
 .pv2-row:last-child{border-bottom:0} .pv2-row.sel{background:rgba(229,172,130,.06)}
 .pv2-row-main{min-width:0;display:grid;gap:5px}
 .pv2-row-name{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:650}
-.pv2-idchip{font-family:ui-monospace,monospace;font-size:11px;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:6px;padding:1px 6px;cursor:pointer}
+.pv2-idchip{font-family:ui-monospace,monospace;font-size:11px;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:6px;padding:1px 6px;cursor:pointer;min-height:24px;display:inline-flex;align-items:center}
 .pv2-idchip:hover{color:var(--color-primary);border-color:var(--color-primary)}
-.pv2-keychip{font-family:ui-monospace,monospace;font-size:11px;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:6px;padding:1px 6px;cursor:pointer;max-width:100%;overflow-wrap:anywhere;text-align:left}
+.pv2-keychip{font-family:ui-monospace,monospace;font-size:11px;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:6px;padding:1px 6px;cursor:pointer;max-width:100%;overflow-wrap:anywhere;text-align:left;min-height:24px}
 .pv2-keychip:hover{color:var(--color-primary);border-color:var(--color-primary)}
 .pv2-row-sub{font-size:var(--fs-2);color:var(--color-text-muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .pv2-acts{display:flex;gap:2px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
@@ -108,23 +108,23 @@
 @media(prefers-reduced-motion:reduce){.pv2-acct{transition:none}}
 .pv2-acct-top{display:flex;align-items:center;gap:7px;min-width:0}
 .pv2-acct-name{font-size:14.5px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.pv2-acct-meta{font-family:ui-monospace,monospace;font-size:11px;flex:none;color:var(--color-text-muted);white-space:nowrap}
+.pv2-acct-meta{font-family:ui-monospace,monospace;font-size:11px;flex:none;color:var(--color-text-muted);white-space:nowrap;min-height:24px;display:inline-flex;align-items:center}
 .pv2-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#2fbf71}
 .pv2-acct-status{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:650;white-space:nowrap;color:var(--ui-ok)}.pv2-acct-status.warn{color:var(--ui-warn)}.pv2-acct-status.err{color:var(--ui-err)}.pv2-acct-status.off{color:var(--color-text-muted)}
 .pv2-dot.err{background:#f0564f;box-shadow:0 0 0 4px rgba(240,86,79,.13)} .pv2-dot.warn{background:#f2b04e;box-shadow:0 0 0 4px rgba(242,176,78,.13)} .pv2-dot.off{background:var(--color-text-muted);box-shadow:none}
 .pv2-acct-sub{display:flex;align-items:center;gap:6px;font-family:ui-monospace,monospace;font-size:11.5px;color:var(--color-text-muted);min-width:0}
 .pv2-acct-subtext{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .pv2-planchip{font-family:inherit;font-size:10.5px;padding:1px 7px;border-radius:999px;color:var(--color-primary);background:rgba(229,172,130,.14);white-space:nowrap;flex:none}.pv2-planchip.paid{color:var(--ui-info);background:rgba(80,140,220,.16)}
-.pv2-acct-sub button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer} .pv2-acct-sub button:hover{color:var(--color-primary)}
+.pv2-acct-sub button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;min-height:24px;display:inline-flex;align-items:center} .pv2-acct-sub button:hover{color:var(--color-primary)}
 .pv2-acct .pv2-chips{flex-wrap:wrap;overflow:hidden;min-height:22px;gap:6px}
 .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
 .pv2-acct .pv2-proxybadge{flex:0 1 auto;min-width:0}
 .pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:12px;justify-content:flex-start;flex-wrap:wrap;gap:3px;min-width:0;align-items:center}
-.pv2-acct .pv2-acts .ui-btn{padding:0 6px;flex:0 0 auto;border-radius:8px;font-size:12.5px} .pv2-acct .pv2-acts .ui-iconbtn{flex:0 0 auto;width:24px;height:28px;border-radius:8px}
+.pv2-acct .pv2-acts .ui-btn{padding:0 6px;flex:0 0 auto;border-radius:8px;font-size:12.5px} .pv2-acct .pv2-acts .ui-iconbtn{flex:0 0 auto;width:24px;min-width:24px;height:28px;border-radius:8px}
 .pv2-acct .ui-switch{margin-left:auto;gap:5px;font-size:12.5px;color:var(--color-text-muted);white-space:nowrap}
 .pv2-acct .ui-switch input{width:34px;height:19px;flex:none} .pv2-acct .ui-switch input::after{width:13px;height:13px} .pv2-acct .ui-switch input:checked::after{transform:translateX(15px)} .pv2-acct .ui-switch input:checked{background:#249e5f;border-color:#249e5f} .pv2-acct .ui-switch input:checked::after{background:#fff}
 .pv2-acct .pv2-actspace{flex:1 1 8px}
-@media(max-width:560px){.pv2-acct .ui-switch .pv2-enlabel{display:none}.pv2-acct .pv2-acts{gap:3px}.pv2-acct .pv2-acts .ui-btn{padding:0 5px;font-size:12px}.pv2-acct .pv2-acts .ui-iconbtn{width:22px}}
+@media(max-width:560px){.pv2-acct .ui-switch .pv2-enlabel{display:none}.pv2-acct .pv2-acts{gap:3px}.pv2-acct .pv2-acts .ui-btn{padding:0 5px;font-size:12px}.pv2-acct .pv2-acts .ui-iconbtn{width:24px;min-width:24px}}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
 .pv2-acct.off,.pv2-row.off,.pv2-tile.off{opacity:.55;filter:grayscale(.7)}
 .pv2-acct.off:hover,.pv2-acct.off:focus-within,.pv2-row.off:hover,.pv2-row.off:focus-within,.pv2-tile.off:hover,.pv2-tile.off:focus-within{opacity:.85;filter:grayscale(.3)}
@@ -347,13 +347,13 @@
     if (!ignoreStale && c.last_probe_ok === false) {
       const d = String(c.last_probe_error || '');
       if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
-      if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+      if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate-limited (429)', tone:'warn' };
       return { k:'err', label:'Test failed', tone:'err' };
     }
     if (c.credits_exhausted) return { k:'credits', label:'Credits exhausted', tone:'err' };
     if (c.auth_rejected) return { k:'auth', label:'Auth rejected', tone:'err' };
     if (num(p && p.cooldownMs) > 0) return { k:'cooldown', label:'Cooldown ' + fmtDur(p.cooldownMs), tone:'warn' };
-    if (!ignoreStale && c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+    if (!ignoreStale && c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate-limited (429)', tone:'warn' };
     if (!ignoreStale && c.last_error) return { k:'err', label:'Error', tone:'err' };
     const oa = oauthOf(c);
     if (oa && oa.hasAccessToken) return { k:'ok', label:'Configured (OAuth)', tone:'off' };
@@ -862,11 +862,11 @@
         if (vd === 'proven') return { ok:true, text:'proven — key works' + via };
         if (vd === 'key_bad') return { ok:false, text:'key rejected (401/403) — this key is bad' + via };
         if (vd === 'valid_quota') return { ok:true,
-          text:'key valid, quota/rate limit hit (429) — not a bad key' + via };
+          text:'key valid, quota/rate-limit hit (429) — not a bad key' + via };
         if (vd === 'inconclusive') return { ok:false,
           text:'inconclusive — no candidate model proved the key either way (a 404/stale model never convicts a key)' + via };
         if (v && v.ok && v.failureClass === 'rate_limited') return { ok:true,
-          text:'key valid, rate limited (429)' + via };
+          text:'key valid, rate-limited (429)' + via };
         if (v && v.ok) return { ok:true, text:(mode === 'message'
           ? 'message answered' + via : 'key check ok (no message sent)')
           + ' · ' + (v.latency_ms || 0) + 'ms' + (v.detail ? ' · ' + v.detail : '') };
@@ -1131,8 +1131,8 @@
                 ? 'On by your choice. Prompts you route to its models go to OpenCode Zen under its free terms.'
                 : 'Off by your choice. No free-lane traffic is sent.'}</span>`}
           ${ceiling != null ? html`<span class="ui-small ui-muted">Daily cap ${ceiling}/day${budget.dailyLimitPerAccount != null ? ' per account' : ''} is${' '}
-              <b>our local ceiling</b> to stay inside the free terms — not an upstream
-              quota reading, so no upstream percentage is shown.</span>` : null}
+              <b>our local ceiling</b> to stay inside the free terms — not a provider-reported
+              quota reading, so no provider-reported percentage is shown.</span>` : null}
           ${status === 'stale' ? html`<span class="ui-small ui-muted">Model list is stale
               (last known list still serving) — not an error.</span>` : null}
         </section>`; };
@@ -1279,7 +1279,7 @@
                       onInput=${(e) => setTestPick({ ...testPick, model:e.currentTarget.value })} /><//>`}
               ${testPick.note && html`<p class="ui-small ui-muted" role="status" style="margin:0">${testPick.note}</p>`}
               <p class="ui-small ui-muted" style="margin:0">Reading the result: <b>proven</b> = a
-                model answered; <b>key rejected</b> = 401/403; <b>valid, quota hit</b> = 429;
+                model answered; <b>key rejected</b> = 401/403; <b>valid, rate-limited</b> = 429;
                 <b>inconclusive</b> = no candidate proved it either way.</p>
             </div><//>`; })()}
         ${onboard && OnboardModal()}
@@ -1852,7 +1852,7 @@
           loadSelection();
           api('/v1/quota/upstream').then((d) => { if (alive) setUpstream(checked(d) || {}); })
             .catch((e) => { if (alive) setUpstream({ failed:true,
-              error:(e && e.message) || 'upstream quota read failed' }); });
+              error:(e && e.message) || 'provider-reported quota read failed' }); });
           // Structured free-tier quota (#159): the provider catalogue only
           // carries a freeNote sentence, so the numbers/reset/card facts
           // come from the free catalog. 404 = not a free-catalog provider;
@@ -2261,7 +2261,7 @@
           if (a && a.error) return String(a.error);
           if (uq && !uqTrusted(uq)) return 'quota reading is stale'
             + (num(uq.anchorFetchedAtMs) ? ' (anchor ' + rel(uq.anchorFetchedAtMs) + ')' : '')
-            + ' — refresh upstream quota';
+            + ' — refresh provider-reported quota';
           return ''; };
         const qPlanChip = (c) => { const vals = qValues(c);
           const hasPaid = qSchema.allow.some((s) => s.paid && vals.has(s.key));
@@ -2385,11 +2385,11 @@
               <div class="sl">${slot.label}</div>
               <div class="sv">${big} <small>${small}</small></div>
               <div class="ss">${sub}</div></div>`; };
-          return html`<section class="pv2-summary" aria-label="Upstream quota">
+          return html`<section class="pv2-summary" aria-label=${uqReadings.length || uqFetcher ? 'Provider-reported quota' : 'Total quota'}>
             <div class="sumhead">
-              <h3>${uqReadings.length || uqFetcher ? 'Upstream quota' : 'Total quota'}</h3>
+              <h3>${uqReadings.length || uqFetcher ? 'Provider-reported quota' : 'Total quota'}</h3>
               <span class="sub">${upstream && upstream.failed
-                ? 'upstream quota unknown — read failed, not zero'
+                ? 'provider-reported quota unknown — read failed, not zero'
                 : reportingAccounts + ' of ' + g.conns.length + ' accounts reporting'
                   + (resetMs ? ' · resets ' + abs(resetMs) : qSchema.total ? '' : ' · no reading yet')}</span>
               <span class="sp"></span>
@@ -2397,7 +2397,7 @@
                 if (!local.length) return null;
                 const errs = [...new Set(local.map((r) => r.error || r.note).filter(Boolean))];
                 return html`<span class="warn" role="status"
-                  title=${'Upstream quota could not be read for ' + local.length + ' account'
+                  title=${'Provider-reported quota could not be read for ' + local.length + ' account'
                     + (local.length === 1 ? '' : 's')
                     + (errs.length ? ': ' + errs.join(' · ') : '')
                     + '. Shown numbers are estimated from local recorded usage today.'}>
@@ -2410,10 +2410,10 @@
                   + '. Their quota is unknown, not zero, and is not counted in the sum.'}>
                 ⚠ ${failed.length} reading${failed.length === 1 ? '' : 's'} failed${errs.length ? '' : ' (stale)'}</span>`; })() : null}
               ${(uqReadings.length || uqFetcher) ? html`<${Button} variant="ghost" sm icon="sync"
-                disabled=${uqBusy} title="Refreshes upstream quota for every provider, not just this one"
+                disabled=${uqBusy} title="Refreshes provider-reported quota for every provider, not just this one"
                 onClick=${async () => { setUqBusy(true);
                   try { const d = await api('/v1/quota/upstream/refresh', { method:'POST' });
-                    setUpstream(d || {}); say('Upstream quota refreshed'); }
+                    setUpstream(d || {}); say('Provider-reported quota refreshed'); }
                   catch (e) { say((e && e.message) || 'Refresh failed', false); }
                   setUqBusy(false); }}>Refresh<//>` : null}
             </div>
@@ -2537,7 +2537,7 @@
           if (v && v.kind === 'fail') {
             const d = String(v.r.error || '');
             if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
-            if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+            if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate-limited (429)', tone:'warn' };
             return { k:'err', label:'Test failed', tone:'err' };
           }
           if (v && v.kind === 'running') return { k:'cooldown', label:'Testing\u2026', tone:'warn' };
@@ -2981,7 +2981,7 @@
               + ': ')
             + run.passed + ' passed, ' + run.failed + ' failed of ' + run.done + ' tested'
             + (run.hiddenCount ? ' · ' + run.hiddenCount + ' permanently failed hidden' : '')
-            + (kept ? ' · ' + kept + ' kept visible (429/transient/egress/unknown)' : '')
+            + (kept ? ' · ' + kept + ' kept visible (rate-limited/transient/egress/unknown)' : '')
             + (!autoHide && permanent.length
               ? ' · ' + permanent.length + ' permanent failure'
                 + (permanent.length === 1 ? '' : 's') + ' left visible (auto-hide off)' : '')
@@ -3012,7 +3012,7 @@
                 ? html`<span class="ui-mono">${needsBaseOf(p) ? g.conns.map(cBase).find(Boolean) : (p.baseUrl || g.conns.map(cBase).find(Boolean))}</span>${needsBaseOf(p) || !p.baseUrl ? html` <span class="ui-small ui-muted">(from an account)</span>` : ''}`
                 : needsBaseOf(p) ? html`<span class="ui-small" style="color:var(--ui-warn)">Not set — this local gateway needs its base URL (e.g. ${'http://127.0.0.1:<port>/v1'}). Add it on the account below.</span>`
                 : html`<span class="ui-small ui-muted">Not in catalog. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
-              <dt>Models</dt><dd>${modelNames.size} known (${models.length} catalogue)${p.seedLabel ? ' · ' + p.seedLabel : ''}</dd>
+              <dt>Models</dt><dd>${modelNames.size} known (${models.length} in catalog)${p.seedLabel ? ' · ' + p.seedLabel : ''}</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
               ${website && html`<dt>Website</dt><dd><a href=${website} target="_blank" rel="noreferrer">${website}</a></dd>`}
               ${p.freeNote && html`<dt>Free tier</dt><dd>${p.freeNote}</dd>`}
@@ -3914,7 +3914,7 @@
                 : isEdit ? 'Save provider' : source === 'known' ? 'Open provider' : 'Create custom provider'}<//>`}>
           <div class="pv2-stack">
             ${knownEdit && html`<p class="ui-small ui-muted" style="margin:0">
-              Catalogue providers have no provider-level base URL or models to edit here —
+              Providers from the catalog have no provider-level base URL or models to edit here —
               only the model prefix. Per-account settings live on each account.</p>`}
             ${formErr && html`<div class="ui-error" role="alert">${formErr}</div>`}
             ${!isEdit && html`<p class="ui-small ui-muted" style="margin:0">A <b>provider</b> is the
@@ -4150,7 +4150,7 @@
                     Allow internal address — only if this account's base URL is on your own network (e.g. a local gateway). Leave off for public providers.</label>`}
               <label class="pv2-check"><input type="checkbox" checked=${f.freeLaneAccount}
                 onChange=${(e) => set('freeLaneAccount', e.currentTarget.checked)} />
-                Free-lane account — only tick this for a free account. Free-lane client behaviour then applies to this account; leave it off for paid keys.</label>
+                Free-lane account — only tick this for a free account. Free-lane client behavior then applies to this account; leave it off for paid keys.</label>
             </div></fieldset>
             <details class="pv2-adv"><summary>Advanced account overrides — base URL, API type, models</summary>
               <div class="pv2-stack" style="margin-top:var(--sp-3)">
@@ -4565,9 +4565,8 @@
           } catch (e) { say((e && e.message) || 'Save failed', false); }
           setBusy2(false);
         };
-        const [armRemove, setArmRemove] = useState(false);
-        const clear = async () => {
-          if (!armRemove) { setArmRemove(true); return; }
+        const clear = async (e) => {
+          if (!window.uiArmConfirm(e.currentTarget, 'Confirm remove override')) return;
           setBusy2(true);
           try {
             await api('/v1/model-capability-overrides', { method:'DELETE',
@@ -4599,7 +4598,7 @@
           footer=${html`<span class="pv2-bulk">
             <${Button} variant="ghost" disabled=${busy2 || !stored || !storedTarget}
               title=${stored && !storedTarget ? 'No stored override at this scope' : ''}
-              onClick=${clear}>${armRemove ? 'Confirm remove override' : 'Remove override'}<//>
+              onClick=${clear}>Remove override<//>
             <${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
             <${Button} variant="primary" disabled=${busy2 || !stored} onClick=${save}>Save details<//></span>`}>
           <div class="pv2-stack">
@@ -4609,7 +4608,7 @@
               all-providers row.</p>
             <${Field} id="pv2-me-scope" label="Applies to">
               <select class="ui-select" id="pv2-me-scope" value=${scope}
-                onChange=${(e) => { setScope(e.currentTarget.value); setArmRemove(false); }}>
+                onChange=${(e) => setScope(e.currentTarget.value)}>
                 <option value="provider">This provider (${dr.provider})</option>
                 <option value="all">All providers</option>
               </select><//>

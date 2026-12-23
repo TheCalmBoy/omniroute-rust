@@ -128,6 +128,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--sp-1);
   padding: 2px 6px;
+  min-height: 24px;
   max-width: 300px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }

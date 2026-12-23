@@ -148,7 +148,7 @@ main#page:has(#st-page) { overflow-x: visible; }
   ];
 
   const state = { loading: true, error: null, doc: null, draft: null, saving: false, catalog: null, catalogError: null, catalogBusy: false,
-    comboIds: null, comboError: null, unfreezeArm: null, unfreezeBusy: false };
+    comboIds: null, comboError: null, unfreezeBusy: false };
   // Mirrors settings.rs LIVE_GROUPS: a group not in live_groups is
   // inherited (gateway config / live runtime wins) until this page
   // edits it; saving that group freezes the shown values in.
@@ -247,7 +247,7 @@ main#page:has(#st-page) { overflow-x: visible; }
     const modeList = Object.entries(modes).slice(0, 6)
       .map(([k, v]) => esc(k) + ': ' + esc(v)).join(' · ');
     return `<div class="st-row">
-        <div class="st-row-label"><b>Cache groups</b><div class="ui-help">Accounts sharing a group label are treated as one organisation for cache warmth. Edited via the settings API; shown here so the count is never hidden.</div></div>
+        <div class="st-row-label"><b>Cache groups</b><div class="ui-help">Accounts sharing a group label are treated as one organization for cache warmth. Edited via the settings API; shown here so the count is never hidden.</div></div>
         <div class="st-row-ctl"><span class="st-ro-val">${gCount} account${gCount === 1 ? '' : 's'} grouped</span></div>
       </div>
       <div class="st-row">
@@ -289,7 +289,6 @@ main#page:has(#st-page) { overflow-x: visible; }
     const dirty = diff().count > 0;
     const rows = LIVE_GROUPS.map(([group, title, note]) => {
       const live = isLive(group);
-      const armed = state.unfreezeArm === group;
       const btn = live
         ? `<button class="ui-btn ghost" data-act="unfreeze" data-group="${esc(group)}"
              ${dirty || state.unfreezeBusy ? 'disabled' : ''}
@@ -712,7 +711,10 @@ main#page:has(#st-page) { overflow-x: visible; }
       const target = leaving;
       const ask = typeof window.__omniConfirmLeave === 'function'
         ? window.__omniConfirmLeave('You have unsaved settings changes. Leave without saving them?')
-        : Promise.resolve(window.confirm('You have unsaved settings changes. Leave without saving them?'));
+        : typeof window.uiConfirmDialog === 'function'
+          ? window.uiConfirmDialog('Leave without saving?',
+              'You have unsaved settings changes. Leave without saving them?', 'Leave')
+          : Promise.resolve(false);
       ask.then((leave) => {
         if (!leave) return;
         bypass = true;
@@ -1156,7 +1158,6 @@ main#page:has(#st-page) { overflow-x: visible; }
       const [vaultConfirmLen, setVaultConfirmLen] = useState(0);
       const [vaultBusy, setVaultBusy] = useState(false);
       const [vaultMsg, setVaultMsg] = useState(null);
-      const [vaultLockArm, setVaultLockArm] = useState(false);
       const [corsDraft, setCorsDraft] = useState(null);
       const [corsPassLen, setCorsPassLen] = useState(0);
       const [corsBusy, setCorsBusy] = useState(false);
@@ -1231,7 +1232,7 @@ main#page:has(#st-page) { overflow-x: visible; }
         if (el) el.value = '';
         if (cf) cf.value = '';
         setVaultPassLen(0); setVaultConfirmOk(false); setVaultConfirmLen(0);
-        setVaultMsg(null); setVaultLockArm(false);
+        setVaultMsg(null);
       }
       function trackVaultPass() {
         const el = document.getElementById('sys-vault-pass');
@@ -1271,7 +1272,7 @@ main#page:has(#st-page) { overflow-x: visible; }
           ? 'This vault was unlocked from the gateway environment, so it can only be locked by restarting the gateway.'
           : 'The vault is already unlocked.';
         if (st === 422) return 'A password cannot open this vault — it was created with a raw key from the gateway environment, or its file is damaged. Restart with that key, or check the vault file.';
-        if (st === 429) return 'Too many failed attempts — wait a minute, then try again.';
+        if (st === 429) return 'Rate-limited (429) — too many failed attempts; wait a minute, then try again.';
         if (st === 400) return 'The gateway refused that password — it needs at least 8 characters.';
         return 'The gateway refused (HTTP ' + (st || '?') + '). Nothing was changed.';
       }
@@ -1289,10 +1290,10 @@ main#page:has(#st-page) { overflow-x: visible; }
           if (e && e.status === 409) load.reload();
         } finally { setVaultBusy(false); }
       }
-      async function lockVault() {
+      async function lockVault(e) {
         if (vaultBusy) return;
-        if (!vaultLockArm) { setVaultLockArm(true); return; }
-        setVaultLockArm(false); setVaultBusy(true); setVaultMsg(null);
+        if (!window.uiArmConfirm(e.currentTarget, 'Confirm lock vault')) return;
+        setVaultBusy(true); setVaultMsg(null);
         try {
           await vaultPost('/v1/security/secret-redaction/vault/lock', {});
           setVaultMsg({ ok: true, text: 'Vault locked.' });
@@ -1511,8 +1512,8 @@ main#page:has(#st-page) { overflow-x: visible; }
                   ? (cfg.mode === 'off'
                       ? 'Masking is on but the mode is Off \u2014 secrets are still sent plain. Pick a mode in Advanced.'
                       : cfg.mode === 'block' ? 'Requests containing a secret are blocked.'
-                      : cfg.mode === 'placeholder' ? 'Secrets are labelled and never restored.'
-                      : 'Secrets are labelled, then restored in your answer'
+                      : cfg.mode === 'placeholder' ? 'Secrets are labeled and never restored.'
+                      : 'Secrets are labeled, then restored in your answer'
                         + (cfg.restore_tool_args ? ' and into tool calls.' : ', but not into tool calls.'))
                   : 'Masking is off \u2014 secrets are sent as written.'}</p>` : null}
                 <div class="sys-checks" aria-label="Secret types to mask">
@@ -1580,10 +1581,9 @@ main#page:has(#st-page) { overflow-x: visible; }
                 ` : null}
                 ${vaultUsable && vault.key_source === 'settings' ? html`<div>
                   <button type="button" class="ui-btn ghost" disabled=${redactBusy || vaultBusy || null}
-                    onClick=${lockVault}>${vaultBusy ? 'Locking…'
-                      : vaultLockArm ? 'Click again to lock the vault' : 'Lock vault'}</button>
-                  ${vaultLockArm ? html`<span class="ui-small" style="margin-left:8px">
-                    Stored labels cannot be restored until you unlock it again.</span>` : null}
+                    onClick=${lockVault}>${vaultBusy ? 'Locking…' : 'Lock vault'}</button>
+                  <span class="ui-small" style="margin-left:8px">
+                    Stored labels cannot be restored until you unlock it again.</span>
                 </div>` : null}
                 ${vaultMsg ? html`<p class="ui-small" role=${vaultMsg.ok ? 'status' : 'alert'}
                   style=${vaultMsg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${vaultMsg.text}</p>` : null}
@@ -3060,7 +3060,7 @@ main#page:has(#st-page) { overflow-x: visible; }
               sub="current rate windows" />
             <${Kpi} icon="swap_calls" label="In-flight"
               value=${fmtExact(shares.reduce((a, s) => a + N(s.inFlight), 0))}
-              sub=${cooling.length ? cooling.length + ' provider(s) cooling down' : 'none cooling down'}
+              sub=${cooling.length ? cooling.length + ' provider' + (cooling.length === 1 ? '' : 's') + ' cooling down' : 'none cooling down'}
               tone=${cooling.length ? 'warn' : null} />
           </div>
           <${Card} title="Shared budgets" sub="One shared budget per provider; per-key split is advisory">

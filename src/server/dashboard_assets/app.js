@@ -12,7 +12,7 @@ const storeRemove = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
 // localStorage, where any XSS could exfiltrate a 7-day operator session;
 // purge that copy on boot and never write it again.
 storeRemove('omniroute_session');
-// Boot fetches (locale packs, auth check) must not hang the first paint:
+// Boot fetches (auth check, English pack) must not hang the first paint:
 // abort after `ms` and let the caller's fallback run. The deadline covers
 // the body read too — the timer is deliberately not cleared when headers
 // arrive, or a server that stalls mid-body hangs the caller forever. A
@@ -69,7 +69,26 @@ const plainErrorText = (v, depth = 0) => {
     if (/\b\w+ is not defined\b|TypeError|ReferenceError|=>\s*\{/.test(clean)) {
       return 'Something went wrong in the dashboard. Reload the page and try again.';
     }
+    // Serde/serde_json jargon never reaches the operator: keep the
+    // field/option name (that part is useful), drop the parser phrasing
+    // and the line/column tail.
     clean = clean
+      .replace(/\s+at line \d+ column \d+/gi, '')
+      .replace(/\bmissing field [`'"]([^`'"]+)[`'"]/gi, 'Missing the \u201c$1\u201d field')
+      .replace(/\bduplicate field [`'"]([^`'"]+)[`'"]/gi, 'The \u201c$1\u201d field was sent twice')
+      .replace(/\bunknown field [`'"]([^`'"]+)[`'"](?:,? expected [^.]+)?/gi,
+        '\u201c$1\u201d is not a recognised field')
+      .replace(/\bunknown variant [`'"]([^`'"]+)[`'"](?:,? expected [^.]+)?/gi,
+        '\u201c$1\u201d is not a recognised option')
+      .replace(/\bunknown field\b/gi, 'An unrecognised field was sent')
+      .replace(/\binvalid type: [^,]+, expected [^,.]+/gi,
+        'One value has the wrong kind \u2014 check the form and try again')
+      .replace(/\binvalid value: [^,]+, expected [^,.]+/gi,
+        'One value is not allowed \u2014 check the form and try again')
+      .replace(/\binvalid length \d+, expected [^,.]+/gi,
+        'One value has the wrong length \u2014 check the form and try again')
+      .replace(/\b(?:trailing characters|expected value|key must be a string|control character \([^)]*\) found while parsing a string|EOF while parsing[^.]*|data did not match any variant of untagged enum[^.]*)/gi,
+        'That was not valid JSON \u2014 check it and try again')
       .replace(/password must be 1\.\.=1024 chars/gi, 'Enter your password')
       .replace(/\binvalid password\b/gi, "That password didn't match. Check it and try again")
       .replace(/\bbaseUrl\b|\bbase_url\b/g, 'Base URL')
@@ -200,19 +219,20 @@ async function apiDetailed(path, opts = {}) {
   return j;
 }
 
-// ── i18n: original messages pack lookup ──
-// BASE_PACK holds the English pack and acts as the fallback for every locale:
-// a key missing from a translation falls back to English instead of vanishing.
+// ── English messages pack lookup (English-only, Pedro 2026-12-22) ──
+// The pack supplies page copy via T(); navigation wording comes from
+// NAV itself (see label()), never from the pack's stale sidebar.*
+// strings. Boot fetches the pack only after auth is settled, so the
+// ~770KB pack never blocks the login screen.
 let PACK = null;
 let BASE_PACK = null;
-let LANGSGLOBAL = null;
-async function loadPack(code) {
-  if (code === 'en' && BASE_PACK) { PACK = BASE_PACK; return; }
-  PACK = null;
+async function loadEnglishPack() {
+  if (BASE_PACK) { PACK = BASE_PACK; return true; }
   try {
-    const r = await fetchTimed('/dashboard/locales/' + code + '.json');
-    if (r.ok) PACK = await r.json();
+    const r = await fetchTimed('/dashboard/locales/en.json');
+    if (r.ok) { PACK = await r.json(); BASE_PACK = PACK; return true; }
   } catch {}
+  return false;
 }
 function lookup(pack, key) {
   if (!pack) return null;
@@ -238,15 +258,20 @@ const withoutMark = (v) => {
 function T(key) {
   const v = lookup(PACK, key);
   if (isTranslated(v)) return v;
-  // Untranslated (or absent) in this locale: the English base pack is the
-  // source of truth, same as if the key were simply missing.
   const b = lookup(BASE_PACK, key);
   if (isTranslated(b)) return b;
   return withoutMark(b) || withoutMark(v);
 }
-const label = (k, fallback) => T('sidebar.' + k) || fallback;
+// NAV is the authority for nav labels/subs: the pack's sidebar.* copy is
+// stale upstream wording ("API Keys" for API Manager, "Radar Catalog",
+// "Connection Resilience", subtitles describing another product) and
+// used to override the settled NAV text wherever both existed. The pack
+// is only a fallback when NAV carries no wording (and, with an empty
+// fallback, a search synonym in buildSidebar's filter).
+const label = (k, fallback) => fallback || T('sidebar.' + k) || '';
 const subLabel = (k, fallback, keyOverride) =>
-  (keyOverride ? T(keyOverride) : null) || (k ? T('sidebar.' + k + 'Subtitle') || fallback : fallback);
+  fallback || (keyOverride ? T(keyOverride) : null)
+  || (k ? T('sidebar.' + k + 'Subtitle') : null) || '';
 
 // ── durable history first ──
 // Every request is persisted to $DATA_DIR/history.db (SQLite); /v1/history
@@ -411,11 +436,11 @@ async function apiUncached(path, opts = {}) {
 // ── backend-owned dashboard preferences ──
 // Only appearance (theme/accent/density/layout) and the session token
 // live in this browser. Everything else — compression presets, hidden
-// and pinned nav items, log page size, token breakdown, default combo,
-// language — is stored on the gateway (settings.ui) so the web
+// and pinned nav items, log page size, token breakdown, default combo
+// — is stored on the gateway (settings.ui) so the web
 // dashboard and the desktop GUI share one copy. Values left in
 // localStorage by older builds migrate up on first load, then the
-// local copies are removed.
+// local copies are removed. (Language is not among them: English-only.)
 window.__backendUi = (() => {
   let cache = null;
   let loading = null;
@@ -431,7 +456,6 @@ window.__backendUi = (() => {
   // (A value deliberately set back to the default is indistinguishable
   // without a server-side migrated marker — flagged for eris.)
   const isDefault = {
-    locale: (v) => !v || v === 'en',
     log_page_size: (v) => !v || v === 50,
     show_token_breakdown: (v) => v === undefined || v === true,
     default_combo: (v) => !v,
@@ -533,17 +557,6 @@ window.__backendUi = (() => {
           && isDefault.default_combo(ui.default_combo)) {
         partial.default_combo = prefs.default_combo;
       }
-      if (prefs.locale && isDefault.locale(ui.locale)) {
-        const want = /^zh/i.test(prefs.locale) ? 'zh' : 'en';
-        if (want !== (ui.locale || 'en')) partial.locale = want;
-      }
-    }
-    const locale = storeGet('omniroute_locale');
-    if (locale && !partial.locale && isDefault.locale(ui.locale)) {
-      // The boot cache is kept forever, so migrating 'en' onto a gateway
-      // already at 'en' re-PATCHed (and re-audited) on every page load.
-      const want = /^zh/i.test(locale) ? 'zh' : 'en';
-      if (want !== (ui.locale || 'en')) partial.locale = want;
     }
     // Never PATCH a value the gateway already holds: a no-op write still
     // lands in the audit log as if the operator changed something.
@@ -565,7 +578,6 @@ window.__backendUi = (() => {
     // remove the local copies so this browser never forks the truth
     // again. Copies that had entries dropped by the caps stay, so the
     // trimmed remainder is recoverable rather than silently lost.
-    // Locale stays as a boot cache only.
     for (const k of ['omniroute_compression_presets_v1', 'omniroute_hidden_nav',
         'omniroute_shell_pins', 'omniroute_ui_prefs']) {
       if (!keepLocal.has(k)) storeRemove(k);
@@ -688,7 +700,7 @@ const NAV = [
   ]},
   { title: 'Settings', k: 'settingsSection', items: [
     { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Security', sub: 'Password & auth' },
-    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'General', sub: 'Limits, auth, appearance & sidebar', subKey: 'sidebar.settingsGeneralSubtitle' },
+    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'General', sub: 'Limits, auth, appearance & sidebar' },
     { id: 'settings-storage', p: 'backup', k: 'settingsBackup', icon: 'backup', label: 'Backup & Restore', sub: 'Snapshots, export & restore' },
   ]},
   { title: 'Help', k: 'helpSection', items: [
@@ -946,7 +958,7 @@ function itemFromPath(pathname) {
 const PAGES = {};
 let CURRENT_PAGE = 'home';
 // Boot renders exactly once. registerPage (module load), boot.js
-// re-dispatch, setLang and post-auth each used to call setPage, mounting
+// re-dispatch and post-auth each used to call setPage, mounting
 // the landing page 3-4x and refetching every endpoint each time — home
 // alone fired ~48 API calls. Until BOOT_READY, setPage only records the
 // target; the boot sequence flips it and renders once.
@@ -1203,7 +1215,7 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
   if (!p) return;
   // Only a call that actually navigates may consume the current page's
   // teardown. Running cleanups before the BOOT_READY/page-exists checks
-  // unmounted a page that stayed on screen (boot setLang, unknown ids).
+  // unmounted a page that stayed on screen (boot render, unknown ids).
   runPageCleanups();
   const gen = ++window.__pageGen;
   if (itemId) CURRENT_ITEM = itemId;
@@ -1494,9 +1506,8 @@ function drawHomeLogs(logs, cw) {
 
 function requestTime(ts, withDate = false) {
   try {
-    const isChinese = String(document.documentElement.lang || navigator.language || '').toLowerCase().startsWith('zh');
     const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
-      timeZone: isChinese ? 'Asia/Shanghai' : 'UTC', year: 'numeric', month: '2-digit', day: '2-digit',
+      timeZone: 'UTC', year: 'numeric', month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
     }).formatToParts(new Date(ts)).map((part) => [part.type, part.value]));
     const time = `${parts.hour}:${parts.minute}:${parts.second}`;
@@ -5168,6 +5179,16 @@ PAGES.clicode = {
 // Changelog migrated to Preact in pages/settings.js (legacy-final).
 
 // ── health polling ──
+// Visible text beside the dot carries the state ("Unknown" in
+// index.html until the first poll answers); colour alone never does.
+function paintHealth(kind, text, title) {
+  const dot = $('health-dot');
+  if (dot) { dot.className = 'dot' + (kind === 'ok' ? ' ok' : kind === 'unknown' ? ' unknown' : ''); dot.title = title; }
+  const label = $('health-text');
+  if (label) label.textContent = text;
+  const wrap = $('health');
+  if (wrap) wrap.setAttribute('aria-label', 'Service health: ' + text.toLowerCase());
+}
 let __healthInFlight = false;
 let __healthSeq = 0;
 async function pollHealth() {
@@ -5177,12 +5198,12 @@ async function pollHealth() {
   try {
     const r = await fetchTimed('/healthz', {}, 4000);
     if (seq !== __healthSeq) return;
-    $('health-dot').className = 'dot' + (r.ok ? ' ok' : '');
-    $('health-dot').title = r.ok ? 'gateway responding' : 'HTTP ' + r.status;
+    paintHealth(r.ok ? 'ok' : 'bad',
+      r.ok ? 'Healthy' : 'Unhealthy',
+      r.ok ? 'gateway responding' : 'HTTP ' + r.status);
   } catch {
     if (seq !== __healthSeq) return;
-    $('health-dot').className = 'dot';
-    $('health-dot').title = 'unreachable';
+    paintHealth('bad', 'Unreachable', 'unreachable');
   } finally { __healthInFlight = false; }
 }
 
@@ -5291,12 +5312,20 @@ async function bootAuth() {
 }
 
 (async () => {
-  try {
-    const hw = await fetchTimed('/dashboard/languages.json');
-    PACK = await (await fetchTimed('/dashboard/locales/en.json')).json();
-    BASE_PACK = PACK;
-    LANGSGLOBAL = await hw.json();
-  } catch {}
+  // Auth-first boot: login handlers (and the synchronous chrome wiring
+  // below) are attached before any fetch is awaited, then bootAuth()
+  // decides login-vs-app, and only then is the English pack fetched.
+  // The pack is ~770KB (~221KB gzipped); awaiting it first left the
+  // login button dead for the whole download+parse on a slow link.
+  // Service worker registration is likewise deferred until auth
+  // succeeds, so an unauthenticated visit installs nothing.
+  let swRegistered = false;
+  const registerServiceWorker = () => {
+    if (swRegistered || !('serviceWorker' in navigator)) return;
+    swRegistered = true;
+    navigator.serviceWorker.register('/dashboard/sw.js')
+      .catch(() => { swRegistered = false; });
+  };
   // login handlers
   let loginLockUntil = 0;
   let loginLockTimer = null;
@@ -5354,13 +5383,9 @@ async function bootAuth() {
         $('login-error').textContent = '';
         $('login-password').removeAttribute('aria-invalid');
         showLogin(false);
+        registerServiceWorker();
         await refreshDefaultBanner();
-        const ui = await window.__backendUi.reload().catch(() => null);
-        const gatewayLang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
-        if (gatewayLang && gatewayLang !== storeGet('omniroute_locale')) {
-          CURRENT_PAGE = pageFromPath() || 'home';
-          await setLang({ patch: false });
-        }
+        await window.__backendUi.reload().catch(() => null);
         setPage(pageFromPath() || 'home', { sync: false });
       } else if (r.status === 429) {
         loginLockUntil = Date.now() + (await loginWaitSeconds(r)) * 1000;
@@ -5403,37 +5428,17 @@ async function bootAuth() {
     showLogin(true);
   });
   $('sidebar-toggle').addEventListener('click', () => { $('sidebar').classList.toggle('hidden'); });
-  // language selector (flag + native name picks, LanguageSelector parity)
-  const RTL = ['ar', 'fa', 'he', 'ur'];
-  const setLang = async (opts = {}) => {
-    const code = 'en'; // English-only (Pedro 2026-12-22): no selector, stored zh migrates to en
-    await loadPack(code);
-    storeSet('omniroute_locale', code);
-    // Boot/login apply the gateway's own locale — patching it back
-    // raced migration and could re-apply a stale local value. Only a
-    // deliberate picker change writes through.
-    if (opts.patch !== false) {
-      window.__backendUi.patch({ locale: /^zh/i.test(code) ? 'zh' : 'en' }).catch(() => {});
-    }
-    document.cookie = 'omniroute_locale=' + code + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
-    document.documentElement.lang = code;
-    document.documentElement.dir = RTL.includes(code) ? 'rtl' : 'ltr';
-    const cur = langs.find((l) => l.code === code) || {};
+  // Chrome labels are plain English literals (English-only); the pack
+  // is page copy, not chrome wording. buildSidebar reads NAV labels.
+  const applyChromeLabels = () => {
     try {
-      $('svc-restart-label').textContent = T('sidebar.restart') || 'Restart';
-      $('svc-stop-label').textContent = T('sidebar.shutdown') || 'Stop';
-      $('quick-nav-label').textContent = T('common.quickNavigation') || 'Quick navigation';
-      if ($('nav-search')) $('nav-search').placeholder = T('common.search') || 'Search';
+      $('svc-restart-label').textContent = 'Restart';
+      $('svc-stop-label').textContent = 'Stop';
+      $('quick-nav-label').textContent = 'Quick navigation';
+      if ($('nav-search')) $('nav-search').placeholder = 'Search';
     } catch {}
     buildSidebar($('nav-search') ? $('nav-search').value : '');
-    if ($('login-screen').style.display === 'none') setPage(CURRENT_PAGE || 'home');
   };
-  // Reuse the boot fetch instead of downloading languages.json twice.
-  let langs = Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : [];
-  if (!langs.length) {
-    try { langs = await (await fetchTimed('/dashboard/languages.json')).json(); } catch { langs = []; }
-  }
-  const current_page = 'home';
 
   // ── chrome wiring: theme, quick nav, service actions ──
   // (sidebar search is wired in ensureNavSearch, at creation time)
@@ -5520,7 +5525,7 @@ async function bootAuth() {
     if (e.key === 'Escape' && !(window.uiOverlay && window.uiOverlay.depth() > 0)) { if (paletteOpen) closePalette(); else $('modal').style.display = 'none'; }
   });
   const serviceAction = async (action, btn) => {
-    const which = action === 'restart' ? (T('sidebar.restart') || 'Restart service') : (T('sidebar.shutdown') || 'Stop service');
+    const which = action === 'restart' ? 'Restart service' : 'Stop service';
     const verb = action === 'restart' ? 'Restart service' : 'Stop service';
     const consequence = action === 'restart'
       ? 'Restart the gateway? Requests in flight will be cut off, then the gateway comes back on its own.'
@@ -5542,35 +5547,23 @@ async function bootAuth() {
   $('svc-stop').addEventListener('click', (e) => serviceAction('stop', e.currentTarget));
   $('power-btn').addEventListener('click', (e) => serviceAction('restart', e.currentTarget));
 
-  // auth boot decides login screen.
-  // Parity: the original LanguageSelector detects the browser locale on first
-  // visit (exact code match, then language-prefix match; zh* resolves to the
-  // zh-CN pack). A stored preference always wins.
-  const detectLocale = () => {
-    const codes = (typeof LANGSGLOBAL !== 'undefined' && Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : []).map((l) => l.code);
-    const stored = storeGet('omniroute_locale');
-    // A stored code from when 66 locales were advertised (only en/zh-CN
-    // packs are served) would 404 its pack and render English under a
-    // foreign label; map zh* to the zh-CN pack, anything else served
-    // wins, the rest falls through to browser detection.
-    if (stored && codes.includes(stored)) return stored;
-    if (stored && /^zh/i.test(stored) && codes.includes('zh-CN')) return 'zh-CN';
-    const wanted = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en']).filter(Boolean);
-    for (const raw of wanted) {
-      const tag = String(raw).toLowerCase().replace(/_/g, '-');
-      const exact = codes.find((c) => String(c).toLowerCase() === tag);
-      if (exact) return exact;
-      const base = tag.split('-')[0];
-      const byPrefix = codes.find((c) => String(c).toLowerCase().replace('_', '-').split('-')[0] === base);
-      if (byPrefix) return byPrefix;
-    }
-    return 'en';
-  };
-  // Gateway language wins over this browser's guess: await the prefs
-  // load (migration included) before detecting. On a login-required
-  // gateway this 401s and detection falls back to local/browser; the
-  // login handler reloads and applies the gateway locale then.
-  const bootUi = await window.__backendUi.load().catch(() => null);
+  // Auth first: handlers/chrome above are wired synchronously, so the
+  // login screen bootAuth reveals is immediately usable. The English
+  // pack and gateway prefs load only after auth is settled; a login
+  // submitted while they load still works (setPage records its target
+  // until BOOT_READY, and the render below picks it up).
+  const authed = await bootAuth();
+  if (authed) registerServiceWorker();
+  // Sidebar (NAV labels need no pack) and health polling start now,
+  // not after the pack download.
+  buildSidebar('');
+  pollHealth();
+  setInterval(pollHealth, 5000);
+  await loadEnglishPack();
+  applyChromeLabels();
+  if (authed && !window.__backendUi.cache) {
+    await window.__backendUi.load().catch(() => null);
+  }
   const target = pageFromPath() || 'home';
   // Remember the exact entry the path names (/dashboard/logs/activity) so the
   // sidebar highlights that one, not the page's first entry.
@@ -5588,33 +5581,22 @@ async function bootAuth() {
     }
     return null;
   })();
-  // Resolve the page before the language re-render: setLang() ends by calling
-  // setPage(CURRENT_PAGE || 'home'), which would otherwise force a boot to 'home'
-  // and overwrite the deep-linked hash. Seed CURRENT_PAGE so the re-render keeps it.
-  CURRENT_PAGE = target;
-  const gatewayLang = bootUi && bootUi.locale === 'zh' ? 'zh-CN'
-    : bootUi && bootUi.locale === 'en' ? 'en' : null;
-  await setLang({ patch: false });
-  const authed = await bootAuth();
-  if (authed && !window.__backendUi.cache) {
-    // Boot load failed (e.g. session cookie only became valid after
-    // bootAuth): retry once now that auth is settled.
-    const ui = await window.__backendUi.load().catch(() => null);
-    const lang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
-    if (lang && lang !== storeGet('omniroute_locale')) await setLang({ patch: false });
-  }
-  pollHealth();
-  setInterval(pollHealth, 5000);
+  // Seed CURRENT_PAGE from the deep link before the first render, so
+  // boot never forces 'home' over the URL the operator opened. A login
+  // completed during the pack fetch already recorded its page; keep it.
+  if (authed || $('login-screen').style.display !== 'none') CURRENT_PAGE = target;
+  buildSidebar($('nav-search') ? $('nav-search').value : '');
   // Home is a deferred module: rendering the legacy fallback first and
   // remounting when it registers flashes the old page (raw {url} and
   // all) and refetches everything. Give the module a short window;
   // the legacy page remains the fallback if it never arrives.
-  if (authed && CURRENT_PAGE === 'home' && PAGES.home && PAGES.home.legacyHome) {
+  const signedIn = authed || $('login-screen').style.display === 'none';
+  if (signedIn && CURRENT_PAGE === 'home' && PAGES.home && PAGES.home.legacyHome) {
     await Promise.race([window.__homeModuleReady,
       new Promise((r) => setTimeout(r, 1000))]);
   }
   BOOT_READY = true;
-  if (authed) setPage(CURRENT_PAGE);
+  if (signedIn) setPage(CURRENT_PAGE);
   // Back/forward re-resolves the page from the path. `/dashboard` itself is a
   // client route now, so refresh and deep links land exactly where intended.
   let lastDashboardUrl = window.__lastDashboardUrl || (location.pathname + location.search);
@@ -5644,7 +5626,6 @@ async function bootAuth() {
     if (target) setPage(target, { sync: false });
   });
   try { const h = await api('/api/health'); const v = $('sidebar-ver'); v.textContent = 'v' + (h.version || '?') + (h.build ? '+' + h.build : ''); v.title = 'version ' + (h.version || '?') + (h.build ? ' · build ' + h.build : ''); } catch {}
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/dashboard/sw.js').catch(() => {});
 })().catch((e) => {
   console.error('dashboard boot failed', e);
   try {

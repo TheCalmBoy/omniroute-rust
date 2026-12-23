@@ -1534,7 +1534,7 @@
       const chain = !!(state.upstream && state.upstream.proxy_id === id && state.upstream.enabled);
       if ((users.length || pins.length || chain)
         && !await window.uiConfirmDialog('Disable this proxy?',
-          [users.length ? users.length + ' provider(s)' : '', pins.length ? pins.length + ' pinned account(s)' : '', chain ? 'the global chain' : '']
+          [users.length ? users.length + ' provider' + (users.length === 1 ? '' : 's') : '', pins.length ? pins.length + ' pinned account' + (pins.length === 1 ? '' : 's') : '', chain ? 'the global chain' : '']
             .filter(Boolean).join(', ') + ' will fail closed — no fallback.', 'Disable')) {
         paint(); return;
       }
@@ -1645,7 +1645,7 @@
       const pinCount = pinsBy(p.id).length;
       const provCount = usedBy(p.id).length;
       if (!window.uiArmConfirm(el, (pinCount || provCount || wasChain)
-        ? 'Confirm delete — unassigns ' + provCount + ' provider(s), ' + pinCount + ' pinned account(s)' + (wasChain ? ', clears chain' : '')
+        ? 'Confirm delete — unassigns ' + provCount + ' provider' + (provCount === 1 ? '' : 's') + ', ' + pinCount + ' pinned account' + (pinCount === 1 ? '' : 's') + (wasChain ? ', clears chain' : '')
         : undefined)) return;
       try {
         const res = await write('/v1/proxies/' + encodeURIComponent(p.id), { method: 'DELETE' });

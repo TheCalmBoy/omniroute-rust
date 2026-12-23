@@ -4295,7 +4295,7 @@ async fn dashboard_shell_served() {
     assert_eq!(r.status(), 200);
     let html = r.text().await.unwrap();
     assert!(html.contains("<title>OmniRoute</title>"));
-    assert!(html.contains("<h1>OmniRoute</h1>"), "brand name in the sidebar header");
+    assert!(html.contains("brand-name") && html.contains(">OmniRoute<"), "brand name in the sidebar header");
     assert!(html.contains("logo-box"), "gradient logo box");
     assert!(html.contains("manifest.webmanifest"));
 
@@ -4312,7 +4312,7 @@ async fn dashboard_shell_served() {
     assert!(js.contains("function showLogin"), "login overlay helper");
     assert!(js.contains("async function api"), "authenticated fetch helper");
     assert!(js.contains("reasoning_effort") && js.contains("client_ip") && js.contains("endpoint"), "home logs expose request context");
-    assert!(js.contains("Asia/Shanghai") && js.contains("timeZone: isChinese ? 'Asia/Shanghai' : 'UTC'"), "home log time follows locale");
+    assert!(!js.contains("Asia/Shanghai"), "English-only: log time is UTC");
 
     // Migrated page modules are served as their own assets; the data each page
     // consumes must be wired in that module, not the legacy bundle.

@@ -649,9 +649,11 @@
     btn.className = 'ui-cselect-btn';
     btn.setAttribute('aria-haspopup', 'listbox');
     btn.setAttribute('aria-expanded', 'false');
-    const label = sel.getAttribute('aria-label') ||
-      (sel.id && document.querySelector('label[for="' + sel.id + '"]') || {}).textContent;
-    if (label) btn.setAttribute('aria-label', String(label).trim());
+    // The button's accessible name must carry the current value too:
+    // aria-label="Provider" alone hides which provider is selected
+    // (the visible text is overridden by the label). sync() composes
+    // "Provider: OpenAI" and re-reads the label each time, so a label
+    // added/changed after enhancement is picked up.
     const text = document.createElement('span');
     text.className = 'ui-cselect-text';
     const chev = document.createElement('span');
@@ -664,7 +666,13 @@
     let listOverlay = null;
     const sync = () => {
       const opt = sel.options[sel.selectedIndex];
-      text.textContent = opt ? opt.textContent.trim() : '';
+      const value = opt ? opt.textContent.trim() : '';
+      text.textContent = value;
+      const base = String(sel.getAttribute('aria-label') ||
+        (sel.id && document.querySelector('label[for="' + sel.id + '"]') || {}).textContent || '')
+        .replace(/\s+/g, ' ').trim();
+      if (base) btn.setAttribute('aria-label', value ? base + ': ' + value : base);
+      else btn.removeAttribute('aria-label');
       btn.disabled = sel.disabled;
       wrap.classList.toggle('is-disabled', sel.disabled);
     };
@@ -748,7 +756,7 @@
     // closure) from every page visit forever.
     const observer = new MutationObserver(sync);
     observer.observe(sel, { childList: true, attributes: true,
-      attributeFilter: ['disabled'] });
+      attributeFilter: ['disabled', 'aria-label'] });
     cselectTracked.add({ sel, observer, close });
     sync();
   }
