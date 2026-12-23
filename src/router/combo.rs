@@ -293,6 +293,11 @@ pub struct Candidate {
     /// Expansion hit MAX_EXPANDED_CANDIDATES: declared tail steps
     /// were dropped. Surfaced to the client, never silent.
     pub expansion_truncated: bool,
+    /// Lane-truth partition promoted this candidate over a blocked
+    /// candidate that preceded it in strategy order: serving from
+    /// it is fallback, even though the blocked head was never
+    /// attempted this request.
+    pub promoted_over_blocked: bool,
 }
 
 impl Candidate {
@@ -2529,6 +2534,15 @@ fn partition_groups_by_truth(state: &AppState, groups: &mut [StepGroup]) {
             .enumerate()
             .map(|(index, candidate)| (rank_of(&candidate), index, candidate))
             .collect();
+        // Promotion is judged against strategy order: a candidate
+        // that overtakes a worse-ranked predecessor serves as
+        // fallback, not first choice.
+        let original_ranks: Vec<u8> = indexed.iter().map(|(rank, _, _)| *rank).collect();
+        for (rank, index, candidate) in indexed.iter_mut() {
+            if original_ranks[..*index].iter().any(|earlier| earlier > rank) {
+                candidate.promoted_over_blocked = true;
+            }
+        }
         indexed.sort_by_key(|(rank, index, _)| (*rank, *index));
         group.candidates = indexed.into_iter().map(|(_, _, c)| c).collect();
     }
@@ -2547,7 +2561,17 @@ fn partition_groups_by_truth(state: &AppState, groups: &mut [StepGroup]) {
         .iter()
         .cloned()
         .enumerate()
-        .map(|(index, group)| (group_ranks[index], index, group))
+        .map(|(index, mut group)| {
+            if group_ranks[..index]
+                .iter()
+                .any(|earlier| *earlier > group_ranks[index])
+            {
+                for candidate in group.candidates.iter_mut() {
+                    candidate.promoted_over_blocked = true;
+                }
+            }
+            (group_ranks[index], index, group)
+        })
         .collect();
     indexed.sort_by_key(|(rank, index, _)| (*rank, *index));
     for (slot, (_, _, group)) in indexed.into_iter().enumerate() {
@@ -3624,6 +3648,7 @@ fn expand_groups_budgeted(
                     .map(|t| t.allowed_connection_ids.clone())
                     .unwrap_or_default(),
                 expansion_truncated: false,
+                promoted_over_blocked: false,
             }],
         });
     }
@@ -3773,6 +3798,7 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
                 pinned_connection_id: None,
                 allowed_connection_ids: Vec::new(),
                 expansion_truncated: false,
+                promoted_over_blocked: false,
             });
         }
         out
@@ -3974,6 +4000,7 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         })
         .collect()
 }
@@ -4232,6 +4259,7 @@ pub fn resolve_candidates_with_affinity(
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         });
         return out;
     }
@@ -4258,6 +4286,7 @@ pub fn resolve_candidates_with_affinity(
                 pinned_connection_id: None,
                 allowed_connection_ids: Vec::new(),
                 expansion_truncated: false,
+                promoted_over_blocked: false,
             });
         }
     }
@@ -4468,6 +4497,7 @@ mod load_order_tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         }
     }
 
@@ -5370,6 +5400,7 @@ mod tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         let features = RequestFeatures {
             needs_vision: true,
@@ -5405,6 +5436,7 @@ mod tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         let _busy: Vec<_> = (0..3)
             .map(|_| state.circuits.begin_request_guard_for_model("busy", "m"))
@@ -5496,6 +5528,7 @@ mod tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         for strategy in ["context-optimized", "context"] {
             let ordered = order_candidates(
@@ -6263,6 +6296,7 @@ mod tests {
             pinned_connection_id: pin.map(str::to_string),
             allowed_connection_ids: subset.iter().map(|id| id.to_string()).collect(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         // Fresh pinned/subset account serves while the sibling cools.
         for fresh in [candidate(Some("conn-a"), &[]), candidate(None, &["conn-a"])] {
@@ -6385,6 +6419,7 @@ mod tests {
             pinned_connection_id: pin.map(str::to_string),
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         let lane_ids = |state: &AppState, cand: &Candidate| {
             candidate_lanes(state, cand)
@@ -6478,6 +6513,7 @@ mod tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         assert!(candidate_truth(&state, &candidate).serviceable());
         // A learned region denial gates the free lane; it must not
@@ -6563,6 +6599,7 @@ mod tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         // Saturated lane beside a cooling lane queues for its slot;
         // it is not hard-blocked on the cooling lane's reset, and
@@ -6595,6 +6632,7 @@ mod tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         let mut pin_a = base.clone();
         pin_a.pinned_connection_id = Some("conn-a".into());
@@ -6783,6 +6821,7 @@ mod tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         let truth = candidate_truth(&state, &candidate);
         assert!(!truth.serviceable());
@@ -6870,6 +6909,7 @@ mod tests {
             pinned_connection_id: Some("conn-a".into()),
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         };
         assert_eq!(
             subscription_exhausted_wait_ms(&state, &candidate),
@@ -7615,6 +7655,7 @@ mod preview_guard_tests {
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
             expansion_truncated: false,
+            promoted_over_blocked: false,
         }
     }
 

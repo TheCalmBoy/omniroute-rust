@@ -797,6 +797,7 @@ pub(crate) fn credential_numeric_is_neighbour(name: &str) -> bool {
                 | "min" | "version" | "port" | "interval" | "rate" | "expiry"
                 | "expires" | "created" | "updated" | "at" | "id" | "ids"
                 | "index" | "total" | "used" | "remaining" | "quota" | "budget"
+                | "tokens"
         )
     }) {
         return true;

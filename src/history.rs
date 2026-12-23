@@ -3306,7 +3306,17 @@ fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Resu
                     "history.db footprint over cap from freelist; vacuuming to reclaim"
                 );
                 let _ = conn.execute_batch("VACUUM;");
-                checkpoint_wal(conn, true);
+                // A concurrent checkpoint/reader can report busy
+                // and pin the WAL past the cap even though VACUUM
+                // shrank the main file; retry briefly like flush().
+                for attempt in 0..10 {
+                    if checkpoint_wal(conn, true) || wal_bytes(conn) == 0 {
+                        break;
+                    }
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
             }
         }
     }

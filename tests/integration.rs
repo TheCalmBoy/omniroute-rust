@@ -1166,6 +1166,9 @@ async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
             })
             .unwrap();
     }
+    // Production upsert paths refresh the pool; lane truth reads
+    // the pool snapshot, so the direct store writes above must too.
+    omniroute_rust::server::admin::refresh_account_pool(&state, "opencode-go");
     let gw = spawn_gateway(state).await;
 
     let resp = post_json(

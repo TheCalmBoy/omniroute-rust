@@ -3094,8 +3094,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // half-open probe pass means whoever serves now is not the
             // chain's first choice. Sibling-account and free-lane
             // credential rotation OR their own verdict in below.
-            let candidate_is_fallback =
-                probe || is_retry || !skipped.is_empty() || !lanes.is_empty();
+            let candidate_is_fallback = cand.promoted_over_blocked
+                || probe
+                || is_retry
+                || !skipped.is_empty()
+                || !lanes.is_empty();
             let pool_eligible = truth.eligible_account_keys().len() >= 2;
             let affinity_serve = AffinityServeContext {
                 key: affinity_key.clone(),
@@ -3168,7 +3171,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         cand.pinned_connection_id.as_deref(),
                         &cand.allowed_connection_ids,
                         is_retry || probe,
-                        &mut tried_keys,
+                        &tried_keys,
                         queue_wait_ms,
                         reserved_tokens,
                         &selection_config,
@@ -4183,8 +4186,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // the budget (upstream: ALL_TARGETS_SKIPPED answers 429 whenever an
     // earliest retry instant exists, 503 only when it does not —
     // `comboAttemptLoop.ts:805-819@v3.8.55`).
-    let quota_gated = !dispatched_any && quota_gate.any();
-    let status = if dispatched_any {
+    // Local-class results (e.g. subscription refresh-after-401)
+    // still dispatched at the wire: attempts > 0 means the
+    // terminal verdict, not a synthetic 503, is the answer.
+    let quota_gated = !dispatched_any && attempts == 0 && quota_gate.any();
+    let status = if dispatched_any || attempts > 0 {
         terminal.as_ref().map(|e| e.status).unwrap_or(502)
     } else if quota_gated {
         quota_gate.terminal().0
@@ -5163,6 +5169,11 @@ impl QuotaDenial {
             } else {
                 format!("reset in {retry_after_ms}ms{}", sooner(retry_after_ms))
             };
+            if limit == "free-lane-budget" {
+                return format!(
+                    "OpenCode free lane skipped locally: every free-lane credential is exhausted or cooling; quota exhausted ({limit} limit, {claim}). No upstream request was sent."
+                );
+            }
             return format!("quota exhausted ({limit} limit, {claim})");
         }
         if let Some(limit) = self.unknown_quota {
@@ -5450,7 +5461,7 @@ async fn admit_account(
     // A combo retry of the same candidate bypasses the cooldown its own
     // failure just recorded; quota and rate-limit gates still apply.
     bypass_cooldown: bool,
-    tried: &mut Vec<String>,
+    tried: &[String],
     queue_wait_ms: u64,
     reserved_tokens: TokenReserve,
     selection_config: &crate::router::selection::SelectionConfig,
@@ -6441,10 +6452,10 @@ async fn try_free_lane_candidate(
                             "opencode free lane: budget exhausted, probing a warm session"
                         );
                         let result = free_warm_retry(
-                            &state,
+                            state,
                             &req,
                             &cand,
-                            &entry,
+                            entry,
                             &probe_credential,
                             &warm,
                             started,
@@ -8630,7 +8641,7 @@ async fn try_candidate(
                     );
                     TryResult::Responded(json_response(reply), Some(u), post_tx.clone())
                 }
-                Err(e) => TryResult::Next(e),
+                Err(e) => TryResult::Next(*e),
             }
         }
     } else {
@@ -10554,7 +10565,7 @@ async fn accumulate_stream_json(
     upstream: crate::upstream::executor::UpstreamResponse,
     upstream_format: ProvFormat,
     model: String,
-) -> Result<Value, ApiError> {
+) -> Result<Value, Box<ApiError>> {
     let mut byte_stream = upstream.bytes_stream();
     let mut parser = SseParser::default();
     let mut up = UpstreamSource::new(upstream_format, model.clone());
@@ -10593,14 +10604,14 @@ async fn accumulate_stream_json(
         };
         let buf = match tokio::time::timeout(budget, byte_stream.next()).await {
             Err(_) => {
-                return Err(ApiError::new(
+                return Err(Box::new(ApiError::new(
                     504,
                     if saw_output {
                         "stream idle timeout"
                     } else {
                         "stream readiness timeout"
                     },
-                ))
+                )));
             }
             // EOF flushes a final event sent without its trailing blank
             // line through the normal path, exactly like the pump;
@@ -10609,7 +10620,7 @@ async fn accumulate_stream_json(
                 eof_flushed = true;
                 Bytes::from_static(b"\n\n")
             }
-            Ok(Some(Err(e))) => return Err(ApiError::upstream_read_error(&e)),
+            Ok(Some(Err(e))) => return Err(Box::new(ApiError::upstream_read_error(&e))),
             Ok(Some(Ok(buf))) => buf,
         };
         if !saw_output {
@@ -10617,17 +10628,17 @@ async fn accumulate_stream_json(
         }
         let events = parser
             .feed(&buf)
-            .map_err(|e| ApiError::new(502, e.to_string()))?;
+            .map_err(|e| Box::new(ApiError::new(502, e.to_string())))?;
         for ev in events {
             if malformed_sse_frame(&ev) {
-                return Err(ApiError::new(502, "upstream stream sent a malformed frame"));
+                return Err(Box::new(ApiError::new(502, "upstream stream sent a malformed frame")));
             }
             // Nothing is downstream yet, so an upstream error event
             // fails the attempt and the combo can fall back —
             // delivering the partial fold as a complete reply is the
             // one outcome that must not happen.
             if let Some(message) = upstream_stream_error(&ev) {
-                return Err(ApiError::new(502, message));
+                return Err(Box::new(ApiError::new(502, message)));
             }
             let terminal = up.is_terminal(&ev);
             if terminal {
@@ -10638,10 +10649,10 @@ async fn accumulate_stream_json(
                     saw_finish = true;
                 }
                 if up.overflowed() {
-                    return Err(ApiError::new(
+                    return Err(Box::new(ApiError::new(
                         502,
                         "upstream stream exceeded the translator retention limit",
-                    ));
+                    )));
                 }
                 if value_has_output(&chunk) {
                     saw_output = true;
@@ -10649,13 +10660,13 @@ async fn accumulate_stream_json(
                 }
                 acc.fold(&chunk);
                 if acc.overflowed {
-                    return Err(ApiError::new(
+                    return Err(Box::new(ApiError::new(
                         502,
                         format!(
                             "upstream stream exceeded the {}-byte folded-body limit",
                             MAX_FOLDED_BODY_BYTES
                         ),
-                    ));
+                    )));
                 }
             }
             if terminal {
@@ -10664,10 +10675,10 @@ async fn accumulate_stream_json(
         }
     }
     if saw_output && !saw_finish {
-        return Err(ApiError::new(
+        return Err(Box::new(ApiError::new(
             502,
             "upstream stream ended without a finish reason",
-        ));
+        )));
     }
     Ok(acc.finish())
 }
@@ -12175,8 +12186,10 @@ mod tests {
 
     #[test]
     fn folded_stream_accumulation_overflow_is_flagged() {
-        let mut acc = CompletionAccumulator::default();
-        acc.limit = 1024;
+        let mut acc = CompletionAccumulator {
+            limit: 1024,
+            ..Default::default()
+        };
         let chunk = |content: &str| {
             json!({"id": "c1", "model": "m", "choices": [{"index": 0,
                 "delta": {"content": content}, "finish_reason": null}]})
@@ -15110,8 +15123,10 @@ mod quota_dispatch_tests {
         let _held = state
             .circuits
             .begin_request_guard_for_model(&sibling_key, "m1");
-        let mut set = LimitSet::default();
-        set.tpm = Some(1_000_000);
+        let set = LimitSet {
+            tpm: Some(1_000_000),
+            ..Default::default()
+        };
         set_limits(&state, ALPHA, set, 0);
         runtime_combo(
             &state,
