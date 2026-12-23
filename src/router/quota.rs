@@ -2113,7 +2113,8 @@ impl Counter {
         if limiter.fixed {
             return bucket_end(key, self.shape.basis_ms, self.shape.anchor_ms)
                 .saturating_sub(now_ms)
-                .max(1);
+                .max(1)
+                .min(limiter.window.width_ms());
         }
         // Rolling: walk buckets oldest-first, cumulatively removing each
         // bucket's usage, and stop at the first departure that takes usage
@@ -2127,6 +2128,14 @@ impl Counter {
         for offset in (0..self.shape.span as i64).rev() {
             remaining = remaining.saturating_sub(self.ring.get(key - offset));
             if remaining < threshold {
+                // Clamp to the window itself: the ring span is one
+                // bucket past the window (so entries are never
+                // forgotten early), which made the advertised
+                // Retry-After exceed the window it names — a daily
+                // limit quoted 24h10m, a minute limit 60.1s. A client
+                // honouring the clamped value may land inside the
+                // lingering bucket and get a fresh, tiny Retry-After;
+                // quoting past the window is the dishonest number.
                 return rolling_exit_ms(
                     key - offset,
                     self.shape.span,
@@ -2134,7 +2143,8 @@ impl Counter {
                     self.shape.anchor_ms,
                 )
                 .saturating_sub(now_ms)
-                .max(1);
+                .max(1)
+                .min(limiter.window.width_ms());
             }
         }
         // limit == 0 (always blocked) or a saturated sum: the whole window has
@@ -2142,6 +2152,7 @@ impl Counter {
         rolling_exit_ms(key, self.shape.span, self.shape.basis_ms, self.shape.anchor_ms)
             .saturating_sub(now_ms)
             .max(1)
+            .min(limiter.window.width_ms())
     }
 }
 
@@ -2577,7 +2588,7 @@ mod tests {
         assert_eq!(
             tracker.check(P, "acct", burst),
             Verdict::Exhausted {
-                retry_after_ms: 60_100,
+                retry_after_ms: 60_000,
                 limit: "rpm"
             }
         );
@@ -2796,7 +2807,7 @@ mod tests {
         assert_eq!(
             tracker.check(P, "acct", now),
             Verdict::Exhausted {
-                retry_after_ms: 60_100,
+                retry_after_ms: 60_000,
                 limit: "tpm"
             }
         );
@@ -3249,7 +3260,9 @@ mod tests {
         assert_eq!(
             tracker.check(P, "acct", now),
             Verdict::Exhausted {
-                retry_after_ms: 145 * 600_000,
+                // Clamped to the daily window: the 145-bucket ring
+                // span quoted 24h10m for a 24h limit.
+                retry_after_ms: 86_400_000,
                 limit: "rpd"
             }
         );
@@ -3271,6 +3284,30 @@ mod tests {
         ));
         drop(held);
     }
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn rolling_retry_after_never_exceeds_its_window() {
+        // Newest-bucket departure is the worst case: span is one
+        // bucket past the window, so the raw exit quoted window +
+        // bucket width (60.1s for rpm, 24h10m for rpd, 7d1h for rpw).
+        for (set, limit, window_ms) in [
+            (LimitSet { rpm: Some(1), ..Default::default() }, "rpm", 60_000),
+            (LimitSet { rpd: Some(1), ..Default::default() }, "rpd", 86_400_000),
+            (LimitSet { rpw: Some(1), ..Default::default() }, "rpw", 604_800_000),
+        ] {
+            let tracker = tracker_for(set);
+            let now = ts(2026, 6, 15, 12, 0, 0);
+            drop(tracker.acquire(P, "acct", now));
+            match tracker.check(P, "acct", now) {
+                Verdict::Exhausted { retry_after_ms, limit: got } => {
+                    assert_eq!(got, limit);
+                    assert_eq!(retry_after_ms, window_ms, "{limit} Retry-After past its window");
+                }
+                other => panic!("{limit}: expected Exhausted, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn usage_counters_survive_restart_and_expire() {
         let dir = tempfile::tempdir().unwrap();

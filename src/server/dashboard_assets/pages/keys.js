@@ -790,7 +790,7 @@ label.keys-opt {
            <input type="checkbox" id="ks-nolog"${opts.noLog ? ' checked' : ''}>
            No logging for this key
          </label>
-         <span class="ui-help">Empty limit = no cap. A reached limit blocks priced requests until the day/week resets; unpriced models are not counted.</span>
+         <span class="ui-help">Empty limit = no cap. With a cap set, priced requests stop once the limit is reached — and <b>catalog models with no price are refused outright</b>: with no price, the gateway cannot check them against your cap, so it will not spend on them. Leave both limits empty if those models must run.</span>
        </div>
        <div class="keys-prov-bar">
          <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
@@ -1242,7 +1242,8 @@ label.keys-opt {
   const scopeCount = (k) => allowedModels(k).length + allowedCombos(k).length;
 
   // Spend caps are enforced server-side (security.rs spend_limit_exceeded:
-  // spent >= limit blocks priced requests), but status_of() never mentions
+  // spent >= limit blocks priced requests, and unpriced catalog models are
+  // refused while any cap is set), but status_of() never mentions
   // them, so a capped key used to read as a green "active". Derive the
   // capped state from the same fields the server sends.
   const numOrNull = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -1288,6 +1289,7 @@ label.keys-opt {
     const parts = [];
     if (c.dailyLimit != null) parts.push(`<span class="${c.dailyHit ? 'is-capped' : ''}">${c.dailySpent == null ? 'spend unknown' : esc(usd(c.dailySpent))} of ${esc(usd(c.dailyLimit))} today</span>`);
     if (c.weeklyLimit != null) parts.push(`<span class="${c.weeklyHit ? 'is-capped' : ''}">${c.weeklySpent == null ? 'spend unknown' : esc(usd(c.weeklySpent))} of ${esc(usd(c.weeklyLimit))} this week</span>`);
+    if (c.hasLimit) parts.push(`<span class="is-capped">${esc('catalog models with no price are refused while this spend limit is set')}</span>`);
     const cost = numOrNull(k.cost_usd);
     const totalReq = numOrNull(k.total_requests);
     if (!c.hasLimit && cost != null && cost > 0) parts.push(esc(usd(cost)) + ' spent in total');
@@ -1300,8 +1302,7 @@ label.keys-opt {
     if (k.noLog) parts.push(esc('no logging — requests with this key leave no log row'));
     const unpriced = numOrNull(k.unpricedRequests);
     if (unpriced != null && unpriced > 0) {
-      parts.push(esc('cost not tracked for ' + unpriced + (unpriced === 1 ? ' unpriced request' : ' unpriced requests')
-        + (c.hasLimit ? ' — not counted toward the limit, and unpriced models may be blocked while a spend limit is set' : '')));
+      parts.push(esc('cost not tracked for ' + unpriced + (unpriced === 1 ? ' unpriced request' : ' unpriced requests')));
     }
     return parts.length ? `<div class="keys-limits">${parts.join(' · ')}</div>` : '';
   }

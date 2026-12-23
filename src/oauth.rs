@@ -267,6 +267,31 @@ impl OAuthClientConfig {
             missing.join(", ")
         )))
     }
+
+    /// Boot-time degradation notices for enabled connections whose
+    /// OAuth client is missing. One such connection (added before
+    /// the write-time gate, restored from a backup, or the env var
+    /// dropped since) must degrade that provider only — refusing to
+    /// start bricked the whole gateway over one account. The
+    /// connection stays stored and enabled; its requests fail with
+    /// the refresh error until the client is configured.
+    pub fn boot_warnings(
+        &self,
+        connections: &[crate::server::providers_admin::ProviderConnection],
+    ) -> Vec<String> {
+        connections
+            .iter()
+            .filter(|conn| conn.enabled)
+            .filter_map(|conn| {
+                self.validate_connection(conn).err().map(|e| {
+                    format!(
+                        "connection '{}' (provider '{}') cannot refresh its OAuth token: {}; that provider is degraded until the client is configured, other providers are unaffected",
+                        conn.id, conn.provider, e.message
+                    )
+                })
+            })
+            .collect()
+    }
 }
 
 /// How long a started sign-in may sit in the browser before its
@@ -291,6 +316,11 @@ struct PendingFlow {
     scope: Option<String>,
     audience: Option<String>,
     expires_at_ms: u64,
+    /// Connection was designated/internal when the flow was minted
+    /// (so only an operator/master could have started it). If it
+    /// becomes so mid-flow, an admin-started flow must not complete
+    /// against the new boundary.
+    operator_tier_at_start: bool,
 }
 
 /// What `start_sign_in` hands the dashboard: open `authorize_url` in
@@ -326,10 +356,24 @@ impl OAuthRuntime {
         self.clients.validate_provider(provider)
     }
 
+    /// Write-time gate for connection create/update: an enabled
+    /// connection carrying OAuth tokens but no usable client (env or
+    /// per-connection metadata) can never refresh, and storing it
+    /// used to brick the next boot. Refuse it where it is added,
+    /// naming the missing variable, instead.
+    #[allow(clippy::result_large_err)]
+    pub fn validate_connection(
+        &self,
+        conn: &crate::server::providers_admin::ProviderConnection,
+    ) -> Result<(), ApiError> {
+        self.clients.validate_connection(conn)
+    }
+
     /// Begin a sign-in for an existing connection. The connection row
     /// is the configuration carrier (authorize/token URLs and client
     /// in `oauth.providerSpecificData`, or the subscription built-ins
     /// plus env client); starting a flow stores nothing on it.
+    #[allow(clippy::result_large_err)]
     pub fn start_sign_in(
         &self,
         state: &Arc<AppState>,
@@ -381,6 +425,8 @@ impl OAuthRuntime {
                 scope: resolved.scope,
                 audience: resolved.audience,
                 expires_at_ms,
+                operator_tier_at_start: conn.free_lane_account
+                    || crate::server::admin::connection_dial_is_internal(state, &conn),
             },
         );
         Ok(SignInStart {
@@ -402,6 +448,7 @@ impl OAuthRuntime {
     /// Callback leg: consume the flow named by `state` and exchange
     /// the authorization code. The state is removed before the
     /// exchange, so a replayed callback finds nothing.
+    #[allow(clippy::result_large_err)]
     pub async fn complete_sign_in_by_state(
         &self,
         state: &Arc<AppState>,
@@ -420,6 +467,7 @@ impl OAuthRuntime {
     /// Manual-paste leg: same exchange, addressed by connection
     /// (management-authenticated by the caller) for browsers that
     /// cannot reach the gateway's loopback callback.
+    #[allow(clippy::result_large_err)]
     pub async fn complete_sign_in_by_connection(
         &self,
         state: &Arc<AppState>,
@@ -449,6 +497,7 @@ impl OAuthRuntime {
         self.pending.retain(|_, flow| flow.expires_at_ms > now);
     }
 
+    #[allow(clippy::result_large_err)]
     fn resolve_sign_in(
         &self,
         conn: &crate::server::providers_admin::ProviderConnection,
@@ -568,6 +617,7 @@ impl OAuthRuntime {
         })
     }
 
+    #[allow(clippy::result_large_err)]
     async fn exchange_code(
         &self,
         state: &Arc<AppState>,
@@ -587,6 +637,15 @@ impl OAuthRuntime {
             .provider_connections
             .get(&flow.connection_id)
             .ok_or_else(|| ApiError::new(404, "OAuth connection no longer exists"))?;
+        if !flow.operator_tier_at_start
+            && (conn.free_lane_account
+                || crate::server::admin::connection_dial_is_internal(state, &conn))
+        {
+            return Err(ApiError::new(
+                403,
+                "connection became operator-tier during sign-in; start sign-in again as operator",
+            ));
+        }
         crate::server::providers_admin::validate_base_url(
             &flow.token_url,
             conn.token_ssrf_policy(),
@@ -684,7 +743,26 @@ impl OAuthRuntime {
             oauth.id_token = Some(id_token.to_string());
         }
         oauth.expires_at = Some(token_expiry_ms(&tokens, now_ms()));
-        match state.provider_connections.update_oauth(&flow.connection_id, oauth) {
+        // Recheck under the gate lock, serialized against the
+        // designation/retarget writes: a transition during the
+        // token dispatch must not land the replacement.
+        let _gate = crate::server::admin::gate_apply_lock();
+        if !flow.operator_tier_at_start {
+            if let Some(now_conn) = state.provider_connections.get(&flow.connection_id) {
+                if now_conn.free_lane_account
+                    || crate::server::admin::connection_dial_is_internal(state, &now_conn)
+                {
+                    return Err(ApiError::new(
+                        403,
+                        "connection became operator-tier during sign-in; start sign-in again as operator",
+                    ));
+                }
+            }
+        }
+        match state
+            .provider_connections
+            .update_oauth(&flow.connection_id, oauth)
+        {
             Ok(true) => Ok(SignInComplete {
                 connection_id: flow.connection_id,
                 provider: conn.provider,
@@ -1002,6 +1080,7 @@ fn build_authorize_url(
 /// or http on loopback for a local identity provider. Anything else
 /// (javascript:, data:, plain-http remote) is refused before a
 /// dashboard ever renders it as a link.
+#[allow(clippy::result_large_err)]
 fn validate_authorize_url(url: &str) -> Result<(), ApiError> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
@@ -1042,6 +1121,7 @@ fn is_loopback_http(url: &str) -> bool {
 /// (provider-registered exact URI) must still be https or loopback
 /// http: an authorization code must never be sent to a plain-http
 /// remote host because a connection row said so.
+#[allow(clippy::result_large_err)]
 fn resolve_redirect_uri(
     conn: &crate::server::providers_admin::ProviderConnection,
     port: u16,
@@ -1216,6 +1296,30 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("ANTIGRAVITY_OAUTH_CLIENT_ID"));
         assert!(!err.message.contains("ANTIGRAVITY_OAUTH_CLIENT_SECRET"));
+    }
+
+    #[test]
+    fn boot_warnings_degrade_one_provider_instead_of_bricking() {
+        let no_env = OAuthClientConfig::default();
+        let mut disabled = conn("codex", token());
+        disabled.id = "off".into();
+        disabled.enabled = false;
+        let warnings = no_env.boot_warnings(&[
+            conn("codex", token()),
+            disabled,
+            conn("openai", OAuthCredentials::default()),
+        ]);
+        // Only the enabled codex connection warns, naming the missing
+        // variable; boot continues for everything else.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("CODEX_OAUTH_CLIENT_ID"), "{}", warnings[0]);
+        assert!(warnings[0].contains("degraded"), "{}", warnings[0]);
+        // With the client configured there is nothing to warn about.
+        let configured = OAuthClientConfig {
+            codex_client_id: Some("env-id".into()),
+            ..Default::default()
+        };
+        assert!(configured.boot_warnings(&[conn("codex", token())]).is_empty());
     }
 
     #[test]

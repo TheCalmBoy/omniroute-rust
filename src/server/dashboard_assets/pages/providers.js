@@ -221,6 +221,11 @@
 .pv2-internal{border:1px solid var(--ui-warn,#d9a441);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px}
 .pv2-dir{opacity:.92}.pv2-dir .pv2-logo{filter:grayscale(.6)}
 @media(max-width:700px){.pv2-facts{grid-template-columns:minmax(84px,110px) minmax(0,1fr)}.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics>div{padding:0 7px}.pv2-metrics dd{font-size:14px}.pv2-xrow{grid-template-columns:1fr}}
+/* C3 phone (<=760px): configured providers first (already the DOM order);
+   catalog/directory collapse behind a toggle, search auto-expands them.
+   Desktop is untouched: toggle/hint hidden, body always shown. */
+.pv2-phone-toggle,.pv2-phone-hint{display:none}
+@media(max-width:760px){.pv2-phone-toggle{display:inline-flex}.pv2-phone-hint{display:inline}.pv2-phone-collapsed .pv2-phone-body{display:none}.pv2-sec{margin-top:var(--sp-4)}.pv2-legend{margin:var(--sp-2) 0}}
 `;
   if (typeof window.uiStyle === 'function') { try { window.uiStyle('providers', CSS); } catch (e) {} }
   else { const el = document.createElement('style'); el.id = 'ui-style-providers'; el.textContent = CSS; document.head.appendChild(el); }
@@ -447,6 +452,9 @@
         setDrawerRaw(drawerRef.current); };
       const [testRun, setTestRun] = useState(null); // {byId, summary, running, mode, finishedAt, results}
       const [addShow, setAddShow] = useState(48); const [addTag, setAddTag] = useState('');
+      // C3 phone: catalog/directory start collapsed on narrow screens
+      // (CSS-only below 760px); a search term auto-expands them.
+      const [phoneOpen, setPhoneOpen] = useState({ catalog:false, directory:false });
       // Free-provider catalog (#159 backend): browsable with no search term,
       // facet chips carry counts, grid pages with limit/offset. State lives
       // in App (not a child component) so typing in the page search cannot
@@ -709,7 +717,7 @@
         if (p.authType === 'oauth' || p.authType === 'cookie') {
           setDrawer({ kind:'oauth', provider:p.id, name:p.name || p.id,
             authKind:p.authType === 'cookie' ? 'cookie' : 'oauth' }); return; }
-        if (p.keyRequired === false && p.resolvedBaseUrl) {
+        if (p.keyRequired === false && p.resolvedBaseUrl && !isInternalUrl(p.resolvedBaseUrl)) {
           act('cat-add-' + p.id, async () => {
             const flags = [p.cardRequired === true ? 'card required' : '',
               (p.category === 'trial' || p.category === 'credits') ? catLabel(p.category) : '',
@@ -723,11 +731,11 @@
             say((p.name || p.id) + ' added — ' + arr(r && r.connection && r.connection.models).length
               + ' models' + (counts.verified ? ', ' + counts.verified + ' verified' : '')); });
           return; }
-        setOnboard({ p, mode:'add', detail:null, detailLoading:false, key:'',
+        setOnboard({ p, mode:'add', detail:null, detailLoading:false, key:'', allowInternal:false,
           base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null,
           showRetired:false }); };
       const catalogDetailClick = async (p) => {
-        setOnboard({ p, mode:'detail', detail:null, detailLoading:true, key:'',
+        setOnboard({ p, mode:'detail', detail:null, detailLoading:true, key:'', allowInternal:false,
           base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null,
           showRetired:false });
         try {
@@ -1075,8 +1083,9 @@
         const oi = (fl.optIn && typeof fl.optIn === 'object') ? fl.optIn : null;
         const label = fl.label || 'OpenCode Zen (built-in free lane)';
         const budget = (fl.budget && typeof fl.budget === 'object') ? fl.budget : {};
-        const ceiling = budget.limitKind === 'local_ceiling' || fl.limitKind === 'local_ceiling'
-          ? (budget.dailyLimit ?? budget.limit ?? fl.dailyLimit ?? 200) : null;
+        // Only these two fields name the ceiling; anything else is
+        // unknown (null) and no cap line is shown — never invent one.
+        const ceiling = budget.dailyLimitPerAccount ?? budget.dailyLimitPublic ?? null;
         const status = String(fl.status || '');
         return html`<section class="pv2-freelane" aria-label="Built-in free lane">
           <div class="pv2-foot"><span><b>${label}</b>
@@ -1111,7 +1120,7 @@
             : html`<span class="ui-small ui-muted">${oi.enabled
                 ? 'On by your choice. Prompts you route to its models go to OpenCode Zen under its free terms.'
                 : 'Off by your choice. No free-lane traffic is sent.'}</span>`}
-          ${ceiling != null ? html`<span class="ui-small ui-muted">Daily cap ${ceiling}/day is
+          ${ceiling != null ? html`<span class="ui-small ui-muted">Daily cap ${ceiling}/day${budget.dailyLimitPerAccount != null ? ' per account' : ''} is
               <b>our local ceiling</b> to stay inside the free terms — not an upstream
               quota reading, so no upstream percentage is shown.</span>` : null}
           ${status === 'stale' ? html`<span class="ui-small ui-muted">Model list is stale
@@ -1321,9 +1330,14 @@
                       onClick=${() => catalogAddClick(p)}>${adding ? 'Adding…' : 'Add'}<//>`}
             </div>
           </article>`; };
-        return html`<section class="pv2-sec" aria-label="Free provider catalog">
+        const catOpen = phoneOpen.catalog || !!(q.trim() || catF.q.trim());
+        return html`<section class=${'pv2-sec' + (catOpen ? '' : ' pv2-phone-collapsed')} aria-label="Free provider catalog">
           <div class="pv2-sechead"><h2>Free provider catalog</h2>
-            <span class="ui-muted">${cat.total} in free catalog · directory entries, not routable until added</span></div>
+            <span class="ui-muted">${cat.total} in free catalog · directory entries, not routable until added</span>
+            ${!(q.trim() || catF.q.trim()) && html`<button type="button" class="ui-btn ghost sm pv2-phone-toggle" aria-expanded=${phoneOpen.catalog ? 'true' : 'false'}
+              onClick=${() => setPhoneOpen((s) => ({ ...s, catalog:!s.catalog }))}>${phoneOpen.catalog ? 'Hide catalog' : 'Show catalog'}</button>`}
+            ${!catOpen && html`<span class="ui-small ui-muted pv2-phone-hint">Collapsed on this screen size — search above, or tap Show catalog.</span>`}</div>
+          <div class="pv2-phone-body">
           <div class="pv2-cat-tools">
             <div class="pv2-search"><${Search} label="Search the free catalog"
               placeholder="Search catalog providers, models…" value=${catF.q}
@@ -1391,6 +1405,7 @@
                         ${cat.moreBusy ? 'Loading…' : 'Show more'}<//>`}
                     </div>
                   </div>`}
+          </div>
         </section>`;
       }
 
@@ -1421,16 +1436,20 @@
           if (!needsBase && p.resolvedBaseUrl && !o.base.trim()) {
             setO({ error:'Clearing the catalog base URL is not supported — restore it or paste another API root. Nothing was sent.' });
             return; }
+          if (isInternalUrl(o.base) && !o.allowInternal) {
+            setO({ error:'That base URL is on your own machine/network. Tick “Allow internal address” below if that is deliberate, then add again. Nothing was sent.' });
+            return; }
           setO({ busy:true, error:'' });
           try {
             const body = { probe:o.probe };
             if (o.key.trim()) body.apiKey = o.key.trim();
             if (o.base.trim() && o.base.trim() !== (p.resolvedBaseUrl || '')) body.baseUrl = o.base.trim();
             else if (needsBase) body.baseUrl = o.base.trim();
+            if (o.allowInternal) body.allowInternal = true;
             const r = await onboardAdd(o.p, body);
             setO({ busy:false, result:r, key:'' });
             say((p.name || p.id) + ' added');
-          } catch (e) { setO({ busy:false, error:(e && e.message) || 'Onboarding failed' }); } };
+          } catch (e) { setO({ busy:false, error:friendlyErr(e) || 'Onboarding failed' }); } };
         const facts = html`<dl class="pv2-facts">
           <dt>Free terms</dt><dd>${catLabel(p.category)}${arr(p.categories).length > 1
             ? ' (also: ' + arr(p.categories).filter((c) => c !== p.category).map(catLabel).join(', ') + ')' : ''}</dd>
@@ -1520,6 +1539,10 @@
             ${o.mode === 'add' && !result && executor
               && html`<div class="pv2-verdict" role="status"><span>${executorLine}</span></div>`}
             ${o.mode === 'add' && !result && !executor && html`<div class="pv2-stack">
+              <p class="ui-small ui-muted" style="margin:0">A <b>provider</b> is the service (where requests
+                go); an <b>account</b> is your login/key for it. This adds the provider
+                ${(needsKey || keyOptional) ? 'and one account holding the API key below' : 'and one keyless account'}
+                — you can add more accounts later in its detail page.</p>
               ${(needsKey || keyOptional) && html`<${Field} id="pv2-ob-key"
                   label=${keyOptional ? 'API key (optional — requirement unknown)' : 'API key'}
                   help="Stored with the account; shown masked after saving.">
@@ -1539,6 +1562,17 @@
                         <input class="ui-input" id="pv2-ob-base2" spellcheck="false" value=${o.base}
                           onInput=${(e) => setO({ base:e.currentTarget.value })} /><//>
                     </div></details>`}
+              ${isInternalUrl(o.base) && html`<div class="pv2-internal" role="note">
+                  <b>This is a local/private address</b>
+                  <span class="ui-small">The gateway refuses to dial loopback/LAN addresses
+                    unless you allow it deliberately. Tick this only for a gateway you
+                    run yourself (Ollama, LM Studio, …).</span>
+                  <label class="pv2-check"><input type="checkbox" checked=${!!o.allowInternal}
+                    onChange=${(e) => setO({ allowInternal:e.currentTarget.checked })} />
+                    Allow internal address for this provider</label>
+                  ${!o.allowInternal && html`<span class="ui-small" style="color:var(--ui-warn)">
+                    Without this, adding will be refused.</span>`}
+                </div>`}
               <label class="pv2-check"><input type="checkbox" checked=${o.probe}
                 onChange=${(e) => setO({ probe:e.currentTarget.checked })} />
                 Probe models before routing (max 20)</label>
@@ -1718,8 +1752,12 @@
               : 'No provider configured yet — add one from the catalog below.'}
             action=${data.conns.length ? html`<${Button} variant="ghost" onClick=${clearF}>Clear filters<//>` : null} />`}
           ${mode === 'all' && CatalogSection()}
-          ${av.length || availAll.length ? html`<section class="pv2-sec"><div class="pv2-sechead"><h2>Directory — known services not added yet</h2>
-            <span class="ui-muted">${av.length} in directory${addTag ? ' with this tag' : ''} · not routable until added</span></div>
+          ${av.length || availAll.length ? html`<section class=${'pv2-sec' + ((phoneOpen.directory || q.trim()) ? '' : ' pv2-phone-collapsed')}><div class="pv2-sechead"><h2>Directory — known services not added yet</h2>
+            <span class="ui-muted">${av.length} in directory${addTag ? ' with this tag' : ''} · not routable until added</span>
+            ${!q.trim() && html`<button type="button" class="ui-btn ghost sm pv2-phone-toggle" aria-expanded=${phoneOpen.directory ? 'true' : 'false'}
+              onClick=${() => setPhoneOpen((s) => ({ ...s, directory:!s.directory }))}>${phoneOpen.directory ? 'Hide directory' : 'Show directory'}</button>`}
+            ${!(phoneOpen.directory || q.trim()) && html`<span class="ui-small ui-muted pv2-phone-hint">Collapsed on this screen size — search above, or tap Show directory.</span>`}</div>
+            <div class="pv2-phone-body">
             <div class="pv2-tagrow" role="group" aria-label="Filter available providers by tag">
               ${[['','All'],['free','Free tier'],['nokey','No key needed'],['oauth','OAuth'],['cookie','Cookie'],['aggregator','Aggregator'],['search','Search'],['vision','Vision input'],['local','Local']]
                 .map(([id, label]) => { const n = id ? availAll.filter((p) => tagOf(p).includes(id)).length : availAll.length;
@@ -1753,6 +1791,7 @@
               onClick=${() => setAddShow(addShow + 48)}>Show more<//>
               <span class="ui-small ui-muted">Showing ${Math.min(addShow, av.length)} of ${av.length}</span></div>`}`
             : html`<${Empty} icon="dns" text="No available provider carries this tag." />`}
+            </div>
           </section>` : null}
         </div>`;
       }
@@ -3830,6 +3869,11 @@
               Catalogue providers have no provider-level base URL or models to edit here —
               only the model prefix. Per-account settings live on each account.</p>`}
             ${formErr && html`<div class="ui-error" role="alert">${formErr}</div>`}
+            ${!isEdit && html`<p class="ui-small ui-muted" style="margin:0">A <b>provider</b> is the
+              service/endpoint — where requests go. It is <b>not an account and holds no API key
+              by itself</b>: after creating or opening it, add an account (with your API key, if
+              that service needs one) in its detail page. Nothing routes until an enabled
+              account exists.</p>`}
             ${!isEdit && html`<${Segmented} label="Provider source" value=${source} onChange=${setSource}
               options=${[{ value:'known', label:'Known service' }, { value:'custom', label:'Custom provider' }]} />`}
             ${source === 'known' ? html`<div class="pv2-stack">

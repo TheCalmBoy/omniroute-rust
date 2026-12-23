@@ -620,6 +620,35 @@ pub async fn update_put(
     if changes.is_empty() {
         return crate::errors::ApiError::new(400, "no prefix changes supplied").into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
+    {
+        let touches = changes.iter().any(|(provider, prefix)| {
+            let provider = provider.trim();
+            let next = prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| state.provider_prefixes.default_prefix(provider));
+            if state.provider_prefixes.prefix_for(provider) == next {
+                return false;
+            }
+            crate::server::admin::internal_provider_touched(&state, provider)
+                || crate::server::admin::internal_provider_touched(&state, &next)
+                || crate::server::admin::internal_provider_touched(
+                    &state,
+                    &state.provider_prefixes.prefix_for(provider),
+                )
+        });
+        if let Err(e) = crate::server::admin::internal_routing_gate(
+            &state,
+            &headers,
+            touches,
+            "changing a provider prefix for an internal provider connection",
+        ) {
+            return e.into();
+        }
+    }
     match state
         .provider_prefixes
         .apply(&changes, &known_provider_ids(&state))

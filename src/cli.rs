@@ -222,9 +222,34 @@ fn pid_alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// Process state letter from a `/proc/<pid>/stat` line (field 3,
+/// the first token after the parenthesised comm).
+#[cfg(any(target_os = "linux", test))]
+fn proc_state_from_stat(stat: &str) -> Option<char> {
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+#[cfg(target_os = "linux")]
+fn proc_is_zombie(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| proc_state_from_stat(&stat))
+        // Z = zombie (exited, parent has not reaped), X/x = dead.
+        // `kill -0` succeeds for a zombie, so an idle gateway
+        // started from a shell/Tauri parent that never wait()ed
+        // made `omniroute stop` wait the full grace and then
+        // false-fail "still running" on a process that had
+        // already exited cleanly.
+        .is_some_and(|state| matches!(state, 'Z' | 'X' | 'x'))
+}
+
 #[cfg(not(windows))]
 fn pid_alive(pid: i32) -> bool {
     if pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if proc_is_zombie(pid) {
         return false;
     }
     // signal 0 checks existence without side effects
@@ -235,6 +260,21 @@ fn pid_alive(pid: i32) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Is the pidfile's process still the one running? Alive, not a
+/// zombie, and (where the record carries it) the same start time:
+/// a pid reused by an unrelated process during the stop wait is
+/// the gateway having stopped, not the gateway still running.
+fn pid_still_ours(record: &PidRecord) -> bool {
+    if !pid_alive(record.pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(expected) = record.start_ticks.filter(|ticks| *ticks > 0) {
+        return proc_start_ticks(record.pid) == Some(expected);
+    }
+    true
 }
 
 /// Startup security warnings: no inference key yet, an env-pinned
@@ -265,6 +305,22 @@ pub fn startup_security_warnings(
         ));
     }
     warnings
+}
+
+/// Proxy environment variables present at boot. Every HTTP client
+/// in the gateway is built `.no_proxy()` (an inherited proxy must
+/// never silently carry credentialed upstream traffic), so an
+/// operator who set `HTTPS_PROXY` expecting egress through it gets
+/// direct dials instead — say so at boot. Names only: values may
+/// embed proxy credentials and are never logged.
+pub fn ignored_proxy_env_warning(present: &[&str]) -> Option<String> {
+    if present.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} set in the environment but ignored: this gateway never inherits a proxy from the environment (direct egress unless a proxy is configured in the dashboard); unset it or configure the proxy there",
+        present.join(", ")
+    ))
 }
 
 /// Bind the configured host. `localhost` binds BOTH loopback
@@ -346,8 +402,8 @@ pub async fn serve(
     let stop_token = crate::server::security::random_id(64);
     crate::service_control::set_stop_token(Some(stop_token.clone()));
     write_pid_file(config.port, &config.host, &stop_token);
-    // Validate before background tasks or binding a port. API-key-only users
-    // do not need subscription OAuth clients; enabled subscription accounts do.
+    // OAuth clients are read before background tasks start.
+    // API-key-only users do not need subscription OAuth clients.
     let clients = crate::oauth::OAuthClientConfig::from_env();
     let connections = crate::server::providers_admin::ProviderConnectionStore::new(&config.data_dir);
     // Provenance, up front: which data dir this process owns and how
@@ -359,9 +415,13 @@ pub async fn serve(
         connections = connections.all_unmasked().len(),
         "data dir resolved"
     );
-    for connection in connections.all_unmasked().into_iter().filter(|c| c.enabled) {
-        clients.validate_connection(&connection)
-            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    // A stored enabled OAuth connection whose client env var is
+    // missing degrades that one provider; it must not refuse the
+    // whole boot (the write-time gate now prevents creating one,
+    // but restores/imports/older stores can still carry it).
+    for warning in clients.boot_warnings(&connections.all_unmasked()) {
+        tracing::warn!("[OAUTH] {warning}");
+        eprintln!("[OAUTH] WARNING: {warning}");
     }
     std::fs::create_dir_all(&config.data_dir).ok();
     // Model capabilities: load the on-disk catalog (or the built-in snapshot),
@@ -478,6 +538,16 @@ pub async fn serve(
     // Provider connection models sync: keep `synced_models` fresh from upstream /models.
     if state.config.provider_sync_auto_update {
         crate::provider_sync::spawn_background(state.clone(), state.config.provider_sync_ttl_seconds);
+    }
+    let proxy_env: Vec<&str> = [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy",
+    ]
+    .into_iter()
+    .filter(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+    .collect();
+    if let Some(warning) = ignored_proxy_env_warning(&proxy_env) {
+        tracing::warn!("[SECURITY] {warning}");
     }
     for warning in startup_security_warnings(
         &state.config.host,
@@ -971,7 +1041,23 @@ pub async fn stop() -> anyhow::Result<()> {
         ));
     }
     if !pid_alive(pid) {
-        return Err(anyhow!("process {pid} not running"));
+        // Already stopped (clean exit, crash, or a zombie the
+        // parent never reaped): the desired end state holds, so
+        // this is success with the stale pidfile cleaned, not a
+        // failure. A reused pid is alive and does not take this
+        // path; identity verification below still guards it.
+        if read_pid() == Some(pid) {
+            let _ = std::fs::remove_file(pid_file());
+        }
+        if crate::is_json_output() {
+            println!(
+                "{}",
+                serde_json::json!({"stopped": true, "pid": pid, "already_stopped": true})
+            );
+        } else {
+            println!("already stopped pid {pid} (stale pidfile removed)");
+        }
+        return Ok(());
     }
     let mut stopped_via_token = false;
     if let (Some(port), Some(token)) = (record.port, record.stop_token.as_deref()) {
@@ -1013,10 +1099,10 @@ pub async fn stop() -> anyhow::Result<()> {
         }
     }
     let deadline = std::time::Instant::now() + shutdown_grace() + Duration::from_secs(5);
-    while pid_alive(pid) && std::time::Instant::now() < deadline {
+    while pid_still_ours(&record) && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    if pid_alive(pid) {
+    if pid_still_ours(&record) {
         return Err(anyhow!(
             "process {pid} still running {}s after stop request ({}s drain grace + 5s flush budget); not stopped",
             shutdown_grace().as_secs() + 5,
@@ -1748,6 +1834,14 @@ mod drain_tests {
 
 
     #[test]
+    fn proxy_env_warning_names_variables_never_values() {
+        assert!(ignored_proxy_env_warning(&[]).is_none());
+        let w = ignored_proxy_env_warning(&["HTTPS_PROXY", "http_proxy"]).unwrap();
+        assert!(w.contains("HTTPS_PROXY, http_proxy"), "{w}");
+        assert!(w.contains("ignored"), "{w}");
+    }
+
+    #[test]
     fn pid_record_parses_exe_with_spaces_and_token_fields() {
         let record = parse_pid_record(
             "4242 12345 /opt/my apps/omniroute\nport=20129 host=0.0.0.0 instance=abc stop_token=deadbeef\n",
@@ -2055,6 +2149,17 @@ mod r30f_tests {
         ]));
         assert!(argv_has_api_key(["--api-key=x".to_string()]));
         assert!(!argv_has_api_key(["--api-key-file=x".to_string()]));
+    }
+
+    #[test]
+    fn proc_state_parses_past_comm_with_parens() {
+        assert_eq!(super::proc_state_from_stat("123 (omniroute) S 1 2 3"), Some('S'));
+        assert_eq!(
+            super::proc_state_from_stat("123 (weird ) name) Z 1 2 3"),
+            Some('Z'),
+            "zombie state must survive a comm containing parens/spaces"
+        );
+        assert_eq!(super::proc_state_from_stat("garbage"), None);
     }
 
     #[test]

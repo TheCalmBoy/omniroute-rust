@@ -412,6 +412,28 @@ pub async fn patch_post(
     merge_handler(state, headers, body, false)
 }
 
+
+fn capability_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: &str,
+) -> Option<Response> {
+    let provider = provider.trim();
+    let touches = if provider.is_empty() || provider == "*" {
+        crate::server::admin::any_internal_connection(state)
+    } else {
+        crate::server::admin::internal_provider_touched(state, provider)
+    };
+    crate::server::admin::internal_routing_gate(
+        state,
+        headers,
+        touches,
+        "changing capability overrides for an internal provider connection",
+    )
+    .err()
+    .map(Into::into)
+}
+
 fn merge_handler(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -427,6 +449,16 @@ fn merge_handler(
             return crate::errors::ApiError::new(400, format!("invalid override: {e}")).into()
         }
     };
+    let _gate = crate::server::admin::gate_apply_lock();
+    {
+        let provider = value
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("*");
+        if let Some(response) = capability_gate(&state, &headers, provider) {
+            return response;
+        }
+    }
     match state.capability_overrides.merge_patch(&value) {
         Ok((saved, created)) => {
             state.audit(
@@ -467,6 +499,12 @@ pub async fn remove_delete(
             return crate::errors::ApiError::new(400, format!("invalid delete body: {e}")).into()
         }
     };
+    let _gate = crate::server::admin::gate_apply_lock();
+    if let Some(response) =
+        capability_gate(&state, &headers, request.provider.as_deref().unwrap_or("*"))
+    {
+        return response;
+    }
     match state
         .capability_overrides
         .remove(request.provider.as_deref().unwrap_or("*"), &request.model)

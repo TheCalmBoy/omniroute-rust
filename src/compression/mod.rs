@@ -35,6 +35,10 @@
 //! strictly with a 400.
 //!
 //! Response header: `x-omniroute-compression: <mode>; source=<src>; tokens=o->c; rules: namexN`.
+//! A request header that was NOT honoured says why in the same
+//! header (`off; source=ignored; reason=master-disabled`,
+//! `...; header-ignored=unknown-value`, `source=skipped;
+//! reason=no-messages-array`) instead of vanishing silently.
 
 pub mod caveman;
 pub mod estimate;
@@ -635,6 +639,12 @@ fn stored_pipeline(raw: &[String]) -> Vec<Stage> {
 pub struct Plan {
     pub stages: Vec<Stage>,
     pub source: PlanSource,
+    /// Why a non-empty `x-omniroute-compression` request header was
+    /// not honoured (`master-disabled` / `unknown-value`), when it
+    /// was not. Surfaced in the response header: a client that
+    /// asked for compression must be able to tell it did not get
+    /// it, and why, instead of inferring from missing savings.
+    pub header_ignored: Option<&'static str>,
     /// True when the stages came from a preset set (header/config/auto
     /// pipeline), even a one-stage set: the response header then uses
     /// the `pipeline=...` form and the post-translation pass is frozen.
@@ -673,11 +683,11 @@ impl Plan {
                 },
             }]
         };
-        Self { stages, source, is_pipeline: false }
+        Self { stages, source, header_ignored: None, is_pipeline: false }
     }
 
     fn pipeline(stages: Vec<Stage>, source: PlanSource) -> Self {
-        Self { stages, source, is_pipeline: true }
+        Self { stages, source, header_ignored: None, is_pipeline: true }
     }
 }
 
@@ -689,8 +699,19 @@ pub fn resolve_plan(
 ) -> Plan {
     // 1. master off = hard kill
     if !config.enabled {
-        return Plan::single(CompressionMode::Off, PlanSource::Off);
+        let mut plan = Plan::single(CompressionMode::Off, PlanSource::Off);
+        // `off` asks for exactly what the master switch does; any
+        // other non-empty header was ignored and must say so.
+        if header
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("off"))
+            .is_some()
+        {
+            plan.header_ignored = Some("master-disabled");
+        }
+        return plan;
     }
+    let mut header_ignored: Option<&'static str> = None;
     // 2. explicit request header wins over every operator layer
     if let Some(h) = header.map(str::trim).filter(|h| !h.is_empty()) {
         let lower = h.to_ascii_lowercase();
@@ -721,39 +742,51 @@ pub fn resolve_plan(
             return Plan {
                 stages: vec![stage],
                 source: PlanSource::RequestHeader,
+                header_ignored: None,
                 is_pipeline: false,
             };
         }
-        // unknown header values fall through (never error)
+        // Unknown header values fall through (never error a
+        // request over a compression hint) — but the response
+        // header names the ignore instead of pretending the
+        // fallback was what the client asked for.
+        header_ignored = Some("unknown-value");
     }
     // 3. auto-trigger (large prompt)
-    if config.auto_trigger_tokens > 0 && estimated_tokens >= config.auto_trigger_tokens {
+    let mut plan = if config.auto_trigger_tokens > 0
+        && estimated_tokens >= config.auto_trigger_tokens
+    {
         let auto = stored_pipeline(&config.auto_trigger_pipeline);
         if !auto.is_empty() {
-            return Plan::pipeline(auto, PlanSource::AutoTrigger);
+            Plan::pipeline(auto, PlanSource::AutoTrigger)
+        } else {
+            Plan::single_with_profile(
+                config.auto_trigger_mode,
+                PlanSource::AutoTrigger,
+                config
+                    .auto_trigger_mode_profile
+                    .as_deref()
+                    .and_then(lrc::Profile::parse),
+            )
         }
-        return Plan::single_with_profile(
-            config.auto_trigger_mode,
-            PlanSource::AutoTrigger,
-            config
-                .auto_trigger_mode_profile
-                .as_deref()
-                .and_then(lrc::Profile::parse),
-        );
-    }
-    // 4. configured pipeline, else the single default mode
-    let configured = stored_pipeline(&config.pipeline);
-    if !configured.is_empty() {
-        return Plan::pipeline(configured, PlanSource::Default);
-    }
-    Plan::single_with_profile(
-        config.default_mode,
-        PlanSource::Default,
-        config
-            .default_mode_profile
-            .as_deref()
-            .and_then(lrc::Profile::parse),
-    )
+    } else {
+        // 4. configured pipeline, else the single default mode
+        let configured = stored_pipeline(&config.pipeline);
+        if !configured.is_empty() {
+            Plan::pipeline(configured, PlanSource::Default)
+        } else {
+            Plan::single_with_profile(
+                config.default_mode,
+                PlanSource::Default,
+                config
+                    .default_mode_profile
+                    .as_deref()
+                    .and_then(lrc::Profile::parse),
+            )
+        }
+    };
+    plan.header_ignored = header_ignored;
+    plan
 }
 
 /// Resolve the effective mode (parity: `resolveBasePlan`). Compat
@@ -852,6 +885,25 @@ fn plan(
     (plan, estimated)
 }
 
+/// Response header when no engine ran: an ignored request header
+/// and a skipped mode both name their reason; plain off (nothing
+/// asked, nothing configured) stays headerless as before.
+fn no_stage_response_header(plan: &Plan, mode: CompressionMode, body: &Value) -> Option<String> {
+    if plan.stages.is_empty() {
+        return plan
+            .header_ignored
+            .map(|reason| format!("off; source=ignored; reason={reason}"));
+    }
+    // Stages resolved but the body has no messages array to run on
+    // (Responses `input` shape): skipped, with the reason.
+    debug_assert!(!body.get("messages").is_some_and(Value::is_array));
+    let mut header = format!("{}; source=skipped; reason=no-messages-array", mode.as_str());
+    if let Some(reason) = plan.header_ignored {
+        header.push_str(&format!("; header-ignored={reason}"));
+    }
+    Some(header)
+}
+
 /// Apply compression to an inbound chat body (pre-upstream-translation).
 /// Engines operate on the `messages` array; claude `system` field passes
 /// through untouched (the original preserves the system prompt separately).
@@ -866,8 +918,7 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
             mode,
             source: plan.source,
             stats: None,
-            response_header: (mode != CompressionMode::Off)
-                .then(|| format!("{}; source=skipped", mode.as_str())),
+            response_header: no_stage_response_header(&plan, mode, body),
             body_tokens: estimated,
             pipeline: Vec::new(),
             pipeline_ran: false,
@@ -883,13 +934,13 @@ pub fn apply_owned(body: Value, config: &CompressionConfig, header: Option<&str>
     let (plan, estimated) = plan(&body, config, header);
     let mode = plan.mode();
     if plan.stages.is_empty() || !body.get("messages").is_some_and(Value::is_array) {
+        let response_header = no_stage_response_header(&plan, mode, &body);
         return Applied {
             body,
             mode,
             source: plan.source,
             stats: None,
-            response_header: (mode != CompressionMode::Off)
-                .then(|| format!("{}; source=skipped", mode.as_str())),
+            response_header,
             body_tokens: estimated,
             pipeline: Vec::new(),
             pipeline_ran: false,
@@ -1183,6 +1234,9 @@ fn apply_plan(
         let outcome = run_stage(body, config, &stage, estimated);
         let mut response_header =
             format!("{}; source={}", stage.mode.as_str(), plan.source.as_str());
+        if let Some(reason) = plan.header_ignored {
+            response_header.push_str(&format!("; header-ignored={reason}"));
+        }
         if outcome.reverted {
             response_header.push_str("; revert=1");
         }
@@ -1328,7 +1382,7 @@ fn apply_plan(
             }
         })
         .collect();
-    let response_header = format!(
+    let mut response_header = format!(
         "pipeline={}; source={}; tokens={}->{}; stages={}",
         specs.join("+"),
         plan.source.as_str(),
@@ -1336,6 +1390,9 @@ fn apply_plan(
         current_tokens,
         stage_entries.join(",")
     );
+    if let Some(reason) = plan.header_ignored {
+        response_header.push_str(&format!("; header-ignored={reason}"));
+    }
     Applied {
         body: current,
         mode: plan.mode(),
@@ -1448,6 +1505,36 @@ mod tests {
         let (m, s) = resolve_mode(&c, Some("ultra"), 100000);
         assert_eq!(m, CompressionMode::Off);
         assert_eq!(s, PlanSource::Off);
+    }
+
+    #[test]
+    fn ignored_compression_header_names_its_reason() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        // Master switch off: the header is ignored, and says so.
+        let mut c = config();
+        c.enabled = false;
+        let applied = apply(&body, &c, Some("rtk"));
+        assert_eq!(
+            applied.response_header.as_deref(),
+            Some("off; source=ignored; reason=master-disabled")
+        );
+        // Header `off` under master-off asks for what happens: no
+        // ignore to report.
+        assert!(apply(&body, &c, Some("off")).response_header.is_none());
+        // Unknown value: falls through to the default, labelled.
+        let applied = apply(&body, &config(), Some("bogus"));
+        let header = applied.response_header.expect("fallback header");
+        assert!(header.contains("header-ignored=unknown-value"), "{header}");
+        // Unknown value with default off: still a reason header.
+        let mut c = config();
+        c.default_mode = CompressionMode::Off;
+        let applied = apply(&body, &c, Some("bogus"));
+        assert_eq!(
+            applied.response_header.as_deref(),
+            Some("off; source=ignored; reason=unknown-value")
+        );
+        // No header, nothing configured: headerless as before.
+        assert!(apply(&body, &c, None).response_header.is_none());
     }
 
     #[test]
@@ -1802,7 +1889,7 @@ mod tests {
         assert!(applied.stats.is_none());
         assert_eq!(
             applied.response_header.as_deref(),
-            Some("rtk; source=skipped")
+            Some("rtk; source=skipped; reason=no-messages-array")
         );
     }
 

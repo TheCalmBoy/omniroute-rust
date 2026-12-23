@@ -472,6 +472,59 @@ pub fn unknown_combo_fields(value: &serde_json::Value) -> Vec<String> {
     unknown
 }
 
+/// Rewrite advertised camelCase aliases to canonical snake_case keys
+/// in place. Merging a PATCH carrying `maxRetries` onto a stored
+/// combo carrying `max_retries` otherwise produced a duplicate-field
+/// serde error on every such patch. Both spellings with different
+/// values is a caller conflict, never silent last-wins.
+pub fn canonicalize_combo_aliases(value: &mut serde_json::Value) -> Result<(), String> {
+    const ALIASES: &[(&str, &str)] = &[
+        ("maxRetries", "max_retries"),
+        ("retries", "max_retries"),
+        ("retryDelayMs", "retry_delay_ms"),
+        ("failoverOn429", "failover_on_429"),
+    ];
+    const TARGET_ALIASES: &[(&str, &str)] = &[
+        ("connectionId", "connection_id"),
+        ("accountId", "account_id"),
+        ("allowedConnectionIds", "allowed_connection_ids"),
+        ("allowedAccountIds", "allowed_account_ids"),
+        ("fallbackOnlyOnQuotaExhaustion", "fallback_only_on_quota_exhaustion"),
+    ];
+    fn rewrite(
+        object: &mut serde_json::Map<String, serde_json::Value>,
+        aliases: &[(&str, &str)],
+    ) -> Result<(), String> {
+        for (alias, canonical) in aliases {
+            if let Some(value) = object.remove(*alias) {
+                match object.get(*canonical) {
+                    Some(existing) if *existing != value => {
+                        return Err(format!(
+                            "combo field '{canonical}' given twice with different values ('{alias}' and '{canonical}'); send one spelling"
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        object.insert(canonical.to_string(), value);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    if let Some(object) = value.as_object_mut() {
+        rewrite(object, ALIASES)?;
+        if let Some(targets) = object.get_mut("targets").and_then(|t| t.as_array_mut()) {
+            for target in targets {
+                if let Some(step) = target.as_object_mut() {
+                    rewrite(step, TARGET_ALIASES)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One dashboard-managed combo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedCombo {
@@ -842,6 +895,38 @@ impl ComboStore {
         if let Some(existing) = self.get(&combo.id) {
             combo.tags = existing.tags;
         }
+    }
+
+    /// Conditional restore for onboarding rollback: replace the
+    /// slot (exact id) only while it still equals `installed`
+    /// (serde equality; `default_model` is skip-serializing and
+    /// ignored). `restore: None` removes it. Returns Ok(true) when
+    /// restored/removed, Ok(false) when skipped because a
+    /// concurrent edit/delete/recreate won — never resurrects or
+    /// clobbers that edit. Atomic under the store write lock.
+    pub fn restore_if_unchanged(
+        &self,
+        installed: &ManagedCombo,
+        restore: Option<ManagedCombo>,
+    ) -> Result<bool, String> {
+        let same = |a: &ManagedCombo, b: &ManagedCombo| {
+            serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+        };
+        Ok(self
+            .mutate(|list| {
+                let position = list.iter().position(|c| c.id == installed.id)?;
+                if !same(&list[position], installed) {
+                    return None;
+                }
+                match restore {
+                    Some(prior) => list[position] = prior,
+                    None => {
+                        list.remove(position);
+                    }
+                }
+                Some(())
+            })?
+            .is_some())
     }
 
     pub fn remove(&self, id: &str) -> Result<bool, String> {
@@ -1337,6 +1422,91 @@ mod validation_tests {
             "targets": [{"target": "alpha/m", "connectionId": "c1"}]
         }))
         .is_empty());
+    }
+
+    #[test]
+    fn camel_case_aliases_canonicalize_onto_stored_snake_case() {
+        // PATCH merge shape: stored canonical + patch camelCase used
+        // to duplicate-field 400 on every advertised alias.
+        let mut merged = serde_json::json!({
+            "name": "x", "max_retries": 0, "retry_delay_ms": 0,
+            "failover_on_429": true
+        });
+        let mut patch = serde_json::json!({
+            "maxRetries": 2, "retryDelayMs": 250, "failoverOn429": false,
+            "targets": [{"target": "alpha/m", "connectionId": "c1"}]
+        });
+        canonicalize_combo_aliases(&mut patch).unwrap();
+        for (k, v) in patch.as_object().unwrap() {
+            merged.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+        let combo: ManagedCombo = serde_json::from_value(merged).unwrap();
+        assert_eq!(combo.max_retries, 2);
+        assert_eq!(combo.retry_delay_ms, 250);
+        assert!(!combo.failover_on_429);
+        assert_eq!(combo.targets[0].connection_id.as_deref(), Some("c1"));
+        // Conflicting spellings refuse, identical spellings pass.
+        let mut conflict = serde_json::json!({"max_retries": 1, "maxRetries": 2});
+        assert!(canonicalize_combo_aliases(&mut conflict).is_err());
+        let mut same = serde_json::json!({"max_retries": 1, "retries": 1});
+        canonicalize_combo_aliases(&mut same).unwrap();
+        assert_eq!(same, serde_json::json!({"max_retries": 1}));
+    }
+
+    #[test]
+    fn restore_if_unchanged_never_resurrects_or_clobbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ComboStore::new(dir.path());
+        let prior = store
+            .try_upsert(combo("keep", vec![step("alpha/m")]))
+            .unwrap();
+        let mut merged = prior.clone();
+        merged.targets.push(step("beta/m"));
+        let installed = store.try_upsert(merged).unwrap();
+        // Current == installed: prior restored.
+        assert!(store
+            .restore_if_unchanged(&installed, Some(prior.clone()))
+            .unwrap());
+        assert_eq!(store.get("keep").unwrap().targets.len(), 1);
+        // Operator edit after install: skipped, edit stands.
+        let installed = store
+            .try_upsert({
+                let mut c = prior.clone();
+                c.targets.push(step("beta/m"));
+                c
+            })
+            .unwrap();
+        let mut edited = installed.clone();
+        edited.targets.push(step("gamma/m"));
+        store.try_upsert(edited).unwrap();
+        assert!(!store
+            .restore_if_unchanged(&installed, Some(prior.clone()))
+            .unwrap());
+        assert_eq!(store.get("keep").unwrap().targets.len(), 3, "edit stands");
+        // Operator delete after install: stays deleted.
+        let installed2 = store.get("keep").unwrap();
+        store.remove(&installed2.id).unwrap();
+        assert!(!store
+            .restore_if_unchanged(&installed2, Some(prior.clone()))
+            .unwrap());
+        assert!(store.get("keep").is_none(), "delete stands");
+        // Created combo, current == installed: removed.
+        let created = store
+            .try_upsert(combo("new", vec![step("alpha/m")]))
+            .unwrap();
+        assert!(store.restore_if_unchanged(&created, None).unwrap());
+        assert!(store.get("new").is_none());
+        // Recreate same name, different id: untouched.
+        let created = store
+            .try_upsert(combo("new", vec![step("alpha/m")]))
+            .unwrap();
+        store.remove(&created.id).unwrap();
+        let recreated = store
+            .try_upsert(combo("new", vec![step("beta/m")]))
+            .unwrap();
+        assert_ne!(created.id, recreated.id);
+        assert!(!store.restore_if_unchanged(&created, None).unwrap());
+        assert!(store.get("new").is_some(), "recreated stands");
     }
 
     #[test]

@@ -153,7 +153,7 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 | `BACKOFF_STEPS_MS` | [60s,120s,300s,600s,1200s] | ✅ identical (model-level ban escalation) |
 | Three profiles (oauth/apikey/local) | threshold 8/12/2, reset 60s/30s/15s, provider breaker 10@15min→5min / 15@30min→10min / 2@5min→1min | ✅ identical |
 | env overrides | `OMNIROUTE_CIRCUIT_BREAKER_*` | ✅ `*_THRESHOLD` / `*_RESET_MS` |
-| `DEFAULT_API_LIMITS` | 60 RPM / 350ms / 6 concurrent | ✅ identical (sliding-window limiter + queue-like wait) |
+| `DEFAULT_API_LIMITS` | 60 RPM / 350ms / 6 concurrent | ⚠️ deliberate divergence (owner call 2026-12-22): min-interval default is 200ms here; sliding-window limiter + queue-like wait otherwise identical |
 
 ## 5. Streaming translation
 

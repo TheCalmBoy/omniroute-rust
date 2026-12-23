@@ -76,6 +76,36 @@ pub(crate) struct ProvenanceEntry {
 
 pub(crate) type OnboardingProvenance = BTreeMap<String, ProvenanceEntry>;
 
+/// Serializes whole-document load-modify-save of the provenance
+/// file: two concurrent onboarding adds (or an add racing a
+/// rollback) must not each save a map missing the other's entry.
+/// Hold across load+modify+save only; never across an await, and
+/// drop before calling rollback, which takes it again.
+pub(crate) fn onboarding_provenance_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Locked load-modify-save: the only way to mutate provenance, so
+/// no caller can load before locking and lose a concurrent entry.
+/// The closure returns whether to persist; a corrupt document is
+/// an error and is never overwritten.
+pub(crate) fn update_onboarding_provenance<T>(
+    data_dir: &std::path::Path,
+    update: impl FnOnce(&mut OnboardingProvenance) -> (bool, T),
+) -> Result<T, String> {
+    let _guard = onboarding_provenance_lock();
+    let (mut provenance, warning) = load_onboarding_provenance(data_dir);
+    if let Some(warning) = warning {
+        return Err(warning);
+    }
+    let (persist, out) = update(&mut provenance);
+    if persist {
+        save_onboarding_provenance(data_dir, &provenance)?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn load_onboarding_provenance(
     data_dir: &std::path::Path,
 ) -> (OnboardingProvenance, Option<String>) {
@@ -839,4 +869,33 @@ mod tests {
         provenance.get_mut("c1").unwrap().catalog_provider = "other".to_string();
         assert!(!owned_connection_match(&provider, &fallback, &provenance));
     }
+    #[test]
+    fn concurrent_provenance_adds_all_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    update_onboarding_provenance(&path, |provenance| {
+                        provenance.insert(
+                            format!("c{i}"),
+                            ProvenanceEntry {
+                                catalog_provider: format!("cat{i}"),
+                                connection_provider: format!("conn{i}"),
+                            },
+                        );
+                        (true, ())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let (provenance, warning) = load_onboarding_provenance(dir.path());
+        assert!(warning.is_none());
+        assert_eq!(provenance.len(), 8, "no concurrent add lost");
+    }
+
 }

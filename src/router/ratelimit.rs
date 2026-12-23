@@ -187,6 +187,15 @@ impl RateLimitSignal {
     /// full. With no stated dimension the anti-brick cap is 900s.
     pub fn capped_cooldown_until_ms(&self, now_ms: u64) -> Option<u64> {
         let until = self.cooldown_until_ms(now_ms)?;
+        // A reset already in the past (stale epoch-seconds header,
+        // clock skew) is no signal at all: honouring it as an
+        // authoritative expiry in the past suppressed the adaptive
+        // ladder and let the next request hammer straight back in.
+        // `None` lets the caller fall back to the ladder / raw
+        // Retry-After instead.
+        if until <= now_ms {
+            return None;
+        }
         let cap_ms = self
             .buckets
             .iter()
@@ -200,13 +209,22 @@ impl RateLimitSignal {
 }
 
 fn parse_u64(value: &str) -> Option<u64> {
-    // `inf` parsed to u64::MAX and pinned a learned limit forever.
-    value
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1e12)
-        .map(|v| v as u64)
+    // Strict integer only. The f64 parse accepted garbage spellings
+    // as real limits: `1e6` pinned a million, `10.9` truncated to
+    // 10, `inf` had to be filtered by hand. Rate-limit headers are
+    // integers; anything else is a broken header, not a limit.
+    let v = value.trim();
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse::<u64>().ok().filter(|n| *n <= 1_000_000_000_000)
+}
+
+/// A stated limit of 0 is garbage, not a ceiling (a success just
+/// proved the limit is at least 1): drop the field, keep any
+/// truthful remaining/reset riding beside it.
+fn parse_limit(value: &str) -> Option<u64> {
+    parse_u64(value).filter(|n| *n > 0)
 }
 
 /// Parse a duration spelling: bare seconds, `1m30s`, `6m0s`, `1.5s`, `500ms`.
@@ -385,6 +403,13 @@ pub fn parse_signal<'a>(
                       remaining: Option<u64>,
                       reset: Option<u64>,
                       buckets: &mut Vec<(Dimension, Option<u64>, Option<u64>, Option<u64>)>| {
+        // A header whose value did not parse creates no bucket: a
+        // garbage `x-ratelimit-limit-tokens: unlimited` otherwise
+        // minted a dimension-less-evidence TPM bucket that won the
+        // binding-bucket sort and attributed the 429 to tokens.
+        if limit.is_none() && remaining.is_none() && reset.is_none() {
+            return;
+        }
         if let Some(entry) = buckets.iter_mut().find(|(d, ..)| *d == dim) {
             entry.1 = entry.1.or(limit);
             entry.2 = entry.2.or(remaining);
@@ -446,7 +471,7 @@ pub fn parse_signal<'a>(
         }
         let dim = dim.unwrap();
         match field {
-            "limit" => bucket(dim, parse_u64(value), None, None, &mut buckets),
+            "limit" => bucket(dim, parse_limit(value), None, None, &mut buckets),
             "remaining" => bucket(dim, None, parse_u64(value), None, &mut buckets),
             "reset" => bucket(dim, None, None, parse_reset_ms(value, now_ms), &mut buckets),
             _ => {}
@@ -584,9 +609,10 @@ fn parse_body_signal(body: Option<&Value>, body_text: &str, signal: &mut RateLim
                             }
                             "quotaLimit" | "quota_limit" => {
                                 if signal.limit.is_none() {
-                                    signal.limit = value.as_u64().or_else(|| {
-                                        value.as_str().and_then(parse_u64)
-                                    });
+                                    signal.limit = value
+                                        .as_u64()
+                                        .filter(|n| *n > 0)
+                                        .or_else(|| value.as_str().and_then(parse_limit));
                                 }
                             }
                             _ => {}
@@ -2793,6 +2819,65 @@ mod roxy3_tests {
         assert_eq!(rpd["learned"], false, "{rpd}");
         let b = limiter.observed_windows_for_account("p", "b", now + 10);
         assert_eq!(b.iter().find(|w| w["name"] == "rpm").unwrap()["used"], 2);
+    }
+
+    #[test]
+    fn garbage_limit_tokens_header_mints_no_bucket() {
+        let now = 1_700_000_000_000;
+        for garbage in ["unlimited", "inf", "1e6", "10.9", "-5", "0", ""] {
+            let s = parse_signal(
+                [("x-ratelimit-limit-tokens", garbage)],
+                None, "", now,
+            );
+            assert!(s.buckets.is_empty(), "{garbage:?} minted a bucket: {s:?}");
+            assert_eq!(s.dimension, None, "{garbage:?}");
+            assert_eq!(s.limit, None, "{garbage:?}");
+        }
+        // Garbage limit beside a truthful remaining/reset: the
+        // bucket survives on the truthful fields, limit stays None.
+        let s = parse_signal(
+            [
+                ("x-ratelimit-limit-tokens", "unlimited"),
+                ("x-ratelimit-remaining-tokens", "0"),
+                ("x-ratelimit-reset-tokens", "30s"),
+            ],
+            None, "", now,
+        );
+        assert_eq!(s.buckets.len(), 1);
+        assert_eq!(s.buckets[0].limit, None);
+        assert_eq!(s.buckets[0].remaining, Some(0));
+        assert_eq!(s.reset_at_ms, Some(now + 30_000));
+    }
+
+    #[test]
+    fn epoch_seconds_and_ms_resets_parse_and_past_reset_is_no_signal() {
+        let now = 1_700_000_000_000u64;
+        // Epoch seconds (10 digits) and epoch ms (13 digits) name
+        // the same instant.
+        assert_eq!(parse_reset_ms("1700000060", now), Some(now + 60_000));
+        assert_eq!(parse_reset_ms("1700000060000", now), Some(now + 60_000));
+        let s = parse_signal(
+            [
+                ("x-ratelimit-limit-requests", "60"),
+                ("x-ratelimit-remaining-requests", "0"),
+                ("x-ratelimit-reset-requests", "1700000060"),
+            ],
+            None, "", now,
+        );
+        assert_eq!(s.capped_cooldown_until_ms(now), Some(now + 60_000));
+        // A reset in the past must not suppress the adaptive ladder.
+        let stale = parse_signal(
+            [
+                ("x-ratelimit-limit-requests", "60"),
+                ("x-ratelimit-remaining-requests", "0"),
+                ("x-ratelimit-reset-requests", "1699999900"),
+            ],
+            None, "", now,
+        );
+        assert_eq!(stale.capped_cooldown_until_ms(now), None);
+        let limiter = SmartRateLimiter::new(None);
+        let until = limiter.record_rate_limited("p", "m", "a", 10, &stale, now);
+        assert!(until > now, "past reset left no cooldown: until={until} now={now}");
     }
 
     #[test]

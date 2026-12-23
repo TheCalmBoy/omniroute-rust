@@ -256,6 +256,37 @@ impl Backup {
         self.mode == "redacted"
     }
 
+    /// What this backup does not carry, for inspect/preview surfaces.
+    /// `complete: true` only means every tracked document was
+    /// considered; a redacted complete backup still omits the
+    /// history/audit database and masks every credential, and saying
+    /// so next to the flag keeps it from reading as full fidelity.
+    pub fn omissions(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.is_redacted() {
+            out.push(
+                "credentials are masked (redacted mode); restored secrets must be re-entered"
+                    .to_string(),
+            );
+            out.push(
+                "history.db omitted: request history and audit are never carried by a redacted backup"
+                    .to_string(),
+            );
+        } else if self.history_db.is_none() {
+            out.push(
+                "history.db not included: request history and audit will not be restored"
+                    .to_string(),
+            );
+        }
+        if !self.complete {
+            out.push(
+                "filtered export: documents not listed are left untouched on restore"
+                    .to_string(),
+            );
+        }
+        out
+    }
+
     /// This backup narrowed to the named documents, server-side: an
     /// unselected document (secret-bearing or not) and an unselected
     /// `history.db` snapshot are dropped before the response is built, so
@@ -508,6 +539,38 @@ fn mask_proxy_field(
     }
 }
 
+/// Mask a credential-shaped value without changing its JSON type.
+///
+/// Strings mask, arrays mask element-wise, objects recurse (their own
+/// credential-shaped fields mask in turn). Booleans and numbers are
+/// left alone: a flag like `security.show_full_api_keys` merely
+/// *contains* "apikey" in its name, and nulling it produced a redacted
+/// settings document the restore validator rejected — the backup was
+/// unrestorable even with `allow_redacted`. A bool/number cannot carry
+/// a credential string, so keeping it leaks nothing and keeps the
+/// document shape-valid.
+fn mask_credential_value(slot: &mut serde_json::Value) {
+    match slot {
+        serde_json::Value::String(raw) => *slot = serde_json::json!(mask(raw)),
+        serde_json::Value::Array(rows) => {
+            for row in rows {
+                mask_credential_value(row);
+            }
+        }
+        // An object under a credential-shaped key (`auth: {...}`,
+        // `credentials: {...}`): every string leaf is suspect, whatever
+        // its own field name, so mask them all — types (and therefore
+        // restore validity) are preserved, unlike the old null-the-
+        // whole-value pass.
+        serde_json::Value::Object(object) => {
+            for (_, leaf) in object.iter_mut() {
+                mask_credential_value(leaf);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Defence in depth for unknown/future fields in a secret document: mask any
 /// value whose key is credential-shaped, wherever it nests. Masking a
 /// same-named non-secret in a *redacted* export is acceptable; leaking one
@@ -531,11 +594,7 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                 });
             if header_name.is_some() {
                 if let Some(slot) = object.get_mut("value") {
-                    if let Some(raw) = slot.as_str() {
-                        *slot = serde_json::json!(mask(raw));
-                    } else if !slot.is_null() {
-                        *slot = serde_json::Value::Null;
-                    }
+                    mask_credential_value(slot);
                 }
             }
             for (key, slot) in object.iter_mut() {
@@ -558,12 +617,12 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                             | "relaytoken" | "auth" | "private"
                     );
                 if credential_shaped {
-                    if matches!(normalized.as_str(), "username" | "user" | "login") {
+                    if matches!(normalized.as_str(), "username" | "user" | "login")
+                        && slot.is_string()
+                    {
                         *slot = serde_json::json!("");
-                    } else if let Some(raw) = slot.as_str() {
-                        *slot = serde_json::json!(mask(raw));
-                    } else if !slot.is_null() {
-                        *slot = serde_json::Value::Null;
+                    } else {
+                        mask_credential_value(slot);
                     }
                 } else if normalized.contains("proxyurl") || normalized == "url" || normalized.ends_with("url") {
                     if let Some(raw) = slot.as_str() {
@@ -1104,6 +1163,27 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                     );
                 }
             }
+            // Redacted exports from older builds nulled this boolean
+            // (its name contains "apikey"), which the settings
+            // validator rejects: repair it to the safe default so
+            // those backups restore instead of 400ing.
+            if let Some(security) = value
+                .get_mut("security")
+                .and_then(|v| v.as_object_mut())
+            {
+                if security
+                    .get("show_full_api_keys")
+                    .is_some_and(|v| v.is_null())
+                {
+                    security.insert(
+                        "show_full_api_keys".into(),
+                        serde_json::json!(false),
+                    );
+                    warnings.push(
+                        "settings.json: redacted show_full_api_keys repaired to false".into(),
+                    );
+                }
+            }
         }
         "dashboard-auth.json" => {
             if let Some(object) = value.as_object_mut() {
@@ -1126,6 +1206,64 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                             .into(),
                     );
                 }
+            }
+        }
+        "secret-redaction.json" => {
+            // Legacy redacted exports nulled credential-shaped names
+            // regardless of type: `categories.passwords: null` (a
+            // boolean) and counter entries like `counters.password:
+            // null` made the whole backup unrestorable. Repair nulls
+            // to the config defaults; non-null values are untouched,
+            // and no credential is invented (this document holds
+            // settings/counters only).
+            let defaults = serde_json::to_value(
+                crate::server::secret_redaction::SecretRedactionConfig::default(),
+            )
+            .unwrap_or(serde_json::Value::Null);
+            let mut repaired = 0usize;
+            if let (Some(object), Some(default_object)) =
+                (value.as_object_mut(), defaults.as_object())
+            {
+                for (key, slot) in object.iter_mut() {
+                    if slot.is_null() {
+                        if let Some(default) = default_object.get(key) {
+                            *slot = default.clone();
+                            repaired += 1;
+                        }
+                    }
+                }
+                if let (Some(categories), Some(default_categories)) = (
+                    object.get_mut("categories").and_then(|v| v.as_object_mut()),
+                    default_object.get("categories").and_then(|v| v.as_object()),
+                ) {
+                    for (key, slot) in categories.iter_mut() {
+                        if slot.is_null() {
+                            if let Some(default) = default_categories.get(key) {
+                                *slot = default.clone();
+                                repaired += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(counters) =
+                    object.get_mut("counters").and_then(|v| v.as_object_mut())
+                {
+                    let before = counters.len();
+                    counters.retain(|_, v| v.as_u64().is_some());
+                    repaired += before - counters.len();
+                }
+                if let Some(overrides) =
+                    object.get_mut("overrides").and_then(|v| v.as_object_mut())
+                {
+                    let before = overrides.len();
+                    overrides.retain(|_, v| v.is_object());
+                    repaired += before - overrides.len();
+                }
+            }
+            if repaired > 0 {
+                warnings.push(format!(
+                    "secret-redaction.json: {repaired} redacted null field(s) repaired to defaults"
+                ));
             }
         }
         _ => {
@@ -1310,6 +1448,10 @@ fn restore_with_writer(
     write_file: &dyn Fn(&Path, &str) -> std::io::Result<()>,
 ) -> Result<RestoreReport, String> {
     let _io_guard = backup_io_lock();
+    // Restore replaces the provenance document wholesale: serialize
+    // against onboarding load-modify-save so neither side is lost.
+    let _provenance_guard =
+        crate::server::free_catalog_admin::onboarding_provenance_lock();
     let (plan, skipped_absent, deleted_absent, history_db, warnings) =
         validated_documents(backup, allow_redacted)?;
 
@@ -1766,6 +1908,17 @@ pub struct BackupSummary {
     pub history_db_bytes: Option<usize>,
     pub history_rows: Option<u64>,
     pub audit_rows: Option<u64>,
+    /// Unfiltered export (every tracked document was considered;
+    /// absent ones delete on restore). This is about document
+    /// coverage only — a redacted backup can be `complete` while
+    /// still omitting history/audit and masking every credential,
+    /// which `omissions` spells out so "complete" is never read as
+    /// "full fidelity".
+    pub complete: bool,
+    /// A `history.db` snapshot (request history + audit) rides along.
+    pub history_included: bool,
+    /// What this backup does not carry, in plain words.
+    pub omissions: Vec<String>,
 }
 
 /// One row of [`BackupSummary`].
@@ -1850,6 +2003,9 @@ impl Backup {
             history_db_bytes: self.history_db.as_ref().map(|h| h.bytes),
             history_rows: self.history_db.as_ref().map(|h| h.history_rows),
             audit_rows: self.history_db.as_ref().map(|h| h.audit_rows),
+            complete: self.complete,
+            history_included: self.history_db.is_some(),
+            omissions: self.omissions(),
             documents,
         }
     }
@@ -1940,6 +2096,26 @@ mod backup_tests {
     }
 
     #[test]
+    fn legacy_redacted_secret_redaction_nulls_repair_and_validate() {
+        let legacy = r#"{
+            "enabled": true, "mode": "vault", "storage": "ram",
+            "categories": {"provider_keys": true, "generic": true,
+                           "passwords": null, "pii": false},
+            "counters": {"openai": 3, "password": null, "generic": null},
+            "overrides": {"key_1": {"enabled": false, "mode": null}}
+        }"#;
+        let (repaired, warnings) =
+            sanitize_placeholders("secret-redaction.json", legacy).unwrap();
+        assert!(!warnings.is_empty());
+        validate_document("secret-redaction.json", &repaired).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(value["categories"]["passwords"], true);
+        assert_eq!(value["counters"]["openai"], 3);
+        assert!(value["counters"].get("password").is_none());
+        assert_eq!(value["enabled"], true);
+    }
+
+    #[test]
     fn complete_backup_absent_document_deletes_filtered_does_not() {
         let source = data_dir_with(&[("combos.json", "[]")]);
         let complete = export(source.path(), false).unwrap();
@@ -1954,6 +2130,108 @@ mod backup_tests {
         let target2 = data_dir_with(&[("quotas.json", "[]")]);
         restore(target2.path(), &filtered, false).unwrap();
         assert!(target2.path().join("quotas.json").exists());
+    }
+
+    #[test]
+    fn export_inspect_restore_round_trip_both_modes() {
+        // The regression: redaction nulled the boolean
+        // `security.show_full_api_keys` (its name contains "apikey"),
+        // so inspect/restore 400ed even with allow_redacted.
+        let settings = r#"{
+            "security": {"cors_allowed_origins": [], "show_full_api_keys": true},
+            "proxy_defaults": {"default_strategy": "priority",
+                "sticky_session_window_seconds": 0,
+                "egress_proxy_url": "http://user:egresspass@proxy.internal:8080"}
+        }"#;
+        let source = data_dir_with(&[
+            ("settings.json", settings),
+            ("provider-connections.json", CONNECTIONS_JSON),
+            ("api-keys.json", API_KEYS_JSON),
+            ("dashboard-auth.json", AUTH_JSON),
+            ("combos.json", "[]"),
+        ]);
+
+        // Full: validates without the flag, summary says what it is.
+        let full = export(source.path(), false).unwrap();
+        assert!(full.complete);
+        validate_backup(&full, false).unwrap();
+        let summary = full.summary();
+        assert!(summary.complete);
+        assert!(
+            summary.omissions.iter().all(|o| !o.contains("masked")),
+            "{:?}",
+            summary.omissions
+        );
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &full, false).unwrap();
+        let restored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(target.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        // Import strips the security group to the local default; the
+        // point is it stays a boolean the validator accepts.
+        assert!(restored["security"]["show_full_api_keys"].is_boolean(), "{restored}");
+
+        // Redacted: boolean survives as a boolean, inspect validates
+        // with allow_redacted, and the summary labels the omissions
+        // instead of letting complete:true imply full fidelity.
+        let redacted = export(source.path(), true).unwrap();
+        assert!(redacted.complete, "unfiltered export is complete");
+        assert!(redacted.history_db.is_none());
+        let doc: serde_json::Value = serde_json::from_str(
+            redacted.file("settings.json").unwrap().json.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            doc["security"]["show_full_api_keys"], true,
+            "boolean must not be nulled by redaction: {doc}"
+        );
+        assert!(
+            !doc.to_string().contains("egresspass"),
+            "egress password leaked: {doc}"
+        );
+        validate_backup(&redacted, true).unwrap();
+        assert!(validate_backup(&redacted, false).is_err());
+        let summary = redacted.summary();
+        assert!(summary.complete && !summary.history_included);
+        assert!(
+            summary.omissions.iter().any(|o| o.contains("history.db")),
+            "{:?}",
+            summary.omissions
+        );
+        assert!(
+            summary.omissions.iter().any(|o| o.contains("masked")),
+            "{:?}",
+            summary.omissions
+        );
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &redacted, true).unwrap();
+
+        // A redacted backup produced by the old build (boolean already
+        // nulled) is repaired at restore instead of 400ing forever.
+        let mut legacy = redacted.clone();
+        for file in &mut legacy.files {
+            if file.name == "settings.json" {
+                let mut doc: serde_json::Value =
+                    serde_json::from_str(file.json.as_deref().unwrap()).unwrap();
+                doc["security"]["show_full_api_keys"] = serde_json::Value::Null;
+                file.json = Some(doc.to_string());
+            }
+        }
+        validate_backup(&legacy, true).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let report = restore(target.path(), &legacy, true).unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("show_full_api_keys")),
+            "{report:?}"
+        );
+        let restored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(target.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        // strip_imported_cors_origins replaces security with the local
+        // default on a fresh target; either way it is a boolean.
+        assert!(restored["security"]["show_full_api_keys"].is_boolean(), "{restored}");
     }
 
     #[test]

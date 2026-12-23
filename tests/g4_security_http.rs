@@ -90,14 +90,21 @@ async fn origin_lanes_cors_read_bearer_mutation_session_refused() {
 
     // Preflight promises exactly what the actual request may do.
     assert_eq!(
-        preflight(&gw, "http://localhost:5173", "GET", None).await.as_deref(),
+        preflight(&gw, "http://localhost:5173", "GET", None)
+            .await
+            .as_deref(),
         Some("http://localhost:5173"),
         "loopback dev read"
     );
     assert_eq!(
-        preflight(&gw, "http://localhost:5173", "POST", Some("authorization, content-type"))
-            .await
-            .as_deref(),
+        preflight(
+            &gw,
+            "http://localhost:5173",
+            "POST",
+            Some("authorization, content-type")
+        )
+        .await
+        .as_deref(),
         Some("http://localhost:5173"),
         "loopback dev credentialed mutation"
     );
@@ -106,7 +113,10 @@ async fn origin_lanes_cors_read_bearer_mutation_session_refused() {
         None,
         "loopback dev cookie-only mutation is not promised"
     );
-    assert_eq!(preflight(&gw, "https://evil.example", "GET", None).await, None);
+    assert_eq!(
+        preflight(&gw, "https://evil.example", "GET", None).await,
+        None
+    );
     assert_eq!(
         preflight(&gw, "https://app.example.com", "POST", Some("content-type"))
             .await
@@ -117,7 +127,14 @@ async fn origin_lanes_cors_read_bearer_mutation_session_refused() {
 
     // Bearer mutation from a loopback dev origin passes (the F1
     // breakage), including the Tauri shell origin.
-    for (i, origin) in ["http://localhost:5173", "http://127.0.0.1:5173", "http://tauri.localhost"].iter().enumerate() {
+    for (i, origin) in [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://tauri.localhost",
+    ]
+    .iter()
+    .enumerate()
+    {
         let resp = client
             .post(format!("{}/v1/api-keys", gw.base))
             .header("origin", *origin)
@@ -157,7 +174,11 @@ async fn origin_lanes_cors_read_bearer_mutation_session_refused() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 401, "cookie must not ride behind invalid Bearer");
+    assert_eq!(
+        resp.status(),
+        401,
+        "cookie must not ride behind invalid Bearer"
+    );
 
     // Evil origin is refused even with a valid Bearer.
     let resp = client

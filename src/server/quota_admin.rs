@@ -801,6 +801,73 @@ fn require_management_or_reply(state: &Arc<AppState>, headers: &HeaderMap) -> Op
     }
 }
 
+
+fn pool_touches_internal(state: &AppState, pool: &QuotaPool) -> bool {
+    pool.members.iter().any(|member| {
+        crate::server::admin::internal_connection_touched(state, &member.connection_id)
+            || member.provider.as_deref().is_some_and(|provider| {
+                crate::server::admin::internal_provider_touched(state, provider)
+            })
+            || crate::server::admin::internal_provider_touched(state, &member.connection_id)
+    })
+}
+
+fn limits_diff_touches_internal(
+    state: &AppState,
+    before: &QuotaLimits,
+    after: &QuotaLimits,
+) -> bool {
+    if before.queue_wait_ms != after.queue_wait_ms
+        && crate::server::admin::any_internal_connection(state)
+    {
+        return true;
+    }
+    let providers: std::collections::HashSet<&String> = before
+        .provider_defaults
+        .keys()
+        .chain(after.provider_defaults.keys())
+        .collect();
+    if providers.iter().any(|provider| {
+        before.provider_defaults.get(*provider) != after.provider_defaults.get(*provider)
+            && crate::server::admin::internal_provider_touched(state, provider)
+    }) {
+        return true;
+    }
+    let accounts: std::collections::HashSet<&String> =
+        before.accounts.keys().chain(after.accounts.keys()).collect();
+    if accounts.iter().any(|account| {
+        before.accounts.get(*account) != after.accounts.get(*account)
+            && (crate::server::admin::internal_connection_touched(state, account)
+                || crate::server::admin::internal_provider_touched(state, account))
+    }) {
+        return true;
+    }
+    let pool_ids: std::collections::HashSet<&String> = before
+        .pools
+        .iter()
+        .chain(after.pools.iter())
+        .map(|pool| &pool.id)
+        .collect();
+    pool_ids.iter().any(|id| {
+        let b = before.pools.iter().find(|pool| &pool.id == *id);
+        let a = after.pools.iter().find(|pool| &pool.id == *id);
+        b != a
+            && (b.is_some_and(|pool| pool_touches_internal(state, pool))
+                || a.is_some_and(|pool| pool_touches_internal(state, pool)))
+    })
+}
+
+fn quota_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    touches: bool,
+    what: &str,
+) -> Option<Response> {
+    crate::server::admin::internal_routing_gate(state, headers, touches, what)
+        .err()
+        .map(Into::into)
+}
+
 /// `GET /v1/quota/limits`
 pub async fn limits_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(response) = require_management_or_reply(&state, &headers) {
@@ -843,11 +910,20 @@ pub async fn limits_put(
     };
     // Serialize against pool CRUD / onboarding edits: the preserved
     // pools must be the ones live at write time, not at parse time.
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     if preserve_pools {
         limits.pools = state.quota.limits().pools;
     } else if let Err(message) = validate_pool_members(&state, &limits.pools) {
         return crate::errors::ApiError::new(400, message).into();
+    }
+    if let Some(response) = quota_gate(
+        &state,
+        &headers,
+        limits_diff_touches_internal(&state, &state.quota.limits(), &limits),
+        "changing quota limits for an internal provider connection",
+    ) {
+        return response;
     }
     if let Err(error) = limits.save(&state.config.data_dir) {
         return crate::errors::ApiError::new(
@@ -964,9 +1040,25 @@ pub async fn pools_post(
     if let Err(message) = validate_pool_members(&state, std::slice::from_ref(&pool)) {
         return crate::errors::ApiError::new(400, message).into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let created = !limits.pools.iter().any(|existing| existing.id == pool.id);
+    {
+        let before = limits.pools.iter().find(|existing| existing.id == pool.id);
+        let changed = before != Some(&pool);
+        let touches = changed
+            && (before.is_some_and(|b| pool_touches_internal(&state, b))
+                || pool_touches_internal(&state, &pool));
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            touches,
+            "changing a quota pool for an internal provider connection",
+        ) {
+            return response;
+        }
+    }
     match limits.pools.iter_mut().find(|existing| existing.id == pool.id) {
         Some(slot) => *slot = pool.clone(),
         None => limits.pools.push(pool.clone()),
@@ -1025,6 +1117,7 @@ pub async fn pool_patch(
                 .into()
         }
     };
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let Some(existing) = limits.pools.iter().find(|pool| pool.id == id).cloned() else {
@@ -1049,6 +1142,19 @@ pub async fn pool_patch(
     if raw.get("members").is_some() {
         if let Err(message) = validate_pool_members(&state, std::slice::from_ref(&pool)) {
             return crate::errors::ApiError::new(400, message).into();
+        }
+    }
+    {
+        let touches = existing != pool
+            && (pool_touches_internal(&state, &existing)
+                || pool_touches_internal(&state, &pool));
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            touches,
+            "changing a quota pool for an internal provider connection",
+        ) {
+            return response;
         }
     }
     if let Some(slot) = limits.pools.iter_mut().find(|pool| pool.id == id) {
@@ -1076,8 +1182,19 @@ pub async fn pool_delete(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
+    if let Some(existing) = limits.pools.iter().find(|pool| pool.id == id) {
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            pool_touches_internal(&state, existing),
+            "deleting a quota pool for an internal provider connection",
+        ) {
+            return response;
+        }
+    }
     let before = limits.pools.len();
     limits.pools.retain(|pool| pool.id != id);
     if limits.pools.len() == before {
@@ -1178,6 +1295,7 @@ pub async fn reset_post(
         )
         .into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let connection_id = text("connection_id").or_else(|| text("connectionId"));
     let explicit_provider = text("provider");
     if let Some(pool_id) = text("pool_id").or_else(|| text("poolId")) {
@@ -1187,6 +1305,22 @@ pub async fn reset_post(
                 format!("pool '{pool_id}' not found"),
             )
             .into();
+        }
+        if let Some(pool) = state
+            .quota
+            .limits()
+            .pools
+            .iter()
+            .find(|pool| pool.id == pool_id)
+        {
+            if let Some(response) = quota_gate(
+                &state,
+                &headers,
+                pool_touches_internal(&state, pool),
+                "resetting quota for an internal provider connection",
+            ) {
+                return response;
+            }
         }
         let cleared = state.quota.reset_pool(&pool_id);
         state.audit("quota.reset", format!("pool={pool_id}"), true);
@@ -1228,6 +1362,25 @@ pub async fn reset_post(
                 format!("provider '{provider}' not found"),
             )
             .into();
+        }
+    }
+    {
+        let touches = if reset_all && provider.is_none() && connection_id.is_none() {
+            crate::server::admin::any_internal_connection(&state)
+        } else {
+            provider.as_deref().is_some_and(|p| {
+                crate::server::admin::internal_provider_touched(&state, p)
+            }) || connection_id.as_deref().is_some_and(|id| {
+                crate::server::admin::internal_connection_touched(&state, id)
+            })
+        };
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            touches,
+            "resetting quota for an internal provider connection",
+        ) {
+            return response;
         }
     }
     let cleared = state
@@ -1392,9 +1545,30 @@ pub async fn provider_selection_put(
     };
     // Same write lock as settings PATCH/POST: serialise the
     // read-modify-write so a concurrent settings edit cannot lose (or
-    // be lost by) this override.
+    // be lost by) this override. The gate judges the stored
+    // document under that lock (not the derived live config) and
+    // the gate-apply lock, so a stale admin no-op cannot land
+    // after an operator change or internal-connection creation.
     let _guard = crate::server::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
     let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
+    {
+        let current = store
+            .load()
+            .selection
+            .provider_modes
+            .get(&provider_id)
+            .copied();
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            current != mode
+                && crate::server::admin::internal_provider_touched(&state, &provider_id),
+            "changing account selection for an internal provider connection",
+        ) {
+            return response;
+        }
+    }
     let saved = store.update(|doc| match mode {
         Some(mode) => {
             doc.selection
@@ -1494,7 +1668,11 @@ pub async fn upstream_get(
         return response;
     }
     if matches!(query.get("refresh").map(String::as_str), Some("1" | "true")) {
-        crate::upstream_quota::refresh_all(&state).await;
+        crate::upstream_quota::refresh_all_for_principal(
+            &state,
+            crate::server::auth::is_admin_key_credential(&state, &headers),
+        )
+        .await;
     }
     let now = crate::usage_probe::now_ms();
     let readings: Vec<Value> = crate::upstream_quota::snapshot_all()
@@ -1534,7 +1712,11 @@ pub async fn upstream_refresh(State(state): State<Arc<AppState>>, headers: Heade
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
-    crate::upstream_quota::refresh_all(&state).await;
+    crate::upstream_quota::refresh_all_for_principal(
+        &state,
+        crate::server::auth::is_admin_key_credential(&state, &headers),
+    )
+    .await;
     upstream_get(
         State(state),
         headers,

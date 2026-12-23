@@ -99,6 +99,12 @@
   #pq-toolbar { flex-wrap: wrap; }
   .pq-search { flex: 1 1 100%; max-width: none; }
 }
+.pq-phone-toggle { display: none; }
+.pq-phone-body { display: grid; gap: var(--sp-3); }
+@media (max-width: 760px) {
+  .pq-phone-toggle { display: inline-flex; }
+  .pq-phone-collapsed .pq-phone-body { display: none; }
+}
 @media (max-width: 640px) {
   .pq-tiles, .pq-unknown-grid { columns: 1; }
   .pq-row, .pq-acct .pq-row, .pq-sumbox .pq-row { grid-template-columns: 84px minmax(0,1fr) 40px 40px; gap: 7px; }
@@ -131,6 +137,7 @@
     listShown: 50,
     visibleRows: {},
     unknownOpen: false,
+    phoneOpen: { pools: false, routing: false },
     selection: null,
     learned: null,
     pools: null,
@@ -1469,11 +1476,14 @@
     const pools = poolsHtml();
     return `<div class="pq-detail">
       ${providersHtml()}
-      ${pools ? `<section class="pq-section" aria-labelledby="pq-pools-title">
-        <div class="pq-section-head"><h2 id="pq-pools-title">Shared pools</h2></div>${pools}</section>` : ''}
-      ${(state.selection || state.learned) ? `<section class="pq-section" aria-labelledby="pq-routing-title">
-        <div class="pq-section-head"><h2 id="pq-routing-title">Routing</h2></div>
-        ${selectionHtml()}${learnedHtml()}</section>` : ''}
+      ${pools ? `<section class="pq-section${state.phoneOpen.pools ? '' : ' pq-phone-collapsed'}" aria-labelledby="pq-pools-title">
+        <div class="pq-section-head"><h2 id="pq-pools-title">Shared pools</h2>
+          <button class="ui-btn ghost sm pq-phone-toggle" data-act="phone-toggle" data-section="pools" aria-expanded="${state.phoneOpen.pools}">${state.phoneOpen.pools ? 'Hide' : 'Show'}</button></div>
+        <div class="pq-phone-body">${pools}</div></section>` : ''}
+      ${(state.selection || state.learned) ? `<section class="pq-section${state.phoneOpen.routing ? '' : ' pq-phone-collapsed'}" aria-labelledby="pq-routing-title">
+        <div class="pq-section-head"><h2 id="pq-routing-title">Routing</h2>
+          <button class="ui-btn ghost sm pq-phone-toggle" data-act="phone-toggle" data-section="routing" aria-expanded="${state.phoneOpen.routing}">${state.phoneOpen.routing ? 'Hide' : 'Show'}</button></div>
+        <div class="pq-phone-body">${selectionHtml()}${learnedHtml()}</div></section>` : ''}
     </div>`;
   }
 
@@ -1804,6 +1814,8 @@
     accounts: (el) => openAccountsDrawer(el.dataset.group),
     'list-more': () => { state.listShown += 50; paint(); },
     'unknown-toggle': () => { state.unknownOpen = !state.unknownOpen; paint(); },
+    'phone-toggle': (el) => { const s = el.dataset.section;
+      if (s in state.phoneOpen) { state.phoneOpen[s] = !state.phoneOpen[s]; paint(); } },
     'refresh-free': () => refreshDetail('free'),
     'pool-toggle': async (el) => {
       if (el.disabled) return; el.disabled = true;

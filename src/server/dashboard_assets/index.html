@@ -26,7 +26,9 @@
       </svg></div>
       <div class="brand"><h1>OmniRoute</h1><span id="sidebar-ver">v</span></div>
     </div>
-    <div class="sb-search"><input type="search" id="nav-search" aria-label="Search navigation" placeholder="Search" autocomplete="off"></div>
+    <!-- #nav-search is created by app.js when the app is first shown and
+         removed on logout, so the login DOM carries no hidden inputs. -->
+    <div class="sb-search"></div>
     <nav id="sidebar-nav" aria-label="Primary"></nav>
   </aside>
   <div id="main">
@@ -50,14 +52,10 @@
       <button class="icon-btn" id="power-btn" title="service" aria-label="Restart service"><span class="material-symbols-outlined" aria-hidden="true">power_settings_new</span></button>
       <button id="logout" class="icon-btn hidden" title="log out" aria-label="Log out"><span class="material-symbols-outlined" aria-hidden="true">logout</span></button>
     </header>
-    <div id="default-pw-banner" role="region" aria-label="Default password warning"><span aria-hidden="true">⚠</span> The default admin password is still active —
-      <label class="sr-only" for="cur-pw">Current admin password</label>
-      <input type="password" id="cur-pw" placeholder="current password" autocomplete="current-password" style="width:min(170px,calc(100vw - 32px))">
-      <label class="sr-only" for="new-pw">New admin password (minimum 8 characters)</label>
-      <input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" aria-describedby="pw-msg" style="width:min(190px,calc(100vw - 32px));margin:0 8px">
-      <button id="pw-change" class="mini">change now</button>
-      <span id="pw-msg" role="status" aria-live="polite"></span>
-    </div>
+    <!-- Banner contents (incl. #cur-pw/#new-pw) are created by app.js only
+         when the default password is actually active, and removed on
+         logout: no hidden password fields in the login DOM. -->
+    <div id="default-pw-banner" role="region" aria-label="Default password warning"></div>
     <main id="page" tabindex="-1"></main>
   </div>
   <!-- After #main in the DOM so Tab reaches page content before the

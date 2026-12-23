@@ -1878,6 +1878,21 @@ pub struct MaskOutcome {
     /// Restore labels in the response (vault mode, ram or encrypted).
     pub restore: bool,
     pub restore_tool_args: bool,
+    /// Mask secret-shaped text the *model* emits on the success path
+    /// (a leaked provider key, a credential from its context): the
+    /// request-side masking never sees output, so without this a
+    /// clean request could still return a live secret. `Some`
+    /// whenever redaction is enabled, even when the request itself
+    /// was clean. The caller's own vault secrets are exempt in
+    /// effect: they mask to their request label and restore straight
+    /// back; only newly-appearing secrets stay labelled.
+    pub output_cfg: Option<SecretRedactionConfig>,
+    /// The request body was actually rewritten (a secret masked or a
+    /// seeded label in play). Passthrough callers use this — not
+    /// `outcome.is_some()`, which now also covers clean requests
+    /// that only need output masking — to decide whether the body
+    /// must be reserialized or can forward verbatim.
+    pub request_masked: bool,
 }
 
 /// Bodies at least this large mask on the blocking pool: the regex
@@ -1916,6 +1931,20 @@ pub async fn mask_request_off_worker(
             )),
         ),
     }
+}
+
+/// Output-only outcome for surfaces with no JSON request body to
+/// mask (multipart uploads, GET passthrough): seeds the vault the
+/// same way a clean JSON request would, so model/upstream output
+/// still gets masked and the caller's own labels still restore.
+/// Block mode refuses nothing here (no request content detected).
+#[allow(clippy::result_large_err)]
+pub fn output_mask_outcome(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<MaskOutcome>, ApiError> {
+    let mut empty = serde_json::json!({});
+    mask_request(state, headers, &mut empty, false)
 }
 
 /// Mask one inbound JSON body in place. `Err` is the block-mode refusal
@@ -1972,13 +2001,10 @@ pub fn mask_request(
         exact_mask_value(body, &mut vault);
     }
     let detected = !vault.kinds.is_empty();
-    if !detected && seeded == 0 {
-        return Ok(None);
-    }
     if detected {
         state.secret_redaction.record_detections(&vault.kinds);
     }
-    if mode == "block" {
+    if mode == "block" && detected {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for kind in &vault.kinds {
             *counts.entry(kind.as_str()).or_insert(0) += 1;
@@ -2016,11 +2042,16 @@ pub fn mask_request(
     Ok(Some(MaskOutcome {
         restore: mode == "vault" && cfg.storage != "lossy",
         restore_tool_args: cfg.restore_tool_args,
+        output_cfg: Some(cfg.clone()),
+        request_masked: detected || seeded > 0,
         vault,
     }))
 }
 
 fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
+    if !outcome.restore {
+        return;
+    }
     match value {
         Value::String(s) => {
             if !in_tool_args || outcome.restore_tool_args {
@@ -2066,7 +2097,7 @@ fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
 /// invisible. Tool-argument deltas flush pending text first and pass
 /// through labelled when tool-call restore is turned off.
 pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
-    if !outcome.restore || outcome.vault.is_empty() {
+    if outcome.output_cfg.is_none() && (!outcome.restore || outcome.vault.is_empty()) {
         return response;
     }
     let status = response.status();
@@ -2093,15 +2124,26 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
     if !textual || parts.headers.contains_key(axum::http::header::CONTENT_ENCODING) {
         return Response::from_parts(parts, body);
     }
+    // Output masking runs in its own vault seeded with the request
+    // entries: a known secret masks to its request label (and
+    // restores back), a new model-emitted secret mints a label only
+    // this vault knows, so restore can never resurrect it.
+    let out_vault = Vault {
+        entries: outcome.vault.entries.clone(),
+        random_labels: outcome.vault.random_labels,
+        ..Default::default()
+    };
     let outcome = Arc::new(outcome);
     let stream = futures::stream::unfold(
         RestoreState {
             body,
             raw_pending: String::new(),
             queue: Vec::new(),
-            pending_text: String::new(),
+            pending: Vec::new(),
+            templates: Vec::new(),
             outbox: std::collections::VecDeque::new(),
             done: false,
+            out_vault,
         },
         move |mut st| {
             let outcome = Arc::clone(&outcome);
@@ -2141,8 +2183,9 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                                 st.flush(&outcome);
                             } else if !st.raw_pending.is_empty() {
                                 let text = std::mem::take(&mut st.raw_pending);
-                                st.outbox
-                                    .push_back(bytes::Bytes::from(restore_json_body(&text, &outcome)));
+                                let transformed =
+                                    transform_json_body(&text, &outcome, &mut st.out_vault);
+                                st.outbox.push_back(bytes::Bytes::from(transformed));
                             }
                         }
                     }
@@ -2153,29 +2196,52 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
     Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum DeltaKind {
-    OpenAiContent,
-    OpenAiToolArgs,
-    AnthropicText,
-    AnthropicInputJson,
-    ResponsesDelta,
-    ResponsesToolArgs,
+/// One text-bearing delta slot in an SSE event. A single event can
+/// carry several (content + reasoning, multiple tool calls, multiple
+/// choices); each is its own channel with its own holdback, keyed by
+/// choice/block/field identity so interleaved streams never merge.
+#[derive(Clone)]
+enum Slot {
+    OpenAi {
+        choice: usize,
+        field: &'static str,
+        call: Option<usize>,
+    },
+    Anthropic {
+        field: &'static str,
+    },
+    Responses,
+    Gemini {
+        candidate: usize,
+        part: usize,
+    },
+}
+
+#[derive(Clone)]
+struct Channel {
+    key: String,
+    slot: Slot,
+    tool_args: bool,
 }
 
 struct Queued {
     prefix: String,
     json: Value,
-    kind: DeltaKind,
+    channels: Vec<Channel>,
 }
 
 struct RestoreState {
     body: axum::body::Body,
     raw_pending: String,
     queue: Vec<Queued>,
-    pending_text: String,
+    /// Held (not yet safe to emit) text per channel, in first-seen order.
+    pending: Vec<(Channel, String)>,
+    /// Last event seen per channel, to synthesize a carrier event at
+    /// flush when held text remains but its events already drained.
+    templates: Vec<(Channel, String, Value)>,
     outbox: std::collections::VecDeque<bytes::Bytes>,
     done: bool,
+    out_vault: Vault,
 }
 
 impl RestoreState {
@@ -2196,85 +2262,392 @@ impl RestoreState {
             self.outbox.push_back(bytes::Bytes::from(event.to_string()));
             return;
         };
-        if is_tool_args_event(&json) && !outcome.restore_tool_args {
+        let slots = extract_delta_slots(&json);
+        if slots.is_empty() {
             self.flush(outcome);
-            self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+            // Terminal/complete events (output_item.done with full
+            // arguments, message_stop payloads) can carry labels
+            // and model-emitted secrets too; mask then restore
+            // structurally, honouring the tool-args flag.
+            let mut json = json;
+            self.mask_structural(&mut json, outcome);
+            self.outbox
+                .push_back(bytes::Bytes::from(format!("{prefix}data: {json}\n\n")));
             return;
         }
-        match delta_text(&json) {
-            Some((kind, text)) => {
-                let is_tool = matches!(
-                    kind,
-                    DeltaKind::OpenAiToolArgs
-                        | DeltaKind::AnthropicInputJson
-                        | DeltaKind::ResponsesToolArgs
-                );
-                if is_tool && !outcome.restore_tool_args {
-                    self.flush(outcome);
-                    self.outbox.push_back(bytes::Bytes::from(event.to_string()));
-                    return;
-                }
-                // A new delta kind (content -> tool args) must not
-                // merge pending text across the boundary.
-                if self.queue.last().is_some_and(|q| q.kind != kind) {
-                    self.flush(outcome);
-                }
-                self.pending_text.push_str(&text);
-                self.queue.push(Queued { prefix, json, kind });
-                self.emit_safe(outcome);
+        let mut channels = Vec::new();
+        for (channel, text) in slots {
+            match self.pending.iter_mut().find(|(c, _)| c.key == channel.key) {
+                Some((_, held)) => held.push_str(&text),
+                None => self.pending.push((channel.clone(), text)),
             }
-            None => {
-                self.flush(outcome);
-                // Terminal/complete events (output_item.done with full
-                // arguments, message_stop payloads) can carry labels
-                // too; restore structurally, honouring tool-args flag.
-                let mut json = json;
-                restore_value(&mut json, outcome, false);
+            match self
+                .templates
+                .iter_mut()
+                .find(|(c, _, _)| c.key == channel.key)
+            {
+                Some((_, p, j)) => {
+                    *p = prefix.clone();
+                    *j = json.clone();
+                }
+                None => self
+                    .templates
+                    .push((channel.clone(), prefix.clone(), json.clone())),
+            }
+            channels.push(channel);
+        }
+        self.queue.push(Queued {
+            prefix,
+            json,
+            channels,
+        });
+        self.emit_safe(outcome);
+    }
+
+    fn mask_structural(&mut self, json: &mut Value, outcome: &MaskOutcome) {
+        if let Some(cfg) = &outcome.output_cfg {
+            let taken = existing_labels(json);
+            mask_value(json, cfg, &mut self.out_vault, &taken);
+            if !self.out_vault.entries.is_empty() {
+                exact_mask_value(json, &mut self.out_vault);
+            }
+        }
+        restore_value(json, outcome, false);
+    }
+
+    /// Emit queued events with every byte of per-channel pending text
+    /// that cannot be the start of a split label/secret. Held suffixes
+    /// stay pending for the next delta on that channel.
+    fn emit_safe(&mut self, outcome: &MaskOutcome) {
+        let mut distribution: Vec<(String, String)> = Vec::new();
+        let mut any_safe = false;
+        for (channel, held) in self.pending.iter_mut() {
+            let hold = output_holdback(held, outcome, &self.out_vault);
+            let safe_len = held.len() - hold;
+            if safe_len == 0 {
+                continue;
+            }
+            any_safe = true;
+            let safe: String = held.drain(..safe_len).collect();
+            let restore = !channel.tool_args || outcome.restore_tool_args;
+            let transformed =
+                transform_output_text(&safe, outcome, &mut self.out_vault, restore);
+            distribution.push((channel.key.clone(), transformed));
+        }
+        if !any_safe {
+            return;
+        }
+        self.drain_queue(&distribution, outcome);
+    }
+
+    /// Emit everything queued plus any held text, restoring complete
+    /// labels in whatever remains (a partial label at a flush
+    /// boundary stays literal).
+    fn flush(&mut self, outcome: &MaskOutcome) {
+        if self.queue.is_empty() && self.pending.iter().all(|(_, t)| t.is_empty()) {
+            self.pending.clear();
+            return;
+        }
+        let mut distribution: Vec<(String, String)> = Vec::new();
+        for (channel, held) in self.pending.iter_mut() {
+            if held.is_empty() {
+                continue;
+            }
+            let text = std::mem::take(held);
+            let restore = !channel.tool_args || outcome.restore_tool_args;
+            let transformed =
+                transform_output_text(&text, outcome, &mut self.out_vault, restore);
+            distribution.push((channel.key.clone(), transformed));
+        }
+        self.pending.clear();
+        // Channels with held text but no queued carrier event (their
+        // events drained while the suffix was held) get a synthetic
+        // carrier from their last template, after the queued events.
+        let queued_keys: Vec<String> = self
+            .queue
+            .iter()
+            .flat_map(|q| q.channels.iter().map(|c| c.key.clone()))
+            .collect();
+        let orphaned: Vec<(String, String)> = distribution
+            .iter()
+            .filter(|(key, _)| !queued_keys.contains(key))
+            .cloned()
+            .collect();
+        self.drain_queue(&distribution, outcome);
+        for (key, text) in orphaned {
+            if let Some((channel, prefix, template)) =
+                self.templates.iter().find(|(c, _, _)| c.key == key).cloned()
+            {
+                let mut json = template;
+                for (other, _) in extract_delta_slots(&json) {
+                    set_slot_text(&mut json, &other.slot, "");
+                }
+                self.mask_structural(&mut json, outcome);
+                set_slot_text(&mut json, &channel.slot, &text);
                 self.outbox
                     .push_back(bytes::Bytes::from(format!("{prefix}data: {json}\n\n")));
             }
         }
     }
 
-    /// Emit queued delta events with every byte of pending text that
-    /// cannot be the start of a split label.
-    fn emit_safe(&mut self, outcome: &MaskOutcome) {
-        let hold = partial_label_suffix(&self.pending_text, outcome);
-        let safe_len = self.pending_text.len() - hold;
-        if safe_len == 0 {
-            return;
-        }
-        let safe: String = self.pending_text.drain(..safe_len).collect();
-        let restored = restore_sse_text(&safe, outcome);
-        self.drain_queue(&restored);
-    }
-
-    /// Emit everything queued, restoring complete labels in whatever text
-    /// remains (a partial label at a flush boundary stays literal).
-    fn flush(&mut self, outcome: &MaskOutcome) {
-        if self.queue.is_empty() {
-            self.pending_text.clear();
-            return;
-        }
-        let text = std::mem::take(&mut self.pending_text);
-        let restored = restore_sse_text(&text, outcome);
-        self.drain_queue(&restored);
-    }
-
-    fn drain_queue(&mut self, first_text: &str) {
-        let mut first = true;
+    fn drain_queue(&mut self, distribution: &[(String, String)], outcome: &MaskOutcome) {
+        let mut used: Vec<String> = Vec::new();
         for item in std::mem::take(&mut self.queue) {
             let Queued {
                 prefix,
                 mut json,
-                kind,
+                channels,
             } = item;
-            let text = if first { first_text } else { "" };
-            first = false;
-            set_delta_text(&mut json, kind, text);
+            // Blank the delta slots before the structural pass so it
+            // judges only sibling fields; slot text was transformed
+            // per channel already.
+            for channel in &channels {
+                set_slot_text(&mut json, &channel.slot, "");
+            }
+            self.mask_structural(&mut json, outcome);
+            for channel in &channels {
+                let text = if used.contains(&channel.key) {
+                    ""
+                } else {
+                    used.push(channel.key.clone());
+                    distribution
+                        .iter()
+                        .find(|(key, _)| *key == channel.key)
+                        .map(|(_, text)| text.as_str())
+                        .unwrap_or("")
+                };
+                set_slot_text(&mut json, &channel.slot, text);
+            }
             self.outbox
                 .push_back(bytes::Bytes::from(format!("{prefix}data: {json}\n\n")));
         }
+    }
+}
+
+/// Every text-bearing delta slot in one SSE event, with its text.
+/// Sibling fields (content beside reasoning, a second tool call, a
+/// second choice) are separate channels — judging only the first
+/// field let the rest pass verbatim, split secrets included.
+fn extract_delta_slots(json: &Value) -> Vec<(Channel, String)> {
+    let mut out: Vec<(Channel, String)> = Vec::new();
+    let mut push = |key: String, slot: Slot, tool_args: bool, text: &str| {
+        out.push((
+            Channel {
+                key,
+                slot,
+                tool_args,
+            },
+            text.to_string(),
+        ));
+    };
+    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
+        for (choice, row) in choices.iter().enumerate() {
+            if let Some(text) = row.get("text").and_then(Value::as_str) {
+                push(
+                    format!("oa:{choice}:text"),
+                    Slot::OpenAi {
+                        choice,
+                        field: "text",
+                        call: None,
+                    },
+                    false,
+                    text,
+                );
+            }
+            let Some(delta) = row.get("delta") else {
+                continue;
+            };
+            for field in ["content", "reasoning_content", "reasoning", "refusal"] {
+                if let Some(text) = delta.get(field).and_then(Value::as_str) {
+                    push(
+                        format!("oa:{choice}:{field}"),
+                        Slot::OpenAi {
+                            choice,
+                            field: match field {
+                                "content" => "content",
+                                "reasoning_content" => "reasoning_content",
+                                "reasoning" => "reasoning",
+                                _ => "refusal",
+                            },
+                            call: None,
+                        },
+                        false,
+                        text,
+                    );
+                }
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for (call, entry) in calls.iter().enumerate() {
+                    if let Some(args) = entry
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                    {
+                        let index = entry
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|i| i as usize)
+                            .unwrap_or(call);
+                        push(
+                            format!("oa:{choice}:tool:{index}"),
+                            Slot::OpenAi {
+                                choice,
+                                field: "arguments",
+                                call: Some(call),
+                            },
+                            true,
+                            args,
+                        );
+                    }
+                }
+            }
+            if let Some(args) = delta
+                .pointer("/function_call/arguments")
+                .and_then(Value::as_str)
+            {
+                push(
+                    format!("oa:{choice}:function_call"),
+                    Slot::OpenAi {
+                        choice,
+                        field: "function_call.arguments",
+                        call: None,
+                    },
+                    true,
+                    args,
+                );
+            }
+        }
+        return out;
+    }
+    if let Some(candidates) = json.get("candidates").and_then(Value::as_array) {
+        for (candidate, row) in candidates.iter().enumerate() {
+            if let Some(parts) = row
+                .pointer("/content/parts")
+                .and_then(Value::as_array)
+            {
+                for (part, entry) in parts.iter().enumerate() {
+                    if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                        push(
+                            format!("gemini:{candidate}:{part}"),
+                            Slot::Gemini { candidate, part },
+                            false,
+                            text,
+                        );
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(delta) = json.get("delta") {
+        // Anthropic content_block_delta shapes.
+        let block = json.get("index").and_then(Value::as_u64).unwrap_or(0);
+        match delta.get("type").and_then(Value::as_str) {
+            Some("text_delta") => {
+                if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                    push(
+                        format!("anthropic:{block}:text"),
+                        Slot::Anthropic { field: "text" },
+                        false,
+                        text,
+                    );
+                }
+                return out;
+            }
+            Some("thinking_delta") => {
+                if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                    push(
+                        format!("anthropic:{block}:thinking"),
+                        Slot::Anthropic { field: "thinking" },
+                        false,
+                        text,
+                    );
+                }
+                return out;
+            }
+            Some("input_json_delta") => {
+                if let Some(text) = delta.get("partial_json").and_then(Value::as_str) {
+                    push(
+                        format!("anthropic:{block}:input_json"),
+                        Slot::Anthropic {
+                            field: "partial_json",
+                        },
+                        true,
+                        text,
+                    );
+                }
+                return out;
+            }
+            _ => {}
+        }
+        // Responses: {"type":"response.*.delta","delta":"…"} — output
+        // text, reasoning summary/text, refusal, function arguments.
+        if let Some(text) = delta.as_str() {
+            let kind = json.get("type").and_then(Value::as_str).unwrap_or("");
+            let item = json
+                .get("item_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let output_index = json.get("output_index").and_then(Value::as_u64).unwrap_or(0);
+            let content_index = json
+                .get("content_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            push(
+                format!("responses:{kind}:{item}:{output_index}:{content_index}"),
+                Slot::Responses,
+                kind == "response.function_call_arguments.delta",
+                text,
+            );
+        }
+    }
+    out
+}
+
+fn set_slot_text(json: &mut Value, slot: &Slot, text: &str) {
+    let target: Option<&mut Value> = match slot {
+        Slot::OpenAi {
+            choice,
+            field,
+            call,
+        } => {
+            let row = json
+                .get_mut("choices")
+                .and_then(Value::as_array_mut)
+                .and_then(|rows| rows.get_mut(*choice));
+            match (*field, call) {
+                ("text", _) => row.and_then(|r| r.get_mut("text")),
+                ("arguments", Some(call)) => row
+                    .and_then(|r| r.get_mut("delta"))
+                    .and_then(|d| d.get_mut("tool_calls"))
+                    .and_then(Value::as_array_mut)
+                    .and_then(|calls| calls.get_mut(*call))
+                    .and_then(|entry| entry.get_mut("function"))
+                    .and_then(|f| f.get_mut("arguments")),
+                ("function_call.arguments", _) => row
+                    .and_then(|r| r.get_mut("delta"))
+                    .and_then(|d| d.get_mut("function_call"))
+                    .and_then(|f| f.get_mut("arguments")),
+                (field, _) => row
+                    .and_then(|r| r.get_mut("delta"))
+                    .and_then(|d| d.get_mut(field)),
+            }
+        }
+        Slot::Anthropic { field } => json
+            .get_mut("delta")
+            .and_then(|d| d.get_mut(*field)),
+        Slot::Responses => json.get_mut("delta"),
+        Slot::Gemini { candidate, part } => json
+            .get_mut("candidates")
+            .and_then(Value::as_array_mut)
+            .and_then(|rows| rows.get_mut(*candidate))
+            .and_then(|row| row.get_mut("content"))
+            .and_then(|content| content.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+            .and_then(|parts| parts.get_mut(*part))
+            .and_then(|entry| entry.get_mut("text")),
+    };
+    if let Some(slot) = target {
+        *slot = Value::String(text.to_string());
     }
 }
 
@@ -2297,11 +2670,124 @@ fn partial_label_suffix(text: &str, outcome: &MaskOutcome) -> usize {
     hold
 }
 
-/// Restore labels in reassembled delta text. The text is re-embedded
-/// into a JSON string by `set_delta_text` via serde, so escaping a
-/// secret containing quotes or newlines is the serializer's job.
-fn restore_sse_text(text: &str, outcome: &MaskOutcome) -> String {
-    outcome.vault.restore_text(text)
+fn taken_labels(text: &str) -> HashSet<String> {
+    label_spans(text)
+        .into_iter()
+        .map(|(start, end)| text[start..end].to_string())
+        .collect()
+}
+
+/// Mask model-emitted secrets in reassembled delta text, then
+/// restore the caller's own labels. Order matters: masking first
+/// turns a known secret into its request label (restored straight
+/// back) and a new secret into an output-only label (never
+/// restored). The text is re-embedded into a JSON string by
+/// `set_delta_text` via serde, so escaping is the serializer's job.
+fn transform_output_text(
+    text: &str,
+    outcome: &MaskOutcome,
+    out_vault: &mut Vault,
+    restore: bool,
+) -> String {
+    let masked = match &outcome.output_cfg {
+        Some(cfg) => {
+            let before = out_vault.entries.len();
+            let masked = out_vault.mask_text(text, cfg, &taken_labels(text));
+            if out_vault.entries.len() > before {
+                tracing::warn!(
+                    count = out_vault.entries.len() - before,
+                    "secret redaction: masked secret-shaped text in model output"
+                );
+            }
+            masked
+        }
+        None => text.to_string(),
+    };
+    if restore && outcome.restore {
+        outcome.vault.restore_text(&masked)
+    } else {
+        masked
+    }
+}
+
+/// Bytes at the end of pending delta text that must wait for the
+/// next delta before they can be judged: a split label, a split
+/// known secret, the trailing token run (a secret split mid-token
+/// has no whitespace boundary yet), an unterminated PEM block, a
+/// credential keyword whose value may still be arriving, or a
+/// detection that runs to the very end and may grow. Holding the
+/// last token costs one word of stream lag; emitting it could leak
+/// the first half of a split secret unmasked.
+fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usize {
+    let mut hold = partial_label_suffix(text, outcome);
+    if outcome.output_cfg.is_none() {
+        return hold;
+    }
+    // Proper prefix of a known secret.
+    for (_, secret) in &out_vault.entries {
+        let max = secret.len().saturating_sub(1).min(text.len());
+        for len in (1..=max).rev() {
+            if text.is_char_boundary(text.len() - len)
+                && secret.is_char_boundary(len)
+                && text[text.len() - len..] == secret[..len]
+            {
+                hold = hold.max(len);
+                break;
+            }
+        }
+    }
+    // Trailing token run (secret characters, no whitespace).
+    let run = text
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '/' | '=' | ':' | '@')
+        })
+        .last()
+        .map(|(at, _)| text.len() - at)
+        .unwrap_or(0);
+    hold = hold.max(run.min(8192));
+    // Unterminated PEM block.
+    if let Some(at) = text.rfind("-----BEGIN") {
+        if !text[at..].contains("-----END") {
+            hold = hold.max((text.len() - at).min(16384));
+        }
+    }
+    // Credential keyword context whose value may still be arriving
+    // (`api_key = ` in one delta, the value in the next).
+    let lower = text.to_ascii_lowercase();
+    for trigger in [
+        "password", "passwd", "pwd", "bearer", "api_key", "api-key", "apikey",
+        "access_token", "auth_token", "client_secret", "secret_key",
+    ] {
+        if let Some(at) = lower.rfind(trigger) {
+            let suffix = &lower[at..];
+            if suffix.len() <= 1024
+                && (suffix.contains(':')
+                    || suffix.contains('=')
+                    || suffix.starts_with("bearer ")
+                    || suffix.contains(" is ")
+                    || suffix.contains(" to "))
+            {
+                hold = hold.max(text.len() - at);
+            }
+        }
+    }
+    // A detection running to the end may grow with the next delta;
+    // keep its context (assignment keyword) with it.
+    if let Some(cfg) = &outcome.output_cfg {
+        for detection in detect(text, &cfg.categories) {
+            if detection.end >= text.len() {
+                let from = detection.start.saturating_sub(64);
+                let from = (0..=from)
+                    .rev()
+                    .find(|at| text.is_char_boundary(*at))
+                    .unwrap_or(0);
+                hold = hold.max((text.len() - from).min(16384));
+            }
+        }
+    }
+    hold.min(text.len())
 }
 
 fn split_sse_event(event: &str) -> (String, Option<String>) {
@@ -2322,131 +2808,28 @@ fn split_sse_event(event: &str) -> (String, Option<String>) {
     }
 }
 
-fn is_tool_args_event(json: &Value) -> bool {
-    let text = json.to_string();
-    text.contains("input_json_delta")
-        || text.contains("function_call_arguments")
-        || text.contains("\"tool_calls\"")
-}
-
-fn delta_text(json: &Value) -> Option<(DeltaKind, String)> {
-    // OpenAI chat chunk: choices[0].delta.content (single-choice only;
-    // multi-choice chunks flush through unrestored rather than risk
-    // attributing text to the wrong choice).
-    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
-        if choices.len() == 1 {
-            let delta = choices[0].get("delta");
-            if let Some(content) = delta
-                .and_then(|d| d.get("content"))
-                .and_then(Value::as_str)
-                .filter(|c| !c.is_empty())
-            {
-                return Some((DeltaKind::OpenAiContent, content.to_string()));
-            }
-            // Streaming tool arguments: labels split across argument
-            // deltas were never restored, so agents received the label
-            // instead of the secret in the tool call.
-            if let Some(args) = delta
-                .and_then(|d| d.get("tool_calls"))
-                .and_then(Value::as_array)
-                .and_then(|calls| calls.first())
-                .and_then(|call| call.pointer("/function/arguments"))
-                .and_then(Value::as_str)
-            {
-                return Some((DeltaKind::OpenAiToolArgs, args.to_string()));
-            }
-            if let Some(content) = delta
-                .and_then(|d| d.get("content"))
-                .and_then(Value::as_str)
-            {
-                return Some((DeltaKind::OpenAiContent, content.to_string()));
-            }
-        }
-        return None;
-    }
-    // Anthropic: {"type":"content_block_delta","delta":{"type":"text_delta","text":…}}
-    if let Some(delta) = json.get("delta") {
-        if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
-            if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                return Some((DeltaKind::AnthropicText, text.to_string()));
-            }
-        }
-        if delta.get("type").and_then(Value::as_str) == Some("input_json_delta") {
-            if let Some(text) = delta.get("partial_json").and_then(Value::as_str) {
-                return Some((DeltaKind::AnthropicInputJson, text.to_string()));
-            }
-        }
-        // Responses: {"type":"response.output_text.delta","delta":"…"}
-        if let Some(text) = delta.as_str() {
-            let kind = if json.get("type").and_then(Value::as_str)
-                == Some("response.function_call_arguments.delta")
-            {
-                DeltaKind::ResponsesToolArgs
-            } else {
-                DeltaKind::ResponsesDelta
-            };
-            return Some((kind, text.to_string()));
-        }
-    }
-    None
-}
-
-fn set_delta_text(json: &mut Value, kind: DeltaKind, text: &str) {
-    match kind {
-        DeltaKind::OpenAiContent => {
-            if let Some(slot) = json
-                .get_mut("choices")
-                .and_then(Value::as_array_mut)
-                .and_then(|c| c.first_mut())
-                .and_then(|c| c.get_mut("delta"))
-                .and_then(|d| d.get_mut("content"))
-            {
-                *slot = Value::String(text.to_string());
-            }
-        }
-        DeltaKind::OpenAiToolArgs => {
-            if let Some(slot) = json
-                .get_mut("choices")
-                .and_then(Value::as_array_mut)
-                .and_then(|c| c.first_mut())
-                .and_then(|c| c.get_mut("delta"))
-                .and_then(|d| d.get_mut("tool_calls"))
-                .and_then(Value::as_array_mut)
-                .and_then(|calls| calls.first_mut())
-                .and_then(|call| call.get_mut("function"))
-                .and_then(|f| f.get_mut("arguments"))
-            {
-                *slot = Value::String(text.to_string());
-            }
-        }
-        DeltaKind::AnthropicText => {
-            if let Some(slot) = json.get_mut("delta").and_then(|d| d.get_mut("text")) {
-                *slot = Value::String(text.to_string());
-            }
-        }
-        DeltaKind::AnthropicInputJson => {
-            if let Some(slot) = json
-                .get_mut("delta")
-                .and_then(|d| d.get_mut("partial_json"))
-            {
-                *slot = Value::String(text.to_string());
-            }
-        }
-        DeltaKind::ResponsesDelta | DeltaKind::ResponsesToolArgs => {
-            if let Some(slot) = json.get_mut("delta") {
-                *slot = Value::String(text.to_string());
-            }
-        }
-    }
-}
-
-fn restore_json_body(text: &str, outcome: &MaskOutcome) -> String {
+fn transform_json_body(text: &str, outcome: &MaskOutcome, out_vault: &mut Vault) -> String {
     match serde_json::from_str::<Value>(text) {
         Ok(mut value) => {
+            let before = value.clone();
+            if let Some(cfg) = &outcome.output_cfg {
+                let taken = existing_labels(&value);
+                mask_value(&mut value, cfg, out_vault, &taken);
+                if !out_vault.entries.is_empty() {
+                    exact_mask_value(&mut value, out_vault);
+                }
+            }
             restore_value(&mut value, outcome, false);
-            value.to_string()
+            // Untouched bodies keep their exact bytes (float
+            // formatting, key order) — only a real mask/restore
+            // reserializes.
+            if value == before {
+                text.to_string()
+            } else {
+                value.to_string()
+            }
         }
-        Err(_) => outcome.vault.restore_text(text),
+        Err(_) => transform_output_text(text, outcome, out_vault, true),
     }
 }
 
@@ -2458,6 +2841,125 @@ pub async fn get_config(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         return e.into();
     }
     (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document())).into_response()
+}
+
+
+/// Downgrade = weaker masking than before, in any dimension an
+/// admin key could use to disarm the operator's redaction:
+/// disabling, weaker mode (block > placeholder > vault > off;
+/// placeholder never restores, vault restores into tool calls),
+/// category off, per-key override weakening (effective compare),
+/// restore_tool_args on, label_style generic->masked (reveals
+/// secret fragments), vault TTL extension, storage change away
+/// from encrypted/lossy toward a restorable form. Tightening and
+/// no-ops stay admin-automatable.
+fn redaction_downgrade(before: &SecretRedactionConfig, after: &SecretRedactionConfig) -> bool {
+    fn mode_rank(mode: &str) -> u8 {
+        match mode {
+            "block" => 3,
+            "placeholder" => 2,
+            "vault" => 1,
+            _ => 0,
+        }
+    }
+    fn effective(cfg: &SecretRedactionConfig, key: &str) -> (bool, u8) {
+        let mut enabled = cfg.enabled;
+        let mut mode = cfg.mode.as_str();
+        if let Some(over) = cfg.overrides.get(key) {
+            if let Some(e) = over.enabled {
+                enabled = e;
+            }
+            if let Some(m) = &over.mode {
+                mode = m.as_str();
+            }
+        }
+        (enabled, if enabled { mode_rank(mode) } else { 0 })
+    }
+    if before.enabled && !after.enabled {
+        return true;
+    }
+    if before.enabled && after.enabled && mode_rank(&after.mode) < mode_rank(&before.mode) {
+        return true;
+    }
+    let cats = |c: &Categories| [c.provider_keys, c.generic, c.passwords, c.pii];
+    if cats(&before.categories)
+        .iter()
+        .zip(cats(&after.categories).iter())
+        .any(|(b, a)| *b && !*a)
+    {
+        return true;
+    }
+    let keys: std::collections::BTreeSet<&String> = before
+        .overrides
+        .keys()
+        .chain(after.overrides.keys())
+        .collect();
+    if keys.iter().any(|key| {
+        let (b_enabled, b_rank) = effective(before, key);
+        let (a_enabled, a_rank) = effective(after, key);
+        (b_enabled && !a_enabled) || a_rank < b_rank
+    }) {
+        return true;
+    }
+    if !before.restore_tool_args && after.restore_tool_args {
+        return true;
+    }
+    if before.label_style == "generic" && after.label_style == "masked" {
+        return true;
+    }
+    if after.vault_ttl_hours > before.vault_ttl_hours {
+        return true;
+    }
+    // Storage: lossy keeps nothing restorable (tightest), encrypted
+    // persists sealed, ram persists restorable in memory only.
+    fn storage_rank(storage: &str) -> u8 {
+        match storage {
+            "lossy" => 2,
+            "encrypted" => 1,
+            _ => 0,
+        }
+    }
+    storage_rank(&after.storage) < storage_rank(&before.storage)
+}
+
+
+impl SecretRedactionStore {
+    /// Merge a PUT patch onto the current document, refuse an
+    /// admin-key downgrade, and persist — all under the config
+    /// write lock, so the checked document is the replaced one.
+    #[allow(clippy::result_large_err)]
+    pub fn replace_merged_checked(
+        &self,
+        patch: &Map<String, Value>,
+        admin_credential: bool,
+    ) -> Result<SecretRedactionConfig, ApiError> {
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let current = guard.clone();
+        let mut incoming = merge_put(&current, patch)?;
+        if admin_credential && redaction_downgrade(&current, &incoming) {
+            return Err(ApiError::new(
+                403,
+                "weakening secret redaction requires an operator session or the master key",
+            ));
+        }
+        validate(&incoming)?;
+        incoming.restore_tool_args_migrated = true;
+        if incoming.storage == "encrypted" && current.storage != "encrypted" {
+            let vault = self.vault.lock().unwrap_or_else(|e| e.into_inner());
+            if !vault.is_unlocked() {
+                return Err(ApiError::new(
+                    422,
+                    vault.error.clone().unwrap_or_else(|| {
+                        "storage \"encrypted\" needs an unlocked vault: enter the vault passphrase in settings, or set a vault key in the gateway process environment and restart; the key is never stored beside the vault".into()
+                    }),
+                ));
+            }
+        }
+        incoming.counters = guard.counters.clone();
+        self.persist(&incoming)?;
+        *guard = incoming.clone();
+        Ok(incoming)
+    }
 }
 
 /// `PUT /v1/security/secret-redaction` — full replace of the editable
@@ -2481,13 +2983,15 @@ pub async fn put_config(
         )
         .into();
     }
-    // Merge onto the current document: a panel sending only what changed
-    // must not reset the rest to defaults.
-    let incoming = match merge_put(&state.secret_redaction.get(), &patch) {
-        Ok(c) => c,
-        Err(e) => return e.into(),
-    };
-    match state.secret_redaction.replace(incoming) {
+    // Merge, downgrade-check and write under one store lock:
+    // separate get-then-replace let a stale admin no-op land
+    // after an operator tightening and silently undo it.
+    let admin_credential =
+        crate::server::auth::is_admin_key_credential(&state, &headers);
+    match state
+        .secret_redaction
+        .replace_merged_checked(&patch, admin_credential)
+    {
         Ok(saved) => {
             state.audit(
                 "security.secret_redaction",
@@ -2904,6 +3408,8 @@ mod tests {
             vault,
             restore: true,
             restore_tool_args: false,
+            output_cfg: None,
+            request_masked: true,
         };
         restore_value(&mut response, &outcome, false);
         let message = &response["choices"][0]["message"];
@@ -2936,6 +3442,8 @@ mod tests {
             vault,
             restore: true,
             restore_tool_args: cfg().restore_tool_args,
+            output_cfg: None,
+            request_masked: true,
         };
         restore_value(&mut response, &outcome, false);
         let args = response["choices"][0]["message"]["tool_calls"][0]["function"]
@@ -3556,10 +4064,235 @@ mod tests {
         assert!(!text.contains("shhh-secret-value-99"), "{text}");
         assert!(vault.count() >= 3);
         // Restore puts the structured values back.
-        let outcome = MaskOutcome { vault, restore: true, restore_tool_args: true };
+        let outcome = MaskOutcome { vault, restore: true, restore_tool_args: true, output_cfg: None, request_masked: true };
         let mut restored = body.clone();
         restore_value(&mut restored, &outcome, false);
         assert_eq!(restored["metadata"]["password"], "correcthorsebatterystaple");
     }
 
+}
+
+#[cfg(test)]
+mod output_redaction_tests {
+    use super::*;
+
+    fn cfg() -> SecretRedactionConfig {
+        SecretRedactionConfig {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn outcome(vault: Vault, restore_tool_args: bool) -> MaskOutcome {
+        MaskOutcome {
+            vault,
+            restore: true,
+            restore_tool_args,
+            output_cfg: Some(cfg()),
+            request_masked: false,
+        }
+    }
+
+    async fn body_text(resp: Response) -> String {
+        use futures::StreamExt;
+        let mut stream = resp.into_body().into_data_stream();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn model_emitted_secret_masked_own_secret_restored_non_stream() {
+        // Caller's own secret was masked in the request under a label;
+        // the model echoes the label AND leaks a different live key.
+        let vault = Vault {
+            entries: vec![(
+                "[SECRET:openai:1]".into(),
+                "sk-proj-ownsecretvalue1234567890".into(),
+            )],
+            ..Default::default()
+        };
+        let payload = json!({
+            "choices": [{ "message": { "content":
+                "yours is [SECRET:openai:1]; also found sk-ant-api03-leakedvalue1234567890abcdef" } }]
+        })
+        .to_string();
+        let resp = Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(vault, true))).await;
+        assert!(text.contains("sk-proj-ownsecretvalue"), "own secret restored: {text}");
+        assert!(!text.contains("leakedvalue"), "model secret masked: {text}");
+        assert!(text.contains("[SECRET:anthropic:"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn clean_request_still_masks_model_output() {
+        let payload = json!({
+            "choices": [{ "message": { "content":
+                "the key is sk-proj-modelleaked1234567890abcdef" } }]
+        })
+        .to_string();
+        let resp = Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("modelleaked"), "{text}");
+        assert!(text.contains("[SECRET:openai:"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn stream_split_secret_is_masked() {
+        // Secret split across deltas, and an assignment whose value
+        // arrives in a later delta than its keyword.
+        let events = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"leaked sk-proj-split\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"secretvalue1234567890 done. api_key = \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"tok-router-9f8e7d6c5b4a3210\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]
+        .concat();
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("splitsecretvalue"), "{text}");
+        assert!(!text.contains("tok-router-9f8e"), "{text}");
+        assert!(text.contains("[SECRET:"), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn stream_split_label_still_restores_and_tool_args_mask() {
+        let vault = Vault {
+            entries: vec![(
+                "[SECRET:openai:1]".into(),
+                "sk-proj-ownsecretvalue1234567890".into(),
+            )],
+            ..Default::default()
+        };
+        let events = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"yours [SECRET:open\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ai:1] ok \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"k\\\":\\\"sk-proj-toolleaked1234567890ab\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]
+        .concat();
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        // Tool-arg restore OFF: labels stay, but a new secret in tool
+        // arguments must still be masked.
+        let text = body_text(restore_response(resp, outcome(vault, false))).await;
+        assert!(text.contains("sk-proj-ownsecretvalue"), "label restored: {text}");
+        assert!(!text.contains("toolleaked"), "tool-arg secret masked: {text}");
+    }
+
+    #[test]
+    fn block_mode_passes_clean_requests_and_refuses_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let mut config = cfg();
+        config.mode = "block".into();
+        state.secret_redaction.replace(config).unwrap();
+        let headers = HeaderMap::new();
+        let mut clean = json!({"messages": [{"role": "user", "content": "hello there"}]});
+        assert!(
+            mask_request(&state, &headers, &mut clean, false).is_ok(),
+            "clean request must not be refused in block mode"
+        );
+        let secret = format!("{}-{}-{}", "sk-ant", "api03", "blockmodeleakvalue1234567890");
+        let mut dirty = json!({"messages": [{"role": "user",
+            "content": format!("key {secret}")}]});
+        let err = match mask_request(&state, &headers, &mut dirty, false) {
+            Ok(_) => panic!("detected secret must be refused in block mode"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status, 400);
+        assert!(!err.message.contains("blockmodeleakvalue"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn stream_sibling_fields_and_second_tool_call_mask() {
+        // Content + reasoning_content + two tool calls in one event,
+        // secrets split across events in the sibling fields.
+        let prefix = ["sk-ant", "api03"].join("-");
+        let first = json!({"choices": [{"delta": {
+            "content": "hi ",
+            "reasoning_content": format!("think {prefix}-reason"),
+            "tool_calls": [
+                {"index": 0, "function": {"arguments": "{\"a\":1}"}},
+                {"index": 1, "function": {"arguments":
+                    format!("{{\"k\":\"{prefix}-secondtool")}}
+            ]
+        }}]});
+        let second = json!({"choices": [{"delta": {
+            "content": "there",
+            "reasoning_content": "leakvalue1234567890 done",
+            "tool_calls": [
+                {"index": 1, "function": {"arguments": "leakvalue1234567890\"}"}}
+            ]
+        }}]});
+        let events = format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n");
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("reasonleakvalue"), "{text}");
+        assert!(!text.contains("secondtoolleakvalue"), "{text}");
+        assert!(text.contains("hi"), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn stream_thinking_and_responses_reasoning_mask() {
+        let prefix = ["sk-ant", "api03"].join("-");
+        let first = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta",
+                      "thinking": format!("plan {prefix}-thinking")}});
+        let second = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta",
+                      "thinking": "leakvalue1234567890 ok"}});
+        let third = json!({"type": "response.reasoning_summary_text.delta",
+            "item_id": "r1", "output_index": 0, "content_index": 0,
+            "delta": format!("sum {prefix}-summaryleakvalue1234567890 done")});
+        let events = format!(
+            "event: content_block_delta\ndata: {first}\n\n\
+             event: content_block_delta\ndata: {second}\n\n\
+             data: {third}\n\n"
+        );
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("thinkingleakvalue"), "{text}");
+        assert!(!text.contains("summaryleakvalue"), "{text}");
+    }
+
+    #[test]
+    fn holdback_keeps_split_token_and_keyword_context() {
+        let outcome = outcome(Vault::default(), true);
+        let out_vault = Vault::default();
+        // Trailing token held whole.
+        assert_eq!(
+            output_holdback("hello sk-proj-abc", &outcome, &out_vault),
+            "sk-proj-abc".len()
+        );
+        // Keyword + separator held so the value delta keeps context.
+        let text = "set api_key = ";
+        assert_eq!(output_holdback(text, &outcome, &out_vault), "api_key = ".len());
+        // Ordinary prose: only the last word waits.
+        assert_eq!(
+            output_holdback("the answer is forty", &outcome, &out_vault),
+            "forty".len()
+        );
+    }
 }

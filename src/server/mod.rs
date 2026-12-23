@@ -29,6 +29,7 @@ pub mod health;
 pub mod mcp;
 pub mod messages;
 pub mod oauth_admin;
+pub mod permissions;
 pub mod misc;
 pub mod models;
 pub mod settings;
@@ -291,13 +292,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))
         .layer(cors)
+        // Host/CSRF is OUTER relative to inference auth: the Host
+        // allowlist and cookie stripping must run before any
+        // credential is judged, and the inference 401 must pass back
+        // through the guard that stamps security headers (it used to
+        // bypass them entirely).
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            host_and_csrf_guard,
+            central_permission_gate,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            inference_auth_guard,
+            host_and_csrf_guard,
         ))
         .layer(axum::middleware::from_fn(request_id))
         .with_state(state)
@@ -537,48 +543,63 @@ fn cors_origin_granted(
 /// body cap (and gzip-decode it) before being refused. Handlers keep
 /// their own `auth::require` (same verdict); this only moves the
 /// refusal earlier for body-carrying inference routes.
-async fn inference_auth_guard(
+/// Central permission gate (see `permissions`): every action is
+/// declared in one table with who may call it and what effects it
+/// can have; undeclared API actions are denied by default. Dynamic
+/// effect gates (internal-touching routing, spend widening, secret
+/// downgrade) remain in handlers, declared in the table.
+async fn central_permission_gate(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let path = req.uri().path();
-    let inference = req.method() == axum::http::Method::POST
-        && matches!(
-            path,
-            "/v1/chat/completions"
-                | "/v1/completions"
-                | "/v1/messages"
-                | "/v1/messages/count_tokens"
-                | "/v1/responses"
-                | "/v1/embeddings"
-                | "/v1/rerank"
-                | "/v1/moderations"
-                | "/v1/search"
-                | "/v1/files"
-                | "/v1/batches"
-                | "/v1/uploads"
-        )
-        || (req.method() == axum::http::Method::POST
-            && (path.starts_with("/v1/images/")
-                || path.starts_with("/v1/videos")
-                || path.starts_with("/v1/music/")
-                || path.starts_with("/v1/audio/")
-                || path.starts_with("/v1/uploads/")
-                || path == "/v1/speech-to-text"
-                || path == "/v1/text-to-speech"
-                || path == "/v1/ocr"
-                || path.ends_with("/cancel")));
-    if inference {
-        if let Err(e) = auth::require(&state, req.headers()) {
-            // Same envelope rule as the handlers: an Anthropic-funnel
-            // auth refusal must not arrive in OpenAI shape just
-            // because the guard runs before the handler.
-            return e.into_response_for(crate::format::detect_format_from_endpoint(path));
-        }
+    let path = req.uri().path().to_string();
+    if let Err(e) = permissions::enforce(&state, req.method(), &path, req.headers()) {
+        // Same envelope rule as the handlers: an Anthropic-funnel
+        // auth refusal must not arrive in OpenAI shape just because
+        // the gate runs before the handler.
+        return e.into_response_for(crate::format::detect_format_from_endpoint(&path));
     }
     next.run(req).await
+}
+
+/// Stamp the security headers (and `Cache-Control: no-store` for
+/// credentialed management reads) on a response. Applied to guard
+/// early-returns too: a 400/403 from the guard itself previously
+/// carried none of them.
+fn finalize_guard_response(
+    mut resp: axum::response::Response,
+    method: &axum::http::Method,
+    path: &str,
+    credentialed: bool,
+) -> axum::response::Response {
+    let h = resp.headers_mut();
+    h.entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    h.entry(axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    h.entry(axum::http::header::REFERRER_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
+    h.entry(axum::http::header::CONTENT_SECURITY_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ));
+    // Authenticated management reads (settings, keys, logs, quotas…)
+    // must never sit in a browser/proxy cache: a shared machine or a
+    // later logout would otherwise keep serving them. Override, not
+    // or_insert: a handler's weaker private/max-age value (the
+    // dashboard cached_json shape) must not defeat this.
+    if credentialed
+        && matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && (path.starts_with("/v1/") || path == "/mcp")
+    {
+        h.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
 }
 
 async fn host_and_csrf_guard(
@@ -587,6 +608,26 @@ async fn host_and_csrf_guard(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let credentialed = has_explicit_credential(req.headers())
+        || req
+            .headers()
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("omniroute_session="));
+    let finish = |resp: axum::response::Response| {
+        finalize_guard_response(resp, &method, &path, credentialed)
+    };
+    // Duplicated Host/Origin are ambiguous (first-value wins in
+    // `get`, a proxy may judge the other): refuse, don't guess.
+    if req.headers().get_all(axum::http::header::HOST).iter().count() > 1
+        || req.headers().get_all(axum::http::header::ORIGIN).iter().count() > 1
+    {
+        return finish(
+            crate::errors::ApiError::new(400, "duplicate Host or Origin header").into_response(),
+        );
+    }
     let headers = req.headers();
     let host_raw = headers
         .get(axum::http::header::HOST)
@@ -603,19 +644,23 @@ async fn host_and_csrf_guard(
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
     );
     if host_raw.is_none()
-        && (mutating_req || req.uri().path().starts_with("/v1/auth/"))
+        && (mutating_req || credentialed || req.uri().path().starts_with("/v1/auth/"))
     {
-        // Missing Host must not skip the guard on login/mutations.
-        return crate::errors::ApiError::new(400, "missing Host header").into_response();
+        // Missing Host must not skip the allowlist on login,
+        // mutations, or any credentialed request (a cookie/Bearer
+        // GET without Host previously sailed past the guard).
+        return finish(crate::errors::ApiError::new(400, "missing Host header").into_response());
     }
     if let Some(host) = host.as_deref() {
         if !host_allowed(&state, host, host_raw.as_deref()) {
             tracing::warn!(host = %crate::sanitize_log_field(host), "rejected request with non-allowlisted Host header");
-            return crate::errors::ApiError::new(
-                403,
-                "host not allowed: set OMNIROUTE_ALLOWED_HOSTS to accept this hostname",
-            )
-            .into_response();
+            return finish(
+                crate::errors::ApiError::new(
+                    403,
+                    "host not allowed: set OMNIROUTE_ALLOWED_HOSTS to accept this hostname",
+                )
+                .into_response(),
+            );
         }
     }
     let mutating = mutating_req;
@@ -640,11 +685,13 @@ async fn host_and_csrf_guard(
             None => {
                 if sec_fetch_cross_site {
                     tracing::warn!("rejected cross-site state-changing request without Origin (Sec-Fetch-Site)");
-                    return crate::errors::ApiError::new(
-                        403,
-                        "cross-site state-changing request refused (Sec-Fetch-Site: cross-site without Origin)",
-                    )
-                    .into_response();
+                    return finish(
+                        crate::errors::ApiError::new(
+                            403,
+                            "cross-site state-changing request refused (Sec-Fetch-Site: cross-site without Origin)",
+                        )
+                        .into_response(),
+                    );
                 }
             }
             Some(origin) => {
@@ -705,11 +752,13 @@ async fn host_and_csrf_guard(
                 };
                 if !allowed {
                     tracing::warn!(origin, "rejected cross-origin state-changing request (CSRF guard)");
-                    return crate::errors::ApiError::new(
-                        403,
-                        "cross-origin state-changing request refused: if this origin is your client, allow it via OMNIROUTE_CORS_ALLOWED_ORIGINS or dashboard Settings (Security)",
-                    )
-                    .into_response();
+                    return finish(
+                        crate::errors::ApiError::new(
+                            403,
+                            "cross-origin state-changing request refused: if this origin is your client, allow it via OMNIROUTE_CORS_ALLOWED_ORIGINS or dashboard Settings (Security)",
+                        )
+                        .into_response(),
+                    );
                 }
                 if !same_origin && trust == OriginTrust::LocalDev {
                     // The explicit credential is judged alone: strip
@@ -730,21 +779,10 @@ async fn host_and_csrf_guard(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| crate::normalize_ip(info.0.ip()).to_string())
         .unwrap_or_default();
-    let mut resp = crate::state::AUDIT_ACTOR
+    let resp = crate::state::AUDIT_ACTOR
         .scope((actor, ip), next.run(req))
         .await;
-    let h = resp.headers_mut();
-    h.entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
-        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
-    h.entry(axum::http::header::X_FRAME_OPTIONS)
-        .or_insert(axum::http::HeaderValue::from_static("DENY"));
-    h.entry(axum::http::header::REFERRER_POLICY)
-        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
-    h.entry(axum::http::header::CONTENT_SECURITY_POLICY)
-        .or_insert(axum::http::HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-        ));
-    resp
+    finish(resp)
 }
 
 /// `example.com:20129` / `[::1]:20129` → bare lowercase host.
@@ -890,9 +928,11 @@ mod guard_tests {
     #[test]
     fn cors_grant_mirrors_csrf_lanes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::config::Config::default();
-        config.data_dir = dir.path().to_path_buf();
-        config.cors_allowed_origins = vec!["https://app.example.com".into()];
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            cors_allowed_origins: vec!["https://app.example.com".into()],
+            ..Default::default()
+        };
         let state = Arc::new(AppState::build(config));
         let headers = |pairs: &[(&str, &str)]| {
             let mut headers = axum::http::HeaderMap::new();
@@ -940,11 +980,133 @@ mod guard_tests {
     #[test]
     fn host_allowlist_mapped_private_only_on_lan_bind() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::config::Config::default();
-        config.data_dir = dir.path().to_path_buf();
-        config.host = "::".into();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            host: "::".into(),
+            ..Default::default()
+        };
         let state = Arc::new(AppState::build(config));
         assert!(host_allowed(&state, "::ffff:192.168.1.20", Some("[::ffff:192.168.1.20]:20129")));
         assert!(host_allowed(&state, "127.0.0.2", Some("127.0.0.2:20129")));
+    }
+}
+
+#[cfg(test)]
+mod guard_response_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    fn app() -> (tempfile::TempDir, Router, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::build(config));
+        let token = state.auth.login("CHANGEME").unwrap();
+        (dir, build_router(state), token)
+    }
+
+    fn assert_security_headers(resp: &axum::response::Response) {
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(resp.headers()["x-frame-options"], "DENY");
+        assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
+        assert!(resp.headers().contains_key("content-security-policy"));
+    }
+
+    #[tokio::test]
+    async fn inference_401_carries_security_headers() {
+        let (_dir, app, _token) = app();
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        assert_security_headers(&resp);
+    }
+
+    #[tokio::test]
+    async fn credentialed_management_get_is_no_store() {
+        let (_dir, app, token) = app();
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/auth/me")
+                    .header("host", "127.0.0.1")
+                    .header("cookie", format!("omniroute_session={token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_security_headers(&resp);
+        // Uncredentialed read: no forced no-store.
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/auth/me")
+                    .header("host", "127.0.0.1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!resp.headers().contains_key("cache-control"));
+    }
+
+    #[test]
+    fn credentialed_get_overrides_weaker_cache_control() {
+        // cached_json's private/max-age must not defeat no-store.
+        let resp = axum::response::Response::builder()
+            .header("cache-control", "private, max-age=5")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = finalize_guard_response(resp, &axum::http::Method::GET, "/v1/history", true);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+    }
+
+    #[tokio::test]
+    async fn host_allowlist_applies_with_cookie_and_missing_host() {
+        let (_dir, app, token) = app();
+        let cookie = format!("omniroute_session={token}");
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/auth/me")
+                    .header("host", "evil.example")
+                    .header("cookie", &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        assert_security_headers(&resp);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        // No Host at all + cookie: must not skip the allowlist.
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/auth/me")
+                    .header("cookie", &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert_security_headers(&resp);
     }
 }

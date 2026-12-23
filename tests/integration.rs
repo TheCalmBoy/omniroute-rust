@@ -2501,7 +2501,8 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         model_catalog_ttl_hours: 24,
         model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
         free_catalog_sync_url: omniroute_rust::free_catalog_sync::MNFST_DATA_URL.to_string(),
-        opencode_free_enabled: None,
+        // Integration fixtures exercise the lane against mocks: opt in.
+        opencode_free_enabled: Some(true),
         opencode_free_auto_update: false,
         opencode_free_ttl_seconds: omniroute_rust::opencode_free::DEFAULT_REFRESH_SECONDS,
         opencode_free_url: omniroute_rust::opencode_free::ZEN_BASE_URL.to_string(),
@@ -2888,12 +2889,13 @@ async fn health_endpoints_and_404_and_401() {
     assert_eq!(h["service"], "omniroute-rust");
     assert_eq!(h["instance_id"], instance_id);
 
-    // 404 JSON shape (never HTML)
+    // Undeclared API action: central permission gate default-denies
+    // (403, JSON shape, never HTML). Known path + wrong method stays
+    // the router's 405 (see error_envelope test).
     let r = client.get(format!("{gw}/v1/nope")).send().await.unwrap();
-    assert_eq!(r.status(), 404);
+    assert_eq!(r.status(), 403);
     let e = r.json::<Value>().await.unwrap();
-    assert_eq!(e["error"]["type"], "not_found");
-    assert_eq!(e["error"]["code"], "unknown_route");
+    assert!(e["error"]["message"].as_str().unwrap().contains("undeclared action"), "{e}");
 
     // 401 without / with wrong key
     let r = client

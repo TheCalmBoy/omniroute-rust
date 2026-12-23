@@ -1,5 +1,6 @@
-//! Per-provider rate limiting (parity: DEFAULT_API_LIMITS 60 RPM /
-//! 350ms min interval / 6 concurrent in `open-sse/config/constants.ts`).
+//! Per-provider rate limiting (DEFAULT_API_LIMITS shape: 60 RPM / 6
+//! concurrent; min interval defaults to 200ms by Pedro's 2026-12-22
+//! call, not upstream's 350ms — see `config::DEFAULT_RATE_MIN_INTERVAL_MS`).
 
 use dashmap::DashMap;
 use std::collections::VecDeque;
@@ -237,9 +238,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pacing_default_is_200ms() {
+        // Pedro's call 2026-12-22: 350ms -> 200ms. Every default
+        // surface (config, settings, egress, circuit constant)
+        // reads this one constant.
+        assert_eq!(crate::config::DEFAULT_RATE_MIN_INTERVAL_MS, 200);
+        assert_eq!(RateLimiter::new().min_interval(), Duration::from_millis(200));
+    }
+
+    #[test]
     fn allows_under_rpm() {
         let rl = RateLimiter::new();
-        // min-interval 350ms means at most 2 quick hits are rejected after 1
+        // The default min interval rejects an immediate second hit.
         assert!(rl.allow("fast"));
         assert!(!rl.allow("fast"));
     }

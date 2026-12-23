@@ -1222,6 +1222,15 @@ pub async fn model_catalog_refresh(State(state): State<Arc<AppState>>, headers: 
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    if crate::server::providers_admin::url_host_is_internal(&state.config.model_catalog_url) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "refreshing the model catalog from an internal configured URL",
+        ) {
+            return e.into();
+        }
+    }
     let client = crate::model_catalog::client_for(&state.config.model_catalog_url);
     match crate::model_catalog::refresh(&client, &state.config.model_catalog_url, &state.config.data_dir).await {
         Ok((rows, fetched_at)) => {
@@ -1529,10 +1538,21 @@ pub async fn opencode_free_refresh(State(state): State<Arc<AppState>>, headers: 
         )
             .into_response();
     }
-    let client = crate::upstream::executor::explicit_egress_client();
     let base = state
         .base_url_for(&state.registry, "opencode")
         .unwrap_or_else(|| state.config.opencode_free_url.clone());
+    if crate::server::providers_admin::url_host_is_internal(&base)
+        || crate::server::admin::free_lane_dial_is_internal(&state, "opencode")
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "refreshing the free lane through an internal configured dial",
+        ) {
+            return e.into();
+        }
+    }
+    let client = crate::upstream::executor::explicit_egress_client();
     match crate::opencode_free::refresh(&client, &base).await {
         Ok(count) => {
             let _ = crate::opencode_free::save_disk(&state.config.data_dir);
@@ -1589,7 +1609,12 @@ pub async fn opencode_usage_refresh(State(state): State<Arc<AppState>>, headers:
         return e.into();
     }
     let client = crate::upstream::executor::explicit_egress_client();
-    let updated = crate::opencode_quota::refresh_all_credentials(&state, &client).await;
+    let updated = crate::opencode_quota::refresh_all_credentials_for_principal(
+        &state,
+        &client,
+        crate::server::auth::is_admin_key_credential(&state, &headers),
+    )
+    .await;
     state.audit(
         "opencode_usage.refresh",
         format!("credentials refreshed: {updated}"),
@@ -2321,6 +2346,15 @@ pub async fn compression_config_update(
             .into_response();
     }
 
+    // Settings write lock first, then the config lock, held
+    // through persist and the settings mirror: compare, gate,
+    // persist and mirror are one atomic section, so a stale
+    // admin no-op cannot land after an operator edit (or an
+    // operator unfreeze) and undo/re-freeze it. Settings PATCH
+    // takes the same order (settings lock, then config read in
+    // seeding), so this cannot deadlock against it.
+    let _settings_guard = crate::server::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
     let applied;
     let previous;
     if let Ok(mut c) = state.compression_config.write() {
@@ -2437,6 +2471,39 @@ pub async fn compression_config_update(
             c.lrc_dump_max_files = v;
         }
         applied = c.clone();
+        // Gateway-wide compression (incl. dump dir writing
+        // originals to an arbitrary path) is operator/master to
+        // change; an admin key may only round-trip it unchanged.
+        if crate::server::auth::is_admin_key_credential(&state, &headers) {
+            if serde_json::to_value(&applied).ok()
+                != serde_json::to_value(&previous).ok()
+            {
+                *c = previous.clone();
+                return crate::errors::ApiError::new(
+                    403,
+                    "changing gateway-wide compression settings requires an operator session or the master key",
+                )
+                .into();
+            }
+            // Freeze-by-no-op: the mirror below marks the
+            // compression/prompt-cache groups live. An unchanged
+            // admin round-trip must not convert boot-config
+            // control of inert groups into stored control.
+            let doc = crate::server::settings_store::SettingsStore::new(
+                &state.config.data_dir,
+            )
+            .load();
+            if !doc.group_live("compression_defaults")
+                || !doc.group_live("prompt_cache")
+            {
+                *c = previous.clone();
+                return crate::errors::ApiError::new(
+                    403,
+                    "freezing compression settings that were under boot-config control requires an operator session or the master key",
+                )
+                .into();
+            }
+        }
     } else {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -2466,9 +2533,9 @@ pub async fn compression_config_update(
     // Keep settings.json compression_defaults in step: a later settings
     // save applies that group live, and must not revert this edit.
     {
-        // Same write lock as settings PATCH/POST: this read-modify-write
-        // must not clobber (or be clobbered by) a concurrent settings edit.
-        let _guard = crate::server::settings_store::write_lock().await;
+        // The settings write lock is already held (taken before
+        // the config lock above): this read-modify-write cannot
+        // clobber, or be clobbered by, a concurrent settings edit.
         let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
         let mut doc = store.load();
         // Pre-seed snapshot: seeding replaces every inert group for

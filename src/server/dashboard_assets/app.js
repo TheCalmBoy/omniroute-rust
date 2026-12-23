@@ -744,7 +744,7 @@ function buildSidebar(filter) {
       btn.addEventListener('click', () => {
         if (isExp) expanded.delete(si); else expanded.add(si);
         saveExpanded();
-        buildSidebar($('nav-search').value);
+        buildSidebar(($('nav-search') || {}).value || '');
       });
       nav.appendChild(btn);
     }
@@ -3132,7 +3132,7 @@ PAGES.storage = {
     <section class="ui-card st-card" aria-labelledby="st2-snapshots-h">
       <div class="ui-card-head"><h2 id="st2-snapshots-h">${esc(sw('snapshots', 'Saved snapshots'))}</h2></div>
       <div class="ui-card-body">
-        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are full backups — secrets and history included — kept on this gateway alongside the documents, so restoring one can recover credentials. Treat a downloaded snapshot like a secrets file.'))}</p>
+        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are kept on this gateway. A full-mode snapshot carries secrets as stored, so restoring one can recover credentials; a redacted one carries placeholders instead. This list does not report whether history is inside a snapshot — preview one to see what it would write. Treat a downloaded full snapshot like a secrets file.'))}</p>
         <div id="st2-snap-list"></div>
         <p class="muted small st-note st-keep">${esc(sw('snapshotKeepNote', 'Older snapshots are deleted past the keep limit.'))}</p>
       </div>
@@ -3231,8 +3231,43 @@ PAGES.storage = {
     // {ok, restart_required, report:{written[], skipped_absent[], unchanged[]}};
     // a dry run returns {dry_run, would_restore|mode, format_version?,
     // created_at_ms, documents} (upload) or {dry_run, id, mode, ...} (saved).
-    // Render whichever arrived — never invent fields the payload lacks.
+    // Either may also carry complete/history_included/omissions/warnings/
+    // pre_restore_snapshot_id (top level or inside report). Render
+    // whichever arrived — never invent fields the payload lacks.
     const docNames = (v) => arr(v).map((x) => String(x)).filter(Boolean);
+    // Completeness truth, when the gateway sends it: complete /
+    // history_included / omissions / warnings / pre_restore_snapshot_id
+    // may ride on inspect, preview, restore, export or snapshot-create
+    // payloads, and are shown verbatim-in-substance when present. Absent
+    // fields stay absent — mode alone never proves completeness or
+    // history (the snapshot list carries only mode/redacted/documents),
+    // so nothing here invents them.
+    const namedFacts = (v) => arr(v).map((x) => {
+      if (typeof x === 'string') return x;
+      const o = obj(x);
+      return [o.name || o.document || o.item || o.kind || o.message, o.reason]
+        .filter(Boolean).join(' \u2014 ');
+    }).filter(Boolean);
+    const backupTruth = (src) => {
+      const o = obj(src);
+      const facts = [];
+      if (o.complete === true) facts.push('complete');
+      else if (o.complete === false) facts.push('incomplete');
+      if (o.history_included === true) facts.push('history included');
+      else if (o.history_included === false) facts.push('history not included');
+      const omissions = namedFacts(o.omissions);
+      if (omissions.length) facts.push('omitted: ' + omissions.join(', '));
+      const warnings = namedFacts(o.warnings);
+      if (warnings.length) facts.push('warnings: ' + warnings.join('; '));
+      if (o.pre_restore_snapshot_id) {
+        facts.push('pre-restore snapshot ' + o.pre_restore_snapshot_id + ' (restore it to undo)');
+      }
+      return facts;
+    };
+    const backupTruthHTML = (src) => {
+      const facts = backupTruth(src);
+      return facts.length ? `<p class="small st-note">${esc(facts.join(' \u00b7 '))}</p>` : '';
+    };
     const reportSummary = (j) => {
       const rep = obj(obj(j).report);
       return `${docNames(rep.written).length} written · ${docNames(rep.skipped_absent).length} skipped (absent) · ${docNames(rep.unchanged).length} unchanged`;
@@ -3249,6 +3284,7 @@ PAGES.storage = {
           o.format_version != null ? `format v${o.format_version}` : '',
           o.created_at_ms ? `${sw('when', 'when')}: ${fmtWhen(o.created_at_ms)}` : '',
           o.documents != null ? `${o.documents} ${cw('items', 'items')}` : '',
+          ...backupTruth(o),
         ].filter(Boolean);
         const wouldWrite = docNames(o.would_write);
         rows = `<p class="muted small st-note">${esc(sw('dryRunNote', 'Preview only \u2014 nothing was written.'))}</p>`
@@ -3264,6 +3300,7 @@ PAGES.storage = {
         rows = group(sw('restoreWritten', 'written'), docNames(rep.written))
           + group(sw('restoreSkippedAbsent', 'skipped (absent in backup)'), docNames(rep.skipped_absent))
           + group(sw('restoreUnchanged', 'unchanged'), docNames(rep.unchanged))
+          + backupTruthHTML({ ...rep, ...o })
           + (o.restart_required ? `<p class="muted small st-note">${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</p>` : '');
       }
       box.innerHTML = `<section class="ui-card st-card" aria-label="${esc(title)}">
@@ -3285,10 +3322,11 @@ PAGES.storage = {
         const rows = snaps.map((s) => {
           const when = fmtWhen(s.created_at_ms);
           const label = s.id || when;
+          const truth = backupTruth(s);
           return `
-          <tr data-snap="${esc(s.id)}" data-label="${esc(label)}" data-mode="${esc(s.mode)}" data-redacted="${s.redacted ? '1' : '0'}">
+          <tr data-snap="${esc(s.id)}" data-label="${esc(label)}" data-mode="${esc(s.mode)}" data-redacted="${s.redacted ? '1' : '0'}" data-history="${s.history_included === true ? '1' : s.history_included === false ? '0' : ''}">
             <th scope="row"><b>${esc(when)}</b></th>
-            <td>${window.ui && window.ui.badge ? window.ui.badge(s.mode, s.mode === 'redacted' ? 'warn' : '') : `<span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span>`}</td>
+            <td>${window.ui && window.ui.badge ? window.ui.badge(s.mode, s.mode === 'redacted' ? 'warn' : '') : `<span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span>`}${truth.length ? `<div class="muted small">${esc(truth.join(' \u00b7 '))}</div>` : ''}</td>
             <td class="num">${esc(s.documents)} items</td>
             <td class="num">${esc(fmtBytes(s.bytes))}</td>
             <td><span class="muted small">${esc(s.app_version)}</span></td>
@@ -3329,13 +3367,16 @@ PAGES.storage = {
                   msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" to restore a redacted file'));
                   return;
                 }
+                const historyClaim = tr.dataset.history === '1' ? ', history included'
+                  : tr.dataset.history === '0' ? ', history not included'
+                  : ', whether history is inside is not reported in this list';
                 if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'),
-                  `Restore snapshot ${tr.dataset.label || id} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholder secrets are disabled/cleared, password locked until reset' : ', secrets and history included'})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
+                  `Restore snapshot ${tr.dataset.label || id} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholder secrets are disabled/cleared, password locked until reset' : ', full mode: secrets as stored'}${historyClaim})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
                   sw('restore', 'Restore')))) return;
                 b.disabled = true;
                 if (act === 'download') {
                   if (tr.dataset.redacted !== '1' && !(await confirmAction(sw('download', 'Download'),
-                    `Snapshot ${tr.dataset.label || id} contains live secrets and history. Download it only to a place you trust.`,
+                    `Snapshot ${tr.dataset.label || id} is full mode, so it contains live secrets as stored${tr.dataset.history === '1' ? ' and history' : tr.dataset.history === '0' ? '; history is not included' : '; whether history is inside is not reported in this list'}. Download it only to a place you trust.`,
                     sw('download', 'Download')))) return;
                   const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id)
                     + (tr.dataset.redacted === '1' ? '?redacted=1' : '?full=1'), { headers: authHeader() });
@@ -3488,10 +3529,16 @@ PAGES.storage = {
           : 'omniroute-backup-selected.json';
         a.click();
         URL.revokeObjectURL(a.href);
+        const truth = backupTruth(backup);
         if (missing.length) {
-          msg('err', `Export downloaded, but ${missing.length} selected item${missing.length === 1 ? ' is' : 's are'} not on the gateway yet and not in the file: ${missing.join(', ')}`);
+          msg('err', `Export downloaded, but ${missing.length} selected item${missing.length === 1 ? ' is' : 's are'} not on the gateway yet and not in the file: ${missing.join(', ')}`
+            + (truth.length ? ' \u00b7 ' + truth.join(' \u00b7 ') : ''));
+        } else if (backup.complete === false) {
+          msg('err', 'Export downloaded, but the gateway reports it incomplete'
+            + (truth.length ? ' \u2014 ' + truth.join(' \u00b7 ') : ''));
         } else {
-          msg('ok', sw('exportDownloaded', 'export downloaded'));
+          msg('ok', sw('exportDownloaded', 'export downloaded')
+            + (truth.length ? ' \u2014 ' + truth.join(' \u00b7 ') : ''));
         }
       } catch (err) {
         msg('err', String(err.message || err));
@@ -3572,6 +3619,7 @@ PAGES.storage = {
           <div class="small muted st-summary-mode">
             ${esc(sw('importSummaryMode', 'mode'))}: <span class="ui-chip${j.mode === 'redacted' ? ' warn' : ''}">${esc(j.mode)}</span>${j.mode === 'redacted' ? ' — secret-bearing documents carry masked placeholders; untick them or allow redacted restores in Maintenance' : ''}
           </div>
+          ${backupTruthHTML(j)}
           <fieldset class="st-export-group">
             <legend>What to restore — untick a document to leave it untouched</legend>
             ${docs.map((d) => d.present
@@ -4085,9 +4133,10 @@ PAGES.storage = {
     });
 
     // A snapshot is a recovery point kept on the gateway itself
-    // (0600, beside the documents it copies), so it is a full
-    // backup including history — a redacted snapshot could not
-    // restore credentials and its restore would write placeholders.
+    // (0600, beside the documents it copies), so it is requested full
+    // (?full=1): a redacted snapshot could not restore credentials and
+    // its restore would write placeholders. Completeness/history are
+    // only claimed when the response fields prove them (backupTruth).
     // Downloads are the redacted-by-default path, not snapshots.
     $('st2-snap-create').addEventListener('click', async () => {
       const btn = $('st2-snap-create');
@@ -4100,8 +4149,10 @@ PAGES.storage = {
           snap.bytes != null ? fmtBytes(snap.bytes) : '',
           snap.app_version ? 'app ' + snap.app_version : '',
           snap.created_at_ms ? fmtWhen(snap.created_at_ms) : '',
+          ...backupTruth(snap),
         ].filter(Boolean);
-        msg('ok', sw('snapshotCreated', 'snapshot created') + (facts.length ? ' — ' + facts.join(' · ') : ''));
+        msg(snap.complete === false ? 'err' : 'ok',
+          sw('snapshotCreated', 'snapshot created') + (facts.length ? ' — ' + facts.join(' · ') : ''));
         await loadSnapshots();
         await loadStatus();
       } catch (e) {
@@ -5133,12 +5184,83 @@ async function pollHealth() {
   } finally { __healthInFlight = false; }
 }
 
+// Chrome inputs are created only when the app is actually shown (and the
+// banner only when the default password is active), and removed again on
+// logout. The login DOM therefore carries no hidden search/password
+// fields for password managers or assistive tech to trip over; the
+// containers in index.html stay empty until then.
+function ensureNavSearch() {
+  if ($('nav-search')) return;
+  const host = document.querySelector('.sb-search');
+  if (!host) return;
+  const inp = document.createElement('input');
+  inp.type = 'search';
+  inp.id = 'nav-search';
+  inp.setAttribute('aria-label', 'Search navigation');
+  inp.placeholder = T('common.search') || 'Search';
+  inp.autocomplete = 'off';
+  inp.addEventListener('input', () => buildSidebar(inp.value));
+  host.appendChild(inp);
+}
+function ensureDefaultBanner() {
+  const banner = $('default-pw-banner');
+  if (!banner || $('pw-change')) return;
+  banner.innerHTML = '<span aria-hidden="true">\u26a0</span> The default admin password is still active \u2014 '
+    + '<label class="sr-only" for="cur-pw">Current admin password</label>'
+    + '<input type="password" id="cur-pw" placeholder="current password" autocomplete="current-password" style="width:min(170px,calc(100vw - 32px))"> '
+    + '<label class="sr-only" for="new-pw">New admin password (minimum 8 characters)</label>'
+    + '<input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" aria-describedby="pw-msg" style="width:min(190px,calc(100vw - 32px));margin:0 8px"> '
+    + '<button id="pw-change" class="mini">change now</button> '
+    + '<span id="pw-msg" role="status" aria-live="polite"></span>';
+  $('pw-change').addEventListener('click', async () => {
+    const np = $('new-pw').value;
+    if (np.length < 8) {
+      $('pw-msg').innerHTML = '<span class="s-err">Use at least 8 characters.</span>';
+      $('new-pw').setAttribute('aria-invalid', 'true');
+      $('new-pw').focus();
+      return;
+    }
+    $('new-pw').removeAttribute('aria-invalid');
+    // The server checks the *current* password before accepting a change
+    // (admin::change_password validates it against the stored hash), so the
+    // form must send what was actually typed. Hardcoding 'CHANGEME' here made
+    // the button untestable by design: it could only ever fail with 401.
+    const cur = ($('cur-pw') && $('cur-pw').value) || '';
+    if (!cur) { $('pw-msg').innerHTML = '<span class="s-err">enter the current password first</span>'; return; }
+    try {
+      const r = await fetchTimed('/v1/auth/change-password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ current_password: cur, new_password: np }),
+      }, 30000);
+      if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; if ($('cur-pw')) $('cur-pw').value = ''; }
+      else {
+        const v = await r.json().catch(() => null);
+        $('pw-msg').innerHTML = '<span class="s-err">change failed: '
+          + esc(v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status) + '</span>';
+      }
+    } catch (e) {
+      $('pw-msg').innerHTML = '<span class="s-err">change failed: '
+        + esc(plainErrorText(e && e.message) || 'network error') + '</span>';
+    }
+  });
+}
+function pruneChromeInputs() {
+  const nav = $('nav-search');
+  if (nav) nav.remove();
+  const banner = $('default-pw-banner');
+  if (banner) banner.innerHTML = '';
+}
 function showLogin(need) {
+  if (need) pruneChromeInputs(); else ensureNavSearch();
   $('login-screen').style.display = need ? 'flex' : 'none';
   $('app').style.display = need ? 'none' : 'flex';
   $('logout').classList.toggle('hidden', need);
 }
-function showDefaultBanner(need) { $('default-pw-banner').style.display = need ? 'flex' : 'none'; }
+function showDefaultBanner(need) {
+  if (need) ensureDefaultBanner();
+  $('default-pw-banner').style.display = need ? 'flex' : 'none';
+}
 // Re-read auth state and repaint only the banner. Used after login:
 // bootAuth ran before login (using_default_password is false then), so
 // without this the default-password warning missed the first login and
@@ -5198,7 +5320,7 @@ async function bootAuth() {
   // Retry-After is seconds (or an HTTP date) by spec, and the gateway
   // sends exactly that. Body fields are only trusted with explicit units:
   // *Seconds is seconds, *Ms is milliseconds, a bare retry_after is
-  // seconds. Never guess the unit from magnitude \u2014 a legitimate
+  // seconds. Never guess the unit from magnitude — a legitimate
   // 10800s lockout rendered as 11s and re-enabled into another 429.
   const loginWaitSeconds = async (r) => {
     const header = r.headers.get('retry-after');
@@ -5279,38 +5401,6 @@ async function bootAuth() {
     showLogin(true);
   });
   $('sidebar-toggle').addEventListener('click', () => { $('sidebar').classList.toggle('hidden'); });
-  $('pw-change').addEventListener('click', async () => {
-    const np = $('new-pw').value;
-    if (np.length < 8) {
-      $('pw-msg').innerHTML = '<span class="s-err">Use at least 8 characters.</span>';
-      $('new-pw').setAttribute('aria-invalid', 'true');
-      $('new-pw').focus();
-      return;
-    }
-    $('new-pw').removeAttribute('aria-invalid');
-    // The server checks the *current* password before accepting a change
-    // (admin::change_password validates it against the stored hash), so the
-    // form must send what was actually typed. Hardcoding 'CHANGEME' here made
-    // the button untestable by design: it could only ever fail with 401.
-    const cur = ($('cur-pw') && $('cur-pw').value) || '';
-    if (!cur) { $('pw-msg').innerHTML = '<span class="s-err">enter the current password first</span>'; return; }
-    try {
-      const r = await fetchTimed('/v1/auth/change-password', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ current_password: cur, new_password: np }),
-      }, 30000);
-      if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; if ($('cur-pw')) $('cur-pw').value = ''; }
-      else {
-        const v = await r.json().catch(() => null);
-        $('pw-msg').innerHTML = '<span class="s-err">change failed: '
-          + esc(v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status) + '</span>';
-      }
-    } catch (e) {
-      $('pw-msg').innerHTML = '<span class="s-err">change failed: '
-        + esc(plainErrorText(e && e.message) || 'network error') + '</span>';
-    }
-  });
   // language selector (flag + native name picks, LanguageSelector parity)
   const RTL = ['ar', 'fa', 'he', 'ur'];
   const setLang = async (opts = {}) => {
@@ -5331,7 +5421,7 @@ async function bootAuth() {
       $('svc-restart-label').textContent = T('sidebar.restart') || 'Restart';
       $('svc-stop-label').textContent = T('sidebar.shutdown') || 'Stop';
       $('quick-nav-label').textContent = T('common.quickNavigation') || 'Quick navigation';
-      $('nav-search').placeholder = T('common.search') || 'Search';
+      if ($('nav-search')) $('nav-search').placeholder = T('common.search') || 'Search';
     } catch {}
     buildSidebar($('nav-search') ? $('nav-search').value : '');
     if ($('login-screen').style.display === 'none') setPage(CURRENT_PAGE || 'home');
@@ -5343,8 +5433,8 @@ async function bootAuth() {
   }
   const current_page = 'home';
 
-  // ── chrome wiring: sidebar search, theme, quick nav, service actions ──
-  $('nav-search').addEventListener('input', () => buildSidebar($('nav-search').value));
+  // ── chrome wiring: theme, quick nav, service actions ──
+  // (sidebar search is wired in ensureNavSearch, at creation time)
   // One truth for theme: omniroute_theme_pref (system|dark|light, the
   // Appearance select) plus omniroute_theme (the resolved value).
   // The topbar toggle used to write only the resolved value, so after
@@ -5368,12 +5458,24 @@ async function bootAuth() {
   $('theme-toggle').addEventListener('click', () => {
     applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
   });
+  // Palette input exists only while the palette is open: created here,
+  // removed (with the results) on close, never left in the hidden modal.
+  let paletteOpen = false;
+  const closePalette = () => {
+    if (!paletteOpen) return;
+    paletteOpen = false;
+    $('modal').style.display = 'none';
+    $('modal-card').innerHTML = '';
+  };
   const openPalette = () => {
     if (window.uiOverlay && window.uiOverlay.depth() > 0) return;
     if ($('login-screen').style.display !== 'none') return;
+    paletteOpen = true;
     $('modal-card').innerHTML = `<h2 style="text-transform:none;letter-spacing:0;font-size:15px;color:var(--color-text-main)">${esc(T('common.quickNavigation') || 'Quick navigation')}</h2>`;
     const inp = document.createElement('input');
     inp.type = 'text';
+    inp.setAttribute('aria-label', 'Search pages (quick navigation)');
+    inp.autocomplete = 'off';
     inp.placeholder = T('common.search') || 'Search';
     inp.style.width = '100%';
     const box = document.createElement('div');
@@ -5390,7 +5492,7 @@ async function bootAuth() {
         row.style.cssText = 'display:flex;gap:10px;align-items:center;padding:7px 10px;border-radius:8px;cursor:pointer';
         row.innerHTML = `<span class="material-symbols-outlined" aria-hidden="true" style="font-size:17px;color:${iconAccent(it.id)}">${esc(it.icon || 'widgets')}</span>` +
           `<b style="font-weight:500">${esc(l)}</b><span class="muted small" style="margin-left:auto">${esc(sec.title ? label(sec.k, sec.title) : '')}</span>`;
-        row.addEventListener('click', () => { $('modal').style.display = 'none'; setPage(it.p, { push: true }); });
+        row.addEventListener('click', () => { closePalette(); setPage(it.p, { push: true }); });
         box.appendChild(row);
         shown += 1;
       }
@@ -5413,7 +5515,7 @@ async function bootAuth() {
   $('quick-nav').addEventListener('click', openPalette);
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
-    if (e.key === 'Escape' && !(window.uiOverlay && window.uiOverlay.depth() > 0)) $('modal').style.display = 'none';
+    if (e.key === 'Escape' && !(window.uiOverlay && window.uiOverlay.depth() > 0)) { if (paletteOpen) closePalette(); else $('modal').style.display = 'none'; }
   });
   const serviceAction = async (action, btn) => {
     const which = action === 'restart' ? (T('sidebar.restart') || 'Restart service') : (T('sidebar.shutdown') || 'Stop service');

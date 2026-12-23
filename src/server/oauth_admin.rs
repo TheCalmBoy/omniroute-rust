@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::errors::ApiError;
 use crate::state::AppState;
 
+#[allow(clippy::result_large_err)]
 fn connection_id_of(body: &Value) -> Result<String, ApiError> {
     body.get("connectionId")
         .or_else(|| body.get("connection_id"))
@@ -23,6 +24,31 @@ fn connection_id_of(body: &Value) -> Result<String, ApiError> {
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .ok_or_else(|| ApiError::new(400, "missing required field: connectionId"))
+}
+
+/// OAuth start/complete dial the token endpoint and replace stored
+/// tokens: on an internal-effective connection that is operator/
+/// master tier, same as any other internal mutation. An admin key
+/// must not drive sign-in against a loopback token endpoint. The
+/// same holds for a designated free-lane account, public or not:
+/// replacing its tokens is the identity swap PATCH refuses.
+#[allow(clippy::result_large_err)]
+fn internal_oauth_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    connection_id: &str,
+) -> Result<(), ApiError> {
+    if let Some(conn) = state.provider_connections.get(connection_id) {
+        crate::server::admin::internal_connection_mutation_gate(state, headers, &conn)?;
+        if conn.free_lane_account {
+            crate::server::auth::require_not_admin_key(
+                state,
+                headers,
+                "replacing the tokens of a free-lane account",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// `POST /v1/oauth/start` `{connectionId}` → `{authorizeUrl,
@@ -44,6 +70,13 @@ pub async fn oauth_start(
         Ok(id) => id,
         Err(e) => return e.into(),
     };
+    // Gate + mint atomically: a designation landing between the
+    // check and the pending-flow snapshot would otherwise let an
+    // admin-started flow complete against a designated row.
+    let _gate = crate::server::admin::gate_apply_lock();
+    if let Err(e) = internal_oauth_gate(&state, &headers, &connection_id) {
+        return e.into();
+    }
     match state.oauth.start_sign_in(&state, &connection_id) {
         Ok(start) => {
             state.audit(
@@ -92,6 +125,9 @@ pub async fn oauth_complete(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    if let Err(e) = internal_oauth_gate(&state, &headers, &connection_id) {
+        return e.into();
+    }
     match state
         .oauth
         .complete_sign_in_by_connection(&state, &connection_id, &code)
@@ -186,7 +222,10 @@ pub async fn oauth_callback(
 fn finish_sign_in(state: &Arc<AppState>, done: &crate::oauth::SignInComplete) {
     state.audit(
         "oauth.sign_in",
-        format!("provider={} connection={}", done.provider, done.connection_id),
+        format!(
+            "provider={} connection={}",
+            done.provider, done.connection_id
+        ),
         true,
     );
     // A fresh credential invalidates any standing auth verdict, and

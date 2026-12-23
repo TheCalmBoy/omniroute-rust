@@ -160,6 +160,7 @@ pub async fn reset_post(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let _gate = crate::server::admin::gate_apply_lock();
     // A connection id names its provider; resolve it so the limiter
     // reset and the audit row carry the full scope even when the
     // caller sent only the id. Unknown ids still reset by id (the
@@ -181,6 +182,33 @@ pub async fn reset_post(
         None
     };
     let provider = provider.or(resolved_provider.as_deref());
+    {
+        let touches = if provider.is_none()
+            && model.is_none()
+            && connection.is_none()
+        {
+            crate::server::admin::any_internal_connection(&state)
+        } else {
+            provider.is_some_and(|p| {
+                crate::server::admin::internal_provider_touched(&state, p)
+            }) || connection.is_some_and(|id| {
+                crate::server::admin::internal_connection_touched(&state, id)
+            }) || model.is_some_and(|m| {
+                crate::server::admin::model_spec_touches_internal(&state, m)
+                    || (provider.is_none()
+                        && connection.is_none()
+                        && crate::server::admin::any_internal_connection(&state))
+            })
+        };
+        if let Err(e) = crate::server::admin::internal_routing_gate(
+            &state,
+            &headers,
+            touches,
+            "resetting cooldowns for an internal provider connection",
+        ) {
+            return e.into();
+        }
+    }
     let cleared = state.circuits.reset_cooldowns(provider, model, connection);
     // The smart-429 limiter keeps its own per-key+model cooldowns; a reset
     // that left those in place would report success while dispatch still

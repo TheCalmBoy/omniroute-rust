@@ -779,7 +779,10 @@ impl AppState {
         }
         let upstream = UpstreamClient::new(&config);
         let mut proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);
-        let mut egress_throttles = EgressThrottles::new(60, 350);
+        let mut egress_throttles = EgressThrottles::new(
+            60,
+            crate::config::DEFAULT_RATE_MIN_INTERVAL_MS,
+        );
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
         let compression = config.compression.clone();
@@ -1354,6 +1357,12 @@ impl AppState {
         }
         let mut no_log = false;
         if let Some(key_id) = entry.api_key_id.as_deref() {
+            // The one place a key's request count moves: this
+            // funnel runs exactly once per completed/logged
+            // request. Counting at auth time (the old `touch`)
+            // charged spend-limit/validation/scope rejections —
+            // which never reach here — as requests made.
+            self.api_keys.record_request(key_id);
             if let Some(key) = self.api_keys.by_id(key_id) {
                 no_log = key.no_log;
                 // Settle spend for routed attempts even when the stream
@@ -2602,6 +2611,41 @@ impl AppState {
             load_custom_system_prompt(&self.config.data_dir);
     }
 
+    /// Checked set for management writes: compare, persist and
+    /// publish under the write lock, so a stale admin no-op
+    /// cannot land after an operator change and undo it.
+    /// `Err(None)` = admin key tried to change it; `Err(Some(e))`
+    /// = persist failure.
+    pub fn set_custom_system_prompt_checked(
+        &self,
+        value: Option<String>,
+        admin_credential: bool,
+    ) -> Result<(), Option<String>> {
+        let mut slot = self
+            .system_prompt
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if admin_credential && *slot != value {
+            return Err(None);
+        }
+        let path = custom_prompt_path(&self.config.data_dir);
+        match &value {
+            Some(v) => crate::write_secret_file(&path, v)
+                .map_err(|e| Some(format!("failed to persist custom system prompt: {e}")))?,
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(Some(format!(
+                        "failed to delete custom system prompt file: {e}"
+                    )))
+                }
+            },
+        }
+        *slot = value;
+        Ok(())
+    }
+
     /// Persist the gateway-wide system prompt (empty/None clears it).
     pub fn set_custom_system_prompt(&self, value: Option<String>) -> Result<(), String> {
         let path = custom_prompt_path(&self.config.data_dir);
@@ -3561,6 +3605,11 @@ mod tests {
         };
         state.log_request(entry(Some(key.id.clone())));
         assert!(state.request_log_snapshot(10).is_empty());
+        assert_eq!(
+            state.api_keys.by_id(&key.id).unwrap().total_requests,
+            1,
+            "a logged request counts once even for a noLog key"
+        );
         state.log_request(entry(None));
         assert_eq!(state.request_log_snapshot(10).len(), 1);
     }

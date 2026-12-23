@@ -191,11 +191,21 @@ pub async fn livez() -> Response {
 /// Same verdict as `/readyz`: a supervisor polling this documented
 /// path must not get a false all-clear during an outage.
 pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
+    let writer = state.history_stats();
     let (ready, degraded, _, _) = full_readiness(&state);
     let mut body = identity_json(if ready { "healthy" } else { "not_ready" });
     body["ok"] = json!(ready);
     body["ready"] = json!(ready);
     body["degraded"] = json!(degraded);
+    // Same history-writer verdict /readyz carries: a supervisor
+    // polling this path must see dropped records, not just a
+    // degraded flag with no cause.
+    body["history_writer"] = json!({
+        "backend": writer.backend,
+        "written": writer.written,
+        "dropped": writer.dropped,
+        "degraded": writer.backend == "jsonl" || writer.dropped > 0,
+    });
     let status = if ready {
         StatusCode::OK
     } else {
@@ -218,6 +228,7 @@ pub async fn api_health_ping(State(state): State<Arc<AppState>>) -> impl IntoRes
             "pong": ready,
             "degraded": degraded,
             "history_backend": writer.backend,
+            "history_dropped": writer.dropped,
         })),
     )
 }

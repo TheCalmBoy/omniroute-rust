@@ -8,10 +8,11 @@ use dashmap::DashMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// DEFAULT_API_LIMITS parity.
+/// DEFAULT_API_LIMITS parity, except the min interval: Pedro's call
+/// 2026-12-22 lowered the pacing default 350ms -> 200ms (see config).
 pub const DEFAULT_CONCURRENCY: i64 = 6;
 pub const DEFAULT_RPM: u64 = 60;
-pub const MIN_INTERVAL_MS: u64 = 350;
+pub const MIN_INTERVAL_MS: u64 = crate::config::DEFAULT_RATE_MIN_INTERVAL_MS;
 
 /// COOLDOWN_MS parity.
 pub fn cooldown_for(kind: FailureKind, is_local: bool) -> Duration {

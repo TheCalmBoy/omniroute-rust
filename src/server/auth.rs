@@ -58,6 +58,35 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Duplicated credential headers are ambiguous: `HeaderMap::get`
+/// silently picks the first, so a second `Authorization` (or
+/// `x-api-key`, or a second session cookie) could be the one a
+/// proxy/logging layer judged. Reject rather than guess which
+/// credential the caller meant.
+pub fn ambiguous_credentials(headers: &HeaderMap) -> bool {
+    if headers.get_all(axum::http::header::AUTHORIZATION).iter().count() > 1
+        || headers.get_all("x-api-key").iter().count() > 1
+    {
+        return true;
+    }
+    let sessions = headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|c| c.split(';'))
+        .filter(|part| part.trim().starts_with("omniroute_session="))
+        .count();
+    sessions > 1
+}
+
+/// An explicit non-session Bearer credential was presented. Such a
+/// credential decides alone everywhere (see `inference_allowed`);
+/// operator-only surfaces use this to refuse API-key-plus-cookie
+/// requests instead of honouring the cookie.
+pub fn explicit_api_key_bearer(headers: &HeaderMap) -> bool {
+    bearer(headers).is_some_and(|b| !b.starts_with("sess_"))
+}
+
 /// A valid dashboard operator session. The dashboard's own
 /// Playground/Translator/model picker call inference endpoints with
 /// the session token; the operator who can reconfigure every
@@ -86,6 +115,9 @@ pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option
                 return Some("master key".to_string());
             }
         }
+        // An explicit key that does not resolve decides alone: the
+        // ambient cookie must not re-attribute (or admit) it.
+        return None;
     }
     if operator_session(state, headers) {
         return Some("dashboard operator".to_string());
@@ -110,9 +142,14 @@ pub fn inference_api_key_id(state: &Arc<AppState>, headers: &HeaderMap) -> Optio
 /// Inference authorization: admitted = operator session, managed enabled
 /// key, or the static master key. No key configured = no inference.
 pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
-    if operator_session(state, headers) {
-        return true;
+    if ambiguous_credentials(headers) {
+        return false;
     }
+    // One credential decides: an explicit key (Bearer non-session or
+    // `x-api-key`) is judged alone, so an invalid/restricted key
+    // cannot ride a valid operator cookie into unrestricted access.
+    // The session (Bearer `sess_*` or cookie) admits only when no
+    // explicit key was presented.
     if let Some(b) = inference_key_of(headers) {
         if state.api_keys.matches_enabled(&b) {
             state.api_keys.touch(&b);
@@ -125,7 +162,7 @@ pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
         }
         return false;
     }
-    false
+    operator_session(state, headers)
 }
 
 /// Is this peer a trusted reverse proxy? Loopback always (same-host
@@ -387,13 +424,10 @@ pub fn spend_limit_error(
         return None;
     }
     let window = entry.spend_limit_exceeded(crate::server::security::now_ms())?;
-    Some(crate::errors::ApiError::new(
-        429,
-        format!(
-            "API key '{}' has reached its {window} spend limit; ask an administrator to raise it on the API keys page",
-            entry.name
-        ),
-    ))
+    Some(crate::errors::ApiError::insufficient_quota(format!(
+        "API key '{}' has reached its {window} spend limit; ask an administrator to raise it on the API keys page",
+        entry.name
+    )))
 }
 
 /// Session token: `Authorization: Bearer sess_...` or cookie
@@ -423,12 +457,16 @@ pub fn management_allowed(
     state: &Arc<AppState>,
     headers: &HeaderMap,
 ) -> Result<(), crate::errors::ApiError> {
-    if let Some(t) = session_token(headers) {
-        if state.auth.session_valid(&t) {
-            return Ok(());
-        }
+    if ambiguous_credentials(headers) {
+        return Err(crate::errors::ApiError::new(
+            401,
+            "ambiguous credentials: send exactly one Authorization header and one session cookie",
+        ));
     }
-    if let Some(b) = bearer(headers) {
+    // One credential decides (see `inference_allowed`): a non-session
+    // Bearer is judged alone — an invalid or non-admin key must not
+    // fall back to a valid operator cookie riding along.
+    if let Some(b) = bearer(headers).filter(|b| !b.starts_with("sess_")) {
         if let Some(expected) = state.config.api_key.as_deref() {
             if crate::constant_time_eq(&b, expected) {
                 return Ok(());
@@ -439,6 +477,15 @@ pub fn management_allowed(
                 state.api_keys.touch(&b);
                 return Ok(());
             }
+        }
+        return Err(crate::errors::ApiError::new(
+            401,
+            "management access denied: the presented API key is not an admin key (a session cookie does not override an explicit credential)",
+        ));
+    }
+    if let Some(t) = session_token(headers) {
+        if state.auth.session_valid(&t) {
+            return Ok(());
         }
     }
     let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
@@ -459,10 +506,9 @@ pub fn management_allowed(
 /// managed key's name/id when one admitted the request. Never the
 /// secret itself.
 pub fn actor_label(state: &Arc<AppState>, headers: &HeaderMap) -> String {
-    if operator_session(state, headers) {
-        return "operator-session".to_string();
-    }
-    if let Some(b) = bearer(headers) {
+    // Attribution follows the credential that decides: an explicit
+    // non-session Bearer outranks an ambient operator cookie.
+    if let Some(b) = bearer(headers).filter(|b| !b.starts_with("sess_")) {
         if let Some(expected) = state.config.api_key.as_deref() {
             if crate::constant_time_eq(&b, expected) {
                 return "master-key".to_string();
@@ -480,6 +526,9 @@ pub fn actor_label(state: &Arc<AppState>, headers: &HeaderMap) -> String {
         }
         return "invalid-credential".to_string();
     }
+    if operator_session(state, headers) {
+        return "operator-session".to_string();
+    }
     "anonymous".to_string()
 }
 
@@ -489,10 +538,12 @@ pub fn actor_label(state: &Arc<AppState>, headers: &HeaderMap) -> String {
 /// reveal credentials, promote keys, or stop the service — a leaked
 /// admin key otherwise survives password rotation with full control.
 pub fn is_admin_key_credential(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
-    if operator_session(state, headers) {
+    // An admin Bearer decides alone; a valid operator cookie beside
+    // it does not promote the request to operator (see
+    // `management_allowed`).
+    let Some(b) = bearer(headers).filter(|b| !b.starts_with("sess_")) else {
         return false;
-    }
-    let Some(b) = bearer(headers) else { return false };
+    };
     if let Some(expected) = state.config.api_key.as_deref() {
         if crate::constant_time_eq(&b, expected) {
             return false;
@@ -525,6 +576,12 @@ pub fn require_not_admin_key(
 
 /// Inference check.
 pub fn require(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), crate::errors::ApiError> {
+    if ambiguous_credentials(headers) {
+        return Err(crate::errors::ApiError::new(
+            401,
+            "ambiguous credentials: send exactly one Authorization header, one x-api-key header and one session cookie",
+        ));
+    }
     if inference_allowed(state, headers) {
         Ok(())
     } else if inference_key_of(headers).is_none()
@@ -553,6 +610,20 @@ pub fn require_operator(
     headers: &HeaderMap,
     surface: &str,
 ) -> Result<(), crate::errors::ApiError> {
+    if ambiguous_credentials(headers) {
+        return Err(crate::errors::ApiError::new(
+            401,
+            "ambiguous credentials: send exactly one Authorization header and one session cookie",
+        ));
+    }
+    // An explicit API-key Bearer decides alone: it must not reach an
+    // operator surface by riding a valid session cookie.
+    if bearer(headers).is_some_and(|b| !b.starts_with("sess_")) {
+        return Err(crate::errors::ApiError::new(
+            403,
+            format!("an API key is not accepted for {surface}: log in via /v1/auth/login"),
+        ));
+    }
     if session_token(headers)
         .map(|t| state.auth.session_valid(&t))
         .unwrap_or(false)
@@ -1003,5 +1074,102 @@ mod g4_identity_tests {
             "::ffff:10.0.0.5".parse().unwrap(),
             &["10.0.0.0/8".to_string()]
         ));
+    }
+}
+
+#[cfg(test)]
+mod ambiguous_credential_tests {
+    use super::*;
+
+    fn state_with_keys() -> (tempfile::TempDir, Arc<AppState>, String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let user = state
+            .api_keys
+            .try_create("user", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let admin = state
+            .api_keys
+            .try_create("admin", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let token = state.auth.login("CHANGEME").unwrap();
+        (dir, state, user.key, admin.key, token)
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn invalid_bearer_plus_valid_cookie_is_rejected_everywhere() {
+        let (_dir, state, _user, _admin, token) = state_with_keys();
+        let cookie = format!("omniroute_session={token}");
+        let h = headers(&[("authorization", "Bearer sk-wrong"), ("cookie", &cookie)]);
+        assert!(!inference_allowed(&state, &h));
+        assert!(require(&state, &h).is_err());
+        assert!(management_allowed(&state, &h).is_err());
+        assert!(require_operator(&state, &h, "backup").is_err());
+        assert_eq!(inference_requester(&state, &h), None);
+        assert_eq!(actor_label(&state, &h), "invalid-credential");
+        // Invalid x-api-key beside the cookie likewise decides alone.
+        let h = headers(&[("x-api-key", "sk-wrong"), ("cookie", &cookie)]);
+        assert!(!inference_allowed(&state, &h));
+        // Cookie alone still admits; valid key plus cookie still admits.
+        let h = headers(&[("cookie", &cookie)]);
+        assert!(inference_allowed(&state, &h));
+        assert!(management_allowed(&state, &h).is_ok());
+        assert!(require_operator(&state, &h, "backup").is_ok());
+    }
+
+    #[test]
+    fn admin_bearer_plus_cookie_stays_admin_scoped() {
+        let (_dir, state, user, admin, token) = state_with_keys();
+        let cookie = format!("omniroute_session={token}");
+        let bearer = format!("Bearer {admin}");
+        let h = headers(&[("authorization", &bearer), ("cookie", &cookie)]);
+        assert!(management_allowed(&state, &h).is_ok());
+        assert!(is_admin_key_credential(&state, &h));
+        assert!(require_not_admin_key(&state, &h, "service control").is_err());
+        assert!(require_operator(&state, &h, "backup").is_err());
+        assert_eq!(actor_label(&state, &h), "admin-key:admin");
+        // A non-admin key plus cookie gains no management access.
+        let bearer = format!("Bearer {user}");
+        let h = headers(&[("authorization", &bearer), ("cookie", &cookie)]);
+        assert!(management_allowed(&state, &h).is_err());
+        assert!(inference_allowed(&state, &h));
+    }
+
+    #[test]
+    fn duplicate_credential_headers_are_ambiguous() {
+        let (_dir, state, user, _admin, token) = state_with_keys();
+        let bearer = format!("Bearer {user}");
+        let h = headers(&[("authorization", &bearer), ("authorization", "Bearer sk-wrong")]);
+        assert!(ambiguous_credentials(&h));
+        assert!(!inference_allowed(&state, &h));
+        assert!(management_allowed(&state, &h).is_err());
+        let h = headers(&[("x-api-key", &user), ("x-api-key", &user)]);
+        assert!(ambiguous_credentials(&h));
+        assert!(!inference_allowed(&state, &h));
+        let cookie = format!("omniroute_session={token}");
+        let both = format!("{cookie}; omniroute_session=sess_other");
+        let h = headers(&[("cookie", &both)]);
+        assert!(ambiguous_credentials(&h));
+        assert!(management_allowed(&state, &h).is_err());
+        // Session Bearer plus the same session cookie is one class, fine.
+        let sess = format!("Bearer {token}");
+        let h = headers(&[("authorization", &sess), ("cookie", &cookie)]);
+        assert!(!ambiguous_credentials(&h));
+        assert!(inference_allowed(&state, &h));
+        assert!(management_allowed(&state, &h).is_ok());
     }
 }

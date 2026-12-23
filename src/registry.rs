@@ -3898,7 +3898,7 @@ mod tests {
         // subscription OAuth executors (`codex`, `antigravity`) and the seven
         // search providers (`tavily`, `exa`, `brave`, `serper`, `firecrawl`,
         // `jina`, `tinyfish`) and the two local lanes (`ollama`, `lmstudio`).
-        let expected = 169; // +12 operator-supplied local gateways
+        let expected = 171; // +12 operator-supplied local gateways, +2 platform splits (glm-paas, siliconflow-global)
         assert_eq!(reg.ids().len(), expected);
         assert_eq!(reg.get("codex").unwrap().format, Format::OpenAIResponses);
         for search in ["tavily", "exa", "brave", "serper", "firecrawl", "jina", "tinyfish"] {

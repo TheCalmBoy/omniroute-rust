@@ -757,3 +757,47 @@ async fn keyless_add_never_adopts_a_hint_connection() {
     assert_eq!(unrelated.name, "Unrelated");
     assert_eq!(unrelated.model_list, ["keep-me"]);
 }
+
+#[tokio::test]
+async fn admin_key_cannot_reonboard_over_internal_owned_connection() {
+    let (upstream, calls) = spawn_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_local_catalog(dir.path(), &upstream);
+    let state = test_state(dir.path().to_path_buf());
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let add_url = format!("{gw}/v1/free-catalog/providers/mockfree/onboarding/add");
+
+    let (status, body, _) = post(&client, &add_url, Some(MASTER), add_body()).await;
+    assert_eq!(status, 201, "{body}");
+    let before = state.provider_connections.all_unmasked();
+    assert_eq!(before.len(), 1);
+    let calls_before = calls.load(Ordering::SeqCst);
+
+    let admin = state
+        .api_keys
+        .try_create(
+            "automation", "admin", None, vec![], vec![], false, false, false, None, None,
+            false, None,
+        )
+        .unwrap();
+    let (status, body, _) = post(
+        &client,
+        &add_url,
+        Some(&admin.key),
+        json!({
+            "apiKey": PROVIDER_KEY,
+            "baseUrl": "https://api.example.com/v1",
+            "probe": false,
+            "discover": false
+        }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+    let after = state.provider_connections.all_unmasked();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].base_url, before[0].base_url);
+    assert_eq!(after[0].allow_internal, before[0].allow_internal);
+}
