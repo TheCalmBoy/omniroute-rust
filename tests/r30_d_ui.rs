@@ -59,7 +59,10 @@ fn b_seam_fields_consumed_defensively() {
 #[test]
 fn g30_ui_rows_are_pinned() {
     let home = include_str!("../src/server/dashboard_assets/pages/home.js");
-    assert!(home.contains("intervalScope === 'provider-model'"), "G4-01 pooled ceiling suppressed");
+    assert!(
+        home.contains("intervalScope === 'provider-model'"),
+        "G4-01 pooled ceiling suppressed"
+    );
     assert!(home.contains("own ceiling unknown"));
     let obs = include_str!("../src/server/dashboard_assets/pages/observability.js");
     assert!(obs.contains("max-width: 42vw"), "G4-05 logs model width");
@@ -70,5 +73,6 @@ fn g30_ui_rows_are_pinned() {
     let langs = include_str!("../src/server/dashboard_assets/languages.json");
     assert!(!langs.contains("zh-CN"), "SUP-ZH-1 languages en only");
     assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/server/dashboard_assets/locales/zh-CN.json").exists());
+        .join("src/server/dashboard_assets/locales/zh-CN.json")
+        .exists());
 }
