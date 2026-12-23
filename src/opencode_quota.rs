@@ -484,7 +484,13 @@ async fn egress_get(
     target: &CredentialTarget,
     url: &str,
     user_agent: &str,
+    admin_triggered: bool,
 ) -> Result<(u16, String), String> {
+    // Per-dial, not per-target: a probe loops fallback URLs, and a
+    // row designated/retargeted mid-fetch must not be dialed again.
+    if admin_triggered && !admin_target_still_allowed(state, target) {
+        return Err("quota dial skipped: target no longer admin-refreshable".to_string());
+    }
     let (exit, headers) = state
         .exit_for_egress(
             &target.provider,
@@ -553,6 +559,7 @@ async fn egress_get(
 pub async fn fetch_probe(
     state: &crate::state::AppState,
     target: &CredentialTarget,
+    admin_triggered: bool,
 ) -> Result<Usage, String> {
     let probe = target
         .probe
@@ -562,7 +569,7 @@ pub async fn fetch_probe(
     }
     let mut last_error = String::new();
     for url in probe.usage_urls(&target.base) {
-        let (status, text) = egress_get(state, target, &url, "omniroute-rust").await?;
+        let (status, text) = egress_get(state, target, &url, "omniroute-rust", admin_triggered).await?;
         if !(200..300).contains(&status) {
             last_error = format!(
                 "usage endpoint returned HTTP {status}: {}",
@@ -658,12 +665,16 @@ pub fn parse_iso_ms(value: &str) -> Option<u128> {
 /// The request shape is unchanged (the lane is fingerprint-sensitive:
 /// same headers, same user-agent); only the transport exit now follows
 /// the connection's egress pin like every other quota fetch.
-pub async fn fetch(state: &crate::state::AppState, target: &CredentialTarget) -> Result<Usage, String> {
+pub async fn fetch(
+    state: &crate::state::AppState,
+    target: &CredentialTarget,
+    admin_triggered: bool,
+) -> Result<Usage, String> {
     if !crate::config::is_usable_api_key(&target.key) {
         return Err("no credential for the usage endpoint".to_string());
     }
     let url = usage_url(&target.base);
-    let (status, text) = egress_get(state, target, &url, "opencode/latest/2.0.29/cli").await?;
+    let (status, text) = egress_get(state, target, &url, "opencode/latest/2.0.29/cli", admin_triggered).await?;
     if !(200..300).contains(&status) {
         // 401/403 mean "no subscription for this key" — a neutral state, not a
         // gateway error (parity with `dsh-cost-meter`'s soft handling).
@@ -676,7 +687,7 @@ pub async fn fetch(state: &crate::state::AppState, target: &CredentialTarget) ->
 /// One refresh round for one OpenCode credential; records the reading or
 /// the error in the single-value slot the routing gate reads.
 pub async fn refresh(state: &crate::state::AppState, target: &CredentialTarget) -> Result<Usage, String> {
-    match fetch(state, target).await {
+    match fetch(state, target, false).await {
         Ok(usage) => {
             install(usage.clone());
             Ok(usage)
@@ -770,6 +781,9 @@ pub struct CredentialTarget {
     /// `exit_for_egress` as the required proxy, so an unresolvable pin
     /// fails closed instead of dialing direct with the credential.
     pub proxy_url: Option<String>,
+    /// Extras headers snapshot: `exit_for_egress` reads them fresh at
+    /// dial time, so the admin re-gate compares against this.
+    pub headers: Vec<crate::server::providers_admin::ConnectionHeader>,
     pub key: String,
     pub base: String,
     /// `None` for the OpenCode lane (which keeps its own request shape);
@@ -801,7 +815,7 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
 
 fn credential_targets_scoped(
     state: &crate::state::AppState,
-    skip_internal_dial: bool,
+    admin_triggered: bool,
 ) -> Vec<CredentialTarget> {
     let mut out: Vec<CredentialTarget> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -809,8 +823,14 @@ fn credential_targets_scoped(
     // admin filtering must not conjure a target operator refresh
     // would not fetch.
     let mut managed_any = false;
+    // Any designated row at all — even disabled, keyless, or
+    // probe-uncovered — suppresses the admin env fallback: the
+    // config/overlay/env credential may be that operator key in
+    // another form, and admin must not dial it.
+    let mut designated_any = false;
 
     for conn in state.provider_connections.all_unmasked() {
+        designated_any |= conn.free_lane_account;
         if !conn.enabled {
             continue;
         }
@@ -829,8 +849,15 @@ fn credential_targets_scoped(
             continue;
         };
         managed_any = true;
-        if skip_internal_dial
-            && crate::server::admin::connection_dial_is_internal(state, &conn)
+        // Admin-triggered refresh must not dial an internal endpoint
+        // or egress, nor an operator-designated free-lane credential;
+        // skip before credential dedupe so a public twin of the same
+        // key still refreshes. managed_any is already set, so a
+        // designated-only deployment does not conjure the env
+        // fallback below.
+        if admin_triggered
+            && (conn.free_lane_account
+                || crate::server::admin::connection_dial_is_internal(state, &conn))
         {
             continue;
         }
@@ -846,6 +873,7 @@ fn credential_targets_scoped(
             provider: conn.provider.clone(),
             connection_id: conn.id.clone(),
             proxy_url: conn.proxy_url.clone(),
+            headers: state.provider_connections.extras(&conn.id).headers,
             key,
             base,
             probe,
@@ -854,7 +882,7 @@ fn credential_targets_scoped(
 
     // A single-credential deployment (env key, no managed connection) keeps the
     // previous behaviour so the routing gate still has a reading.
-    if out.is_empty() && !managed_any {
+    if out.is_empty() && !managed_any && !(admin_triggered && designated_any) {
         if let Some(key) = state
             .api_key_for("opencode-go")
             .or_else(|| std::env::var("OPENCODE_GO_API_KEY").ok())
@@ -862,7 +890,7 @@ fn credential_targets_scoped(
             let base = state
                 .base_url_for(&state.registry, "opencode-go")
                 .unwrap_or_else(|| "https://opencode.ai/zen/go/v1".to_string());
-            if skip_internal_dial
+            if admin_triggered
                 && (crate::server::providers_admin::url_host_is_internal(&base)
                     || crate::server::admin::egress_is_internal(
                         state,
@@ -878,6 +906,7 @@ fn credential_targets_scoped(
                 provider: "opencode-go".to_string(),
                 connection_id: String::new(),
                 proxy_url: None,
+                headers: Vec::new(),
                 key,
                 base,
                 probe: None,
@@ -897,13 +926,122 @@ pub async fn refresh_all_credentials(
 }
 
 /// Refresh triggered by a management principal: an admin API key
-/// refreshes only targets whose dial stays public.
+/// refreshes only public, non-designated targets.
 pub async fn refresh_all_credentials_for_principal(
     state: &crate::state::AppState,
     client: &reqwest::Client,
-    skip_internal_dial: bool,
+    admin_triggered: bool,
 ) -> usize {
-    refresh_all_credentials_scoped(state, client, skip_internal_dial).await
+    refresh_all_credentials_scoped(state, client, admin_triggered).await
+}
+
+/// Execution-time re-gate for an admin-triggered target snapshot.
+/// Targets queue behind the bounded fan-out; an operator could
+/// designate, retarget internal, rotate, disable or delete the row
+/// after collection, and dialing the stale snapshot would use the
+/// designated/internal credential or egress anyway. The fresh row
+/// must still be public, non-designated, enabled, and identical in
+/// every field the dial uses, extras headers included. Effective
+/// egress is resolved fresh by `exit_for_egress`; a public egress
+/// identity shared with a designated row is provider routing, not
+/// the designated credential, and stays admin-refreshable — an
+/// internal egress is refused here. The env-fallback target (no
+/// row) must still be the configured env credential on a public
+/// dial, with no managed/designated row having appeared since.
+fn admin_target_still_allowed(state: &crate::state::AppState, target: &CredentialTarget) -> bool {
+    if target.connection_id.is_empty() {
+        let key = state
+            .api_key_for("opencode-go")
+            .or_else(|| std::env::var("OPENCODE_GO_API_KEY").ok());
+        let base = state
+            .base_url_for(&state.registry, "opencode-go")
+            .unwrap_or_else(|| "https://opencode.ai/zen/go/v1".to_string());
+        let managed_appeared = state
+            .provider_connections
+            .all_unmasked()
+            .iter()
+            .any(|conn| {
+                conn.free_lane_account
+                    || (conn.enabled
+                        && conn
+                            .api_key
+                            .as_deref()
+                            .is_some_and(|k| !k.trim().is_empty())
+                        && crate::usage_probe::probe_for_host(
+                            &conn.provider,
+                            Some(
+                                &conn
+                                    .base_url
+                                    .clone()
+                                    .filter(|b| !b.trim().is_empty())
+                                    .or_else(|| {
+                                        state
+                                            .config
+                                            .base_url_for(&state.registry, &conn.provider)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        "https://opencode.ai/zen/go/v1".to_string()
+                                    }),
+                            ),
+                        )
+                        .is_some())
+            });
+        return !managed_appeared
+            && key.as_deref() == Some(target.key.as_str())
+            && base == target.base
+            && !crate::server::providers_admin::url_host_is_internal(&base)
+            && !crate::server::admin::egress_is_internal(state, "opencode-go", "", None);
+    }
+    let Some(conn) = state.provider_connections.get(&target.connection_id) else {
+        return false;
+    };
+    if !conn.enabled
+        || conn.free_lane_account
+        || crate::server::admin::connection_dial_is_internal(state, &conn)
+        || conn.provider != target.provider
+        || conn.api_key.as_deref() != Some(target.key.as_str())
+        || conn.proxy_url != target.proxy_url
+        || state.provider_connections.extras(&conn.id).headers != target.headers
+    {
+        return false;
+    }
+    let base = conn
+        .base_url
+        .clone()
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| state.config.base_url_for(&state.registry, &conn.provider))
+        .unwrap_or_else(|| "https://opencode.ai/zen/go/v1".to_string());
+    base == target.base
+        && crate::usage_probe::probe_for_host(&conn.provider, Some(&base)).is_some()
+}
+
+/// Acquire the refresh flight, or `None` to coalesce onto the
+/// round that just ran. Uncontended acquisition always starts a
+/// new round and stamps its admin-filtered flag into the payload.
+/// A contended waiter reads the finished round's flag from the
+/// payload while holding the lock, so no third caller can swap the
+/// flag between the wait and the read: an operator waiter on an
+/// admin-filtered round reruns (stamping its own flag), everyone
+/// else coalesces, leaving the payload for the next waiter.
+async fn flight_acquire<'a>(
+    flight: &'a tokio::sync::Mutex<Option<bool>>,
+    admin_triggered: bool,
+) -> Option<tokio::sync::MutexGuard<'a, Option<bool>>> {
+    match flight.try_lock() {
+        Ok(mut guard) => {
+            *guard = Some(admin_triggered);
+            Some(guard)
+        }
+        Err(_) => {
+            let mut guard = flight.lock().await;
+            if admin_triggered || guard.as_ref() != Some(&true) {
+                None
+            } else {
+                *guard = Some(false);
+                Some(guard)
+            }
+        }
+    }
 }
 
 async fn refresh_all_credentials_scoped(
@@ -913,77 +1051,75 @@ async fn refresh_all_credentials_scoped(
     // so an ambient client must not be dialed with a credential whose
     // connection is pinned elsewhere.
     _client: &reqwest::Client,
-    skip_internal_dial: bool,
+    admin_triggered: bool,
 ) -> usize {
     // Single-flight: a manual refresh racing the background round
     // (or a second manual click) coalesces onto the running round
     // instead of fanning out a duplicate probe per credential. The
     // waiter returns 0 — the readings it wanted are the ones the
-    // running round just installed.
-    static REFRESH_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static FLIGHT_SKIPPED_INTERNAL: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    let _flight = loop {
-        match REFRESH_FLIGHT.try_lock() {
-            Ok(guard) => {
-                FLIGHT_SKIPPED_INTERNAL
-                    .store(skip_internal_dial, std::sync::atomic::Ordering::SeqCst);
-                break guard;
-            }
-            Err(_) => {
-                let _ = REFRESH_FLIGHT.lock().await;
-                // Coalesce only onto a round at least as broad: an
-                // operator waiting on an admin-filtered round reruns
-                // for the internal targets it skipped.
-                if skip_internal_dial
-                    || !FLIGHT_SKIPPED_INTERNAL.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    return 0;
-                }
-            }
-        }
+    // running round just installed. An admin waiter coalescing onto
+    // an operator/background round therefore receives that round's
+    // readings in its response; the dial was operator-triggered,
+    // not admin-caused. The round's admin-filtered flag lives in
+    // the mutex payload, bound to the round that set it.
+    static REFRESH_FLIGHT: tokio::sync::Mutex<Option<bool>> =
+        tokio::sync::Mutex::const_new(None);
+    let Some(_flight) = flight_acquire(&REFRESH_FLIGHT, admin_triggered).await else {
+        return 0;
     };
-    let targets = credential_targets_scoped(state, skip_internal_dial);
+    let targets = credential_targets_scoped(state, admin_triggered);
     // Bounded-parallel: sequential probing cost N x (20s timeout x
     // fallback URLs) of wall clock with many credentials, while an
     // unbounded fanout would stampede providers and egress exits.
     // Results are re-ordered to target order before installing, so
     // gate tie-breaking matches the sequential behaviour.
     use futures::StreamExt as _;
-    let mut outcomes: Vec<(usize, Usage)> = futures::stream::iter(targets.iter().cloned().enumerate())
-        .map(|(index, target)| async move {
-            let outcome = match target.probe {
-                // The OpenCode lane keeps its byte-identical request; the
-                // lane is fingerprint-sensitive and must not gain a
-                // different user-agent.
-                None => fetch(state, &target).await,
-                Some(_probe) => fetch_probe(state, &target).await,
-            };
-            let usage = match outcome {
-                Ok(usage) => usage,
-                Err(error) => Usage {
-                    provider: target.provider.clone(),
-                    url: target
-                        .probe
-                        .map(|p| p.usage_url(&target.base))
-                        .unwrap_or_else(|| usage_url(&target.base)),
-                    fetched_at_ms: now_ms(),
-                    error,
-                    ..Default::default()
-                },
-            };
-            (index, usage)
-        })
-        .buffer_unordered(8)
-        .collect()
-        .await;
+    let mut outcomes: Vec<(usize, Option<Usage>)> =
+        futures::stream::iter(targets.iter().cloned().enumerate())
+            .map(|(index, target)| async move {
+                if admin_triggered && !admin_target_still_allowed(state, &target) {
+                    return (index, None);
+                }
+                let outcome = match target.probe {
+                    // The OpenCode lane keeps its byte-identical request; the
+                    // lane is fingerprint-sensitive and must not gain a
+                    // different user-agent.
+                    None => fetch(state, &target, admin_triggered).await,
+                    Some(_probe) => fetch_probe(state, &target, admin_triggered).await,
+                };
+                let usage = match outcome {
+                    Ok(usage) => usage,
+                    Err(error) => Usage {
+                        provider: target.provider.clone(),
+                        url: target
+                            .probe
+                            .map(|p| p.usage_url(&target.base))
+                            .unwrap_or_else(|| usage_url(&target.base)),
+                        fetched_at_ms: now_ms(),
+                        error,
+                        ..Default::default()
+                    },
+                };
+                (index, Some(usage))
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
     outcomes.sort_by_key(|(index, _)| *index);
     let mut updated = 0usize;
     // Every reading of this run, so the gate can ask "is the whole
     // provider spent?" instead of trusting a single flattened value.
     let mut readings: Vec<Arc<Usage>> = Vec::new();
     for (index, usage) in outcomes {
+        let Some(usage) = usage else {
+            continue;
+        };
         let target = &targets[index];
+        // Install-time re-gate: designation during the fetch must
+        // not let an admin-triggered reading (or error) land.
+        if admin_triggered && !admin_target_still_allowed(state, target) {
+            continue;
+        }
         if usage.error.is_empty() {
             tracing::info!(
                 provider = %target.provider,
@@ -1009,8 +1145,9 @@ async fn refresh_all_credentials_scoped(
     }
 
     // An admin-filtered subset must not publish the provider gate:
-    // a skipped healthy internal credential would read as spent.
-    if !skip_internal_dial {
+    // a skipped healthy internal/designated credential would read
+    // as spent.
+    if !admin_triggered {
         if let Some(reading) = provider_gate_reading(&readings) {
             install(reading);
         }
@@ -1369,6 +1506,177 @@ mod tests {
         let admin_targets = credential_targets_scoped(&state, true);
         assert_eq!(admin_targets.len(), 1);
         assert_eq!(admin_targets[0].connection_id, "c-pub");
+    }
+
+    #[test]
+    fn admin_refresh_skips_designated_credential_targets() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (id, key, designated) in [
+            ("c-des", "key-shared", true),
+            ("c-twin", "key-shared", false),
+            ("c-pub", "key-public", false),
+            ("c-des-only", "key-designated", true),
+        ] {
+            state
+                .provider_connections
+                .upsert(ProviderConnection {
+                    id: id.into(),
+                    provider: "opencode-go".into(),
+                    name: id.into(),
+                    api_key: Some(key.into()),
+                    enabled: true,
+                    free_lane_account: designated,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        // Operator: shared key dedupes onto the designated row first.
+        let operator_ids: Vec<String> = credential_targets_scoped(&state, false)
+            .iter()
+            .map(|t| t.connection_id.clone())
+            .collect();
+        assert_eq!(operator_ids, ["c-des", "c-pub", "c-des-only"]);
+        // Admin: designated rows skipped before dedupe, so the public
+        // twin of the shared key still refreshes; the designated-only
+        // key never dials.
+        let admin_targets = credential_targets_scoped(&state, true);
+        let admin_ids: Vec<&str> = admin_targets
+            .iter()
+            .map(|t| t.connection_id.as_str())
+            .collect();
+        assert_eq!(admin_ids, ["c-twin", "c-pub"]);
+        // Twin attribution: installs key by credential, so the admin
+        // twin refresh lands on the same credential the designated
+        // row reads — same key, accepted semantics, asserted here.
+        let operator_targets = credential_targets_scoped(&state, false);
+        assert_eq!(admin_targets[0].credential, operator_targets[0].credential);
+
+        // Execution-time re-gate: designating, retargeting internal,
+        // or deleting the row after collection refuses the snapshot.
+        let target = admin_targets[1].clone();
+        assert!(admin_target_still_allowed(&state, &target));
+        let mut row = state.provider_connections.get("c-pub").unwrap();
+        row.free_lane_account = true;
+        state.provider_connections.upsert(row.clone()).unwrap();
+        assert!(!admin_target_still_allowed(&state, &target));
+        row.free_lane_account = false;
+        row.proxy_url = Some("http://127.0.0.1:3128".into());
+        state.provider_connections.upsert(row).unwrap();
+        assert!(!admin_target_still_allowed(&state, &target));
+        state.provider_connections.remove("c-pub").unwrap();
+        assert!(!admin_target_still_allowed(&state, &target));
+    }
+
+    #[test]
+    fn admin_refresh_designated_only_conjures_no_env_fallback() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state
+            .provider_connections
+            .upsert(ProviderConnection {
+                id: "c-des".into(),
+                provider: "opencode-go".into(),
+                name: "c-des".into(),
+                api_key: Some("key-designated".into()),
+                enabled: true,
+                free_lane_account: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(credential_targets_scoped(&state, false).len(), 1);
+        assert!(credential_targets_scoped(&state, true).is_empty());
+    }
+
+    #[test]
+    fn admin_refresh_disabled_designated_suppresses_env_fallback() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Config/overlay credential present (may be the operator key
+        // in another form); designated row disabled, so managed_any
+        // stays false — admin must still not dial the env fallback.
+        state.credentials_overlay.write().unwrap().insert(
+            "opencode-go".to_string(),
+            crate::config::ProviderCredentials {
+                api_key: Some("key-env".into()),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        state
+            .provider_connections
+            .upsert(ProviderConnection {
+                id: "c-des".into(),
+                provider: "opencode-go".into(),
+                name: "c-des".into(),
+                api_key: Some("key-designated".into()),
+                enabled: false,
+                free_lane_account: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(credential_targets_scoped(&state, true).is_empty());
+        // Operator path unchanged: env fallback still refreshes.
+        let operator = credential_targets_scoped(&state, false);
+        assert_eq!(operator.len(), 1);
+        assert!(operator[0].connection_id.is_empty());
+        // Env-target re-gate refuses once a designated row exists.
+        assert!(!admin_target_still_allowed(&state, &operator[0]));
+    }
+
+    #[tokio::test]
+    async fn admin_refresh_designated_only_dials_nothing() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state
+            .provider_connections
+            .upsert(ProviderConnection {
+                id: "c-des".into(),
+                provider: "opencode-go".into(),
+                name: "c-des".into(),
+                api_key: Some("key-designated".into()),
+                enabled: true,
+                free_lane_account: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let client = crate::upstream::executor::explicit_egress_client();
+        assert_eq!(
+            refresh_all_credentials_for_principal(&state, &client, true).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn flight_operator_waiter_reruns_after_admin_round() {
+        let flight = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let admin_guard = flight_acquire(&flight, true).await.unwrap();
+        let waiter_flight = flight.clone();
+        let operator = tokio::spawn(async move {
+            flight_acquire(&waiter_flight, false)
+                .await
+                .map(|guard| *guard)
+        });
+        tokio::task::yield_now().await;
+        drop(admin_guard);
+        // Operator waiter on the admin-filtered round reruns.
+        assert_eq!(operator.await.unwrap(), Some(Some(false)));
+
+        // Admin waiter on an operator round coalesces (None).
+        let operator_guard = flight_acquire(&flight, false).await.unwrap();
+        let waiter_flight = flight.clone();
+        let admin = tokio::spawn(async move {
+            flight_acquire(&waiter_flight, true)
+                .await
+                .map(|guard| *guard)
+        });
+        tokio::task::yield_now().await;
+        drop(operator_guard);
+        assert_eq!(admin.await.unwrap(), None);
     }
 
     /// A provider with no usage endpoint must not be asked, and must not appear.

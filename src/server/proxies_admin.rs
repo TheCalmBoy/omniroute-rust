@@ -2361,6 +2361,37 @@ fn proxy_affects_designated(state: &Arc<crate::server::AppState>, proxy_id: &str
         })
 }
 
+/// Whether testing this proxy dials an egress identity serving a
+/// designated free-lane account: the record itself (account pin,
+/// provider assignment, global chain, or a designated row's direct
+/// `proxy_url` pin spelling this record's dial URL), or the chain
+/// hop the probe composes underneath it. Testing dials stored proxy
+/// credentials to a caller-chosen URL and installs liveness state,
+/// so it is operator-tier exactly like editing the record.
+fn proxy_test_affects_designated(
+    state: &Arc<crate::state::AppState>,
+    proxy_id: &str,
+    dial: &str,
+) -> bool {
+    if proxy_affects_designated(state, proxy_id) {
+        return true;
+    }
+    if state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|conn| conn.free_lane_account && conn.proxy_url.as_deref() == Some(dial))
+    {
+        return true;
+    }
+    let chain = state.proxies.upstream();
+    chain.enabled
+        && chain
+            .proxy_id
+            .as_deref()
+            .is_some_and(|chain_id| chain_id != proxy_id && proxy_affects_designated(state, chain_id))
+}
+
 #[allow(clippy::result_large_err)]
 fn pool_assignment_gate(
     state: &Arc<crate::server::AppState>,
@@ -2871,6 +2902,15 @@ pub async fn proxies_test(
     for target in targets {
         if let Err(e) = crate::server::admin::internal_dial_gate(
             &state, &headers, true, Some(target), "testing an internal pool proxy",
+        ) {
+            return e.into();
+        }
+    }
+    if proxy_test_affects_designated(&state, &id, &dial) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "testing a pool proxy serving a free-lane account",
         ) {
             return e.into();
         }
@@ -4441,6 +4481,59 @@ mod store_tests {
             .await,
             axum::http::StatusCode::CREATED
         );
+    }
+
+    #[tokio::test]
+    async fn admin_key_cannot_test_pool_proxy_serving_designated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = axum::http::HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        state
+            .proxies
+            .upsert(record(
+                "proxy-des",
+                ProxyKind::Http,
+                "http://proxy.example.com:3128",
+            ))
+            .unwrap();
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "c-des".into(),
+                provider: "opencode".into(),
+                name: "c-des".into(),
+                enabled: true,
+                free_lane_account: true,
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .proxies
+            .set_account_proxy("c-des", Some("proxy-des"))
+            .unwrap();
+        // Admin testing the designated account's egress: refused
+        // before any dial, even to a public probe URL.
+        let response = proxies_test(
+            State(state.clone()),
+            admin_headers,
+            Path("proxy-des".to_string()),
+            axum::body::Bytes::from(
+                serde_json::json!({"url": "https://example.com/"}).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
