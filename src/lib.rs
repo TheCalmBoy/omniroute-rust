@@ -1132,9 +1132,7 @@ pub(crate) fn credential_assignment_at(
         let content_start = k + 1;
         if text[content_start..].starts_with("<![CDATA[") {
             let value_start = content_start + "<![CDATA[".len();
-            let Some(close) = text[value_start..].find("]]>") else {
-                return None;
-            };
+            let close = text[value_start..].find("]]>")?;
             let value_end = value_start + close;
             if !assignment_value_is_secret(&text[value_start..value_end])
                 || !text[value_end + 3..]

@@ -5720,8 +5720,8 @@ mod backup_tests {
         for spelling in [
             format!("Authorization: Token {canary}"),
             format!("Authorization: ApiKey {canary}"),
-            format!("Authorization: Bearer abc123"),
-            format!("Authorization: Basic dXNlcjpwYXNz"),
+            "Authorization: Bearer abc123".to_string(),
+            "Authorization: Basic dXNlcjpwYXNz".to_string(),
             format!("x: &a {canary}\napi_key: *a"),
             format!("note whsec_{canary} end"),
             format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n{canary}\n-----END PGP PRIVATE KEY BLOCK-----"),
