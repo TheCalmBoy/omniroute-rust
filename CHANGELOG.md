@@ -20,8 +20,9 @@ GitHub releases, not reconstructed here.
   `OMNIROUTE_OPENCODE_FREE_URL` (not the static registry base), and
   a tier-priced model (`context_over_200k`) is never reported free.
 - Release publish gate: both packages, both SBOMs, exact-pin pair
-  proof and attestation verification before a release is created;
-  SBOMs disclose vendored JS and system-library scope.
+  install proof and checksum verification before a tagged release
+  is created; SBOMs disclose vendored JS and system-library scope.
+  No build-provenance/SBOM attestation is claimed.
 
 - Arch metadata contract: the GUI exact-pins its gateway build
   (`omniroute=$pkgver-$pkgrel`, provided by both gateway channels),
@@ -63,8 +64,6 @@ GitHub releases, not reconstructed here.
   receiving the workflow token.
 - Releases ship a CycloneDX SBOM per binary, generated from the
   committed `Cargo.lock` files and installed by both Arch packages
-  under `/usr/share/doc/<package>/`, and CI creates GitHub
-  build-provenance and SBOM attestations for the built packages,
-  tarball, and SBOMs (`gh attestation verify`). The SBOM is the
+  under `/usr/share/doc/<package>/`. The SBOM is the
   lockfile-resolved set (a superset of the linked crates) and
   carries no license data, because the lockfile has none.

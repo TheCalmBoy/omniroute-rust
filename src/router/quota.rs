@@ -1383,6 +1383,27 @@ impl QuotaTracker {
     /// can serve — but that aggregation is the caller's, not this verdict's.)
     /// Pool budgets verdict exactly like account budgets.
     pub fn check(&self, provider: &str, account_key: &str, now_ms: u64) -> Verdict {
+        self.check_with_reserve(
+            provider,
+            account_key,
+            now_ms,
+            TokenReserve::declared(0, 0),
+        )
+    }
+
+    /// [`QuotaTracker::check`] judged with the request's token
+    /// reserve, exactly as admission's fit test judges it: a
+    /// partly-spent token window that cannot fit this request is
+    /// exhausted for this request, however healthy it reads for a
+    /// one-token probe. Lane truth with a real reserve and
+    /// admission must never disagree on that.
+    pub fn check_with_reserve(
+        &self,
+        provider: &str,
+        account_key: &str,
+        now_ms: u64,
+        reserve: TokenReserve,
+    ) -> Verdict {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let sets = self.budget_sets(&limits, provider, account_key);
         if sets.is_empty() {
@@ -1398,7 +1419,7 @@ impl QuotaTracker {
         for (key, limiters) in &sets {
             verdict = combine_verdicts(
                 verdict,
-                verdict_for_readonly(state.get(key), limiters, now_ms),
+                verdict_for_readonly_reservation(state.get(key), limiters, now_ms, reserve),
             );
         }
         verdict
@@ -1879,6 +1900,54 @@ fn verdict_for_readonly(
             retry_after_ms: next_second_boundary(now_ms),
         },
         (None, false) => Verdict::Allowed,
+    }
+}
+
+/// [`verdict_for_readonly`] plus admission's reservation fit test,
+/// mutating nothing: the same empty-window oversize admission, the
+/// same below-threshold retry instant.
+fn verdict_for_readonly_reservation(
+    entry: Option<&AccountState>,
+    limiters: &[Limiter],
+    now_ms: u64,
+    reserve: TokenReserve,
+) -> Verdict {
+    let verdict = verdict_for_readonly(entry, limiters, now_ms);
+    if verdict != Verdict::Allowed || reserve.total() == 0 {
+        return verdict;
+    }
+    let mut worst: Option<(u64, &'static str)> = None;
+    for limiter in limiters
+        .iter()
+        .filter(|l| l.metric == Metric::Tokens && l.unit != QuotaUnit::Requests)
+    {
+        let Some(counter) = entry.and_then(|entry| {
+            entry
+                .counters
+                .iter()
+                .find(|(name, counter)| {
+                    *name == limiter.name && counter.shape == Shape::of(limiter)
+                })
+                .map(|(_, counter)| counter)
+        }) else {
+            continue;
+        };
+        let used = counter.used_readonly(now_ms);
+        let charge = limiter.fit_amount(&reserve);
+        if used > 0 && charge > 0 && used.saturating_add(charge) > limiter.limit {
+            let threshold = limiter.limit.saturating_sub(charge).saturating_add(1);
+            let retry_after_ms = counter.retry_after_readonly_below(limiter, now_ms, threshold);
+            if worst.is_none_or(|(known, _)| retry_after_ms > known) {
+                worst = Some((retry_after_ms, limiter.name));
+            }
+        }
+    }
+    match worst {
+        Some((retry_after_ms, limit)) => Verdict::Exhausted {
+            retry_after_ms,
+            limit,
+        },
+        None => Verdict::Allowed,
     }
 }
 
@@ -2380,6 +2449,16 @@ impl Counter {
 
     /// [`Counter::retry_after`] mutating nothing.
     fn retry_after_readonly(&self, limiter: &Limiter, now_ms: u64) -> u64 {
+        self.retry_after_readonly_below(limiter, now_ms, limiter.limit)
+    }
+
+    /// [`Counter::retry_after_below`] mutating nothing.
+    fn retry_after_readonly_below(
+        &self,
+        limiter: &Limiter,
+        now_ms: u64,
+        threshold: u64,
+    ) -> u64 {
         if self.shape.window == Window::Month {
             return month_retry_after(self.shape.month_anchor_day, now_ms);
         }
@@ -2393,7 +2472,7 @@ impl Counter {
         let mut remaining = self.used_readonly(now_ms);
         for offset in (0..self.shape.span as i64).rev() {
             remaining = remaining.saturating_sub(self.ring.get(key - offset));
-            if remaining < limiter.limit {
+            if remaining < threshold {
                 return rolling_exit_ms(
                     key - offset,
                     self.shape.span,
@@ -2836,6 +2915,32 @@ mod tests {
             tracker.check(P, "acct", now),
             Verdict::Exhausted { limit: "rpm", .. }
         ));
+    }
+
+    #[test]
+    fn check_with_reserve_mirrors_admission_fit_test() {
+        let set = LimitSet {
+            tpm: Some(1_000),
+            ..Default::default()
+        };
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        let permit = tracker.try_acquire(P, "acct", now).unwrap();
+        permit.release_at(now, 900, 0);
+        // Healthy for a small request, exhausted for one whose
+        // reserve cannot fit the partly-spent window — admission
+        // and the readonly check must agree.
+        assert_eq!(
+            tracker.check_with_reserve(P, "acct", now, TokenReserve::declared(50, 0)),
+            Verdict::Allowed
+        );
+        assert!(matches!(
+            tracker.check_with_reserve(P, "acct", now, TokenReserve::declared(200, 0)),
+            Verdict::Exhausted { limit: "tpm", .. }
+        ));
+        assert!(tracker
+            .try_acquire_with_reservation(P, "acct", now, 200)
+            .is_err());
     }
 
     #[test]

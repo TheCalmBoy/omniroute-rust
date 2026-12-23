@@ -313,6 +313,37 @@ impl Candidate {
     pub fn account_restricted(&self) -> bool {
         self.pinned_connection_id.is_some() || !self.allowed_connection_ids.is_empty()
     }
+
+    /// Stable candidate identity for lane truth, probe claims and
+    /// Retry-After pairing: provider + model + the exact account
+    /// restriction. Sibling pins on one provider/model are distinct
+    /// candidates; exact duplicates share one identity (and one
+    /// probe). Length-prefixed so delimiter-bearing ids cannot
+    /// collide across fields.
+    pub fn identity(&self) -> String {
+        fn field(out: &mut String, value: &str) {
+            out.push_str(&value.len().to_string());
+            out.push(':');
+            out.push_str(value);
+            out.push(';');
+        }
+        let mut allowed: Vec<&str> = self
+            .allowed_connection_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        allowed.sort_unstable();
+        allowed.dedup();
+        let mut out = String::new();
+        field(&mut out, &self.provider);
+        field(&mut out, &self.model);
+        field(&mut out, self.pinned_connection_id.as_deref().unwrap_or(""));
+        for id in allowed {
+            field(&mut out, id);
+        }
+        out.push(if self.quota_only { 'q' } else { '-' });
+        out
+    }
 }
 
 /// Round-robin cursors, one per combo (keyed by combo name, or by the
@@ -958,6 +989,9 @@ fn allowed_accounts(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateLane {
     pub connection_id: Option<String>,
+    /// Account label the free-lane denial map keys on; `None` for
+    /// config/anonymous lanes.
+    pub account_label: Option<String>,
     pub quota_key: String,
     pub circuit_key: String,
     /// Free-lane budget bucket (credential x egress) for lanes the
@@ -967,9 +1001,33 @@ pub struct CandidateLane {
     pub free_bucket: Option<String>,
 }
 
+/// Stable lane identity from its keys, for Retry-After pairing
+/// and dispatch draw filtering.
+pub fn lane_id_for(quota_key: &str, circuit_key: &str, free_bucket: Option<&str>) -> String {
+    format!(
+        "{}:{};{}:{};{}:{}",
+        quota_key.len(),
+        quota_key,
+        circuit_key.len(),
+        circuit_key,
+        free_bucket.unwrap_or("").len(),
+        free_bucket.unwrap_or("")
+    )
+}
+
+impl CandidateLane {
+    pub fn lane_id(&self) -> String {
+        lane_id_for(
+            &self.quota_key,
+            &self.circuit_key,
+            self.free_bucket.as_deref(),
+        )
+    }
+}
+
 pub fn is_free_lane_candidate(candidate: &Candidate) -> bool {
     crate::opencode_free::is_free_lane_provider(&candidate.provider)
-        && crate::opencode_free::decide(&candidate.model, &candidate.provider).allowed
+        && crate::opencode_free::free_lane_eligible(&candidate.model, &candidate.provider)
 }
 
 pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<CandidateLane> {
@@ -1003,20 +1061,24 @@ pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<Candidate
             None => !candidate.account_restricted(),
         })
         .map(|credential| {
-            let (connection_id, quota_key, circuit_key) = match &credential.account {
-                Some(account) => (
-                    Some(account.connection_id.clone()),
-                    account.quota_key(&candidate.provider),
-                    account.circuit_key(&candidate.provider),
-                ),
-                None => (
-                    None,
-                    candidate.provider.clone(),
-                    candidate.provider.clone(),
-                ),
-            };
+            let (connection_id, account_label, quota_key, circuit_key) =
+                match &credential.account {
+                    Some(account) => (
+                        Some(account.connection_id.clone()),
+                        Some(account.label()),
+                        account.quota_key(&candidate.provider),
+                        account.circuit_key(&candidate.provider),
+                    ),
+                    None => (
+                        None,
+                        None,
+                        candidate.provider.clone(),
+                        candidate.provider.clone(),
+                    ),
+                };
             CandidateLane {
                 connection_id,
+                account_label,
                 quota_key,
                 circuit_key,
                 free_bucket: Some(credential.bucket),
@@ -1030,6 +1092,7 @@ pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<Candidate
         .filter(|account| candidate.account_allowed(&account.connection_id))
         .map(|account| CandidateLane {
             connection_id: Some(account.connection_id.clone()),
+            account_label: Some(account.label()),
             quota_key: account.quota_key(&candidate.provider),
             circuit_key: account.circuit_key(&candidate.provider),
             free_bucket: None,
@@ -1041,6 +1104,7 @@ pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<Candidate
     if lanes.is_empty() && state.config_credential_available(&candidate.provider) {
         lanes.push(CandidateLane {
             connection_id: None,
+            account_label: None,
             quota_key: candidate.provider.clone(),
             circuit_key: candidate.provider.clone(),
             free_bucket: None,
@@ -1070,6 +1134,15 @@ pub fn candidate_no_lane_reason(state: &AppState, candidate: &Candidate) -> Stri
             return "free lane is not opted in".to_string();
         }
         let mode = state.config.opencode_free_credential_mode;
+        // Consent suspension removes every keyed lane; a restricted
+        // step has no anonymous substitute, so name the suspension
+        // instead of blaming the credential.
+        if candidate.account_restricted()
+            && crate::opencode_free::consent_gate_active(crate::time::now_ms_u128())
+        {
+            return "free-lane keyed path is suspended by the workspace consent gate;                     a restricted step cannot fall back to the anonymous credential"
+                .to_string();
+        }
         if let Some(pin) = &candidate.pinned_connection_id {
             return match state.provider_connections.get(pin) {
                 None => format!("pinned connection {pin} does not exist"),
@@ -1078,6 +1151,9 @@ pub fn candidate_no_lane_reason(state: &AppState, candidate: &Candidate) -> Stri
                 }
                 Some(_) if mode == crate::opencode_free_budget::CredentialMode::Public => {
                     format!("pinned connection {pin} cannot serve in public credential mode")
+                }
+                Some(connection) if !connection.enabled => {
+                    format!("pinned connection {pin} is disabled")
                 }
                 Some(_) => {
                     format!("pinned connection {pin} has no usable free-lane credential")
@@ -1103,7 +1179,15 @@ pub fn candidate_no_lane_reason(state: &AppState, candidate: &Candidate) -> Stri
                 .to_string();
         }
         if mode == crate::opencode_free_budget::CredentialMode::Key {
-            return "key credential mode with no designated free-lane account".to_string();
+            // A designated account with no usable key is not "no
+            // designated account": key mode still refuses the
+            // anonymous fallback while it exists, and the operator
+            // fix is the credential, not the designation.
+            if crate::opencode_free_budget::free_lane_accounts(state).is_empty() {
+                return "key credential mode with no designated free-lane account".to_string();
+            }
+            return "key credential mode: designated free-lane account(s) have no usable credential"
+                .to_string();
         }
         return "free lane has no dispatchable credential".to_string();
     }
@@ -1192,34 +1276,514 @@ pub fn subscription_lane_wait_ms(
     )
 }
 
-/// Candidate-level subscription gate: exhausted only when every
-/// allowed lane is exhausted. Any lane with an unknown reset keeps
-/// the gate soft (probe-eligible); otherwise the wait is the
-/// earliest lane reset.
+/// Candidate-level subscription gate, derived from lane truth:
+/// exhausted only when every allowed lane is exhausted. Any lane
+/// with an unknown reset keeps the gate soft (probe-eligible);
+/// otherwise the wait is the earliest lane reset.
 pub fn subscription_exhausted_wait_ms(
     state: &AppState,
     candidate: &Candidate,
 ) -> Option<Option<i64>> {
-    let lanes = candidate_lanes(state, candidate);
-    if lanes.is_empty() {
-        return None;
-    }
-    let mut earliest: Option<i64> = None;
-    for lane in &lanes {
-        match subscription_lane_wait_ms(state, candidate, lane) {
-            None => return None,
-            Some(None) => return Some(None),
-            Some(Some(wait)) => {
-                earliest = Some(earliest.map_or(wait, |known: i64| known.min(wait)));
-            }
+    candidate_truth(state, candidate).subscription_wait()
+}
+
+/// How one blocking component behaves at dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneBlockClass {
+    /// Dispatch queues for it inside the existing bounded windows
+    /// (concurrency saturation, quota-busy, pacing/learned or
+    /// rate-queue waits inside their queue budgets).
+    Queueable,
+    /// A half-open probe may escape it after every candidate of the
+    /// normal pass failed (circuit/model cooldown, subscription
+    /// window with no published reset, rate queue past max-wait).
+    Soft,
+    /// No probe may escape it (ban, known subscription reset, quota
+    /// exhaustion, free-lane budget/gate/denial).
+    Hard,
+}
+
+/// One gate blocking one lane. A lane is serviceable only when it
+/// has no components at all — gates are never mixed across lanes
+/// (lane A circuit-clear plus lane B quota-clear is not a lane).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneComponent {
+    pub wait_ms: i64,
+    pub reason: &'static str,
+    pub scope: &'static str,
+    pub class: LaneBlockClass,
+    /// The reset instant is unpublished, so `wait_ms` is a floor,
+    /// never a promise (subscription window without a reset).
+    pub unknown_reset: bool,
+    precedence: u8,
+}
+
+impl LaneComponent {
+    fn new(
+        wait_ms: i64,
+        reason: &'static str,
+        scope: &'static str,
+        class: LaneBlockClass,
+        precedence: u8,
+    ) -> Self {
+        Self {
+            wait_ms: wait_ms.max(0),
+            reason,
+            scope,
+            class,
+            unknown_reset: false,
+            precedence,
         }
     }
-    Some(earliest)
+}
+
+/// One lane's truth: its identity plus every gate blocking it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneTruth {
+    pub lane: CandidateLane,
+    pub components: Vec<LaneComponent>,
+}
+
+impl LaneTruth {
+    pub fn serviceable(&self) -> bool {
+        self.components.is_empty()
+    }
+
+    pub fn queueable_only(&self) -> bool {
+        !self.components.is_empty()
+            && self
+                .components
+                .iter()
+                .all(|c| c.class == LaneBlockClass::Queueable)
+    }
+
+    fn soft_only(&self) -> bool {
+        self.components
+            .iter()
+            .any(|c| c.class == LaneBlockClass::Soft)
+            && self
+                .components
+                .iter()
+                .all(|c| c.class != LaneBlockClass::Hard)
+    }
+
+    pub fn hard_blocked(&self) -> bool {
+        self.components
+            .iter()
+            .any(|c| c.class == LaneBlockClass::Hard)
+    }
+
+    /// The component that binds the lane's freeing: an unknown
+    /// reset outranks every timed gate, then the longest wait,
+    /// then precedence. Saturation (wait 0, frees on completion)
+    /// never outranks a timed gate beside it.
+    pub fn binding(&self) -> Option<&LaneComponent> {
+        self.components.iter().max_by_key(|c| {
+            (
+                c.unknown_reset,
+                c.wait_ms,
+                c.precedence,
+            )
+        })
+    }
+
+    pub fn reason(&self) -> Option<&'static str> {
+        self.binding().map(|c| c.reason)
+    }
+
+    pub fn scope(&self) -> Option<&'static str> {
+        self.binding().map(|c| c.scope)
+    }
+
+    /// Longest timed wait on the lane; 0 when serviceable or when
+    /// only unknown-reset/completion blocks remain.
+    pub fn wait_ms(&self) -> i64 {
+        self.components
+            .iter()
+            .map(|c| c.wait_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Known freeing wait: `None` when an unknown-reset component
+    /// makes any number a promise the lane cannot keep.
+    pub fn known_wait_ms(&self) -> Option<i64> {
+        if self.serviceable() || self.components.iter().any(|c| c.unknown_reset) {
+            return None;
+        }
+        Some(self.wait_ms())
+    }
+
+    pub fn freeing_key(&self) -> (bool, i64) {
+        (
+            self.components.iter().any(|c| c.unknown_reset),
+            self.wait_ms(),
+        )
+    }
+
+    fn component_wait(&self, reason: &str) -> Option<i64> {
+        self.components
+            .iter()
+            .filter(|c| c.reason == reason)
+            .map(|c| c.wait_ms)
+            .min()
+    }
+
+    /// Legacy per-lane wait view for health rows.
+    pub fn lane_wait(&self) -> CandidateLaneWait {
+        CandidateLaneWait {
+            wait_ms: self.wait_ms(),
+            reason: self.reason(),
+            scope: self.scope(),
+        }
+    }
+}
+
+/// What dispatch may do with a candidate right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchDisposition {
+    /// A serviceable, queueable, or warm-probeable lane exists:
+    /// proceed to the draw (which queues/filters per lane).
+    Proceed,
+    /// Only soft gates block every lane: skip now, half-open probe
+    /// after the normal pass.
+    SoftSkip,
+    /// A hard gate blocks every lane: skip, never probe.
+    HardSkip,
+    /// No dispatch lane exists at all.
+    NoLane,
+}
+
+/// THE lane truth for one candidate, keyed by
+/// [`Candidate::identity`]. Dispatch disposition and draw filter,
+/// health, skip reason, ordering rank, affinity eligibility and
+/// probe eligibility all derive from this one verdict — a surface
+/// that re-judges a gate on its own is a bug by construction.
+#[derive(Debug, Clone)]
+pub struct CandidateTruth {
+    pub id: String,
+    pub provider: String,
+    pub model: String,
+    pub quota_only: bool,
+    pub lanes: Vec<LaneTruth>,
+    pub no_lane_reason: Option<String>,
+    /// A warm free-lane session may probe past a spent budget.
+    warm_probe_possible: bool,
+}
+
+impl CandidateTruth {
+    pub fn serviceable(&self) -> bool {
+        !self.quota_only && self.lanes.iter().any(|lane| lane.serviceable())
+    }
+
+    fn queueable(&self) -> bool {
+        !self.quota_only && self.lanes.iter().any(|lane| lane.queueable_only())
+    }
+
+    fn warm_probeable_lane(&self, lane: &LaneTruth) -> bool {
+        self.warm_probe_possible
+            && !lane.components.is_empty()
+            && lane.components.iter().all(|c| {
+                c.reason == "free-lane-budget" || c.class == LaneBlockClass::Queueable
+            })
+            && lane
+                .components
+                .iter()
+                .any(|c| c.reason == "free-lane-budget")
+    }
+
+    /// Lane disposition. Quota-only holding is the caller's
+    /// reserve gate (dispatch unlocks it on quota exhaustion);
+    /// the lanes themselves still judge here so an unlocked
+    /// reserve can proceed. Health/skip/order/affinity exclude
+    /// quota-only candidates through their own truth fields.
+    pub fn disposition(&self) -> DispatchDisposition {
+        if self.lanes.is_empty() {
+            return DispatchDisposition::NoLane;
+        }
+        if self.lanes.iter().any(|lane| {
+            lane.serviceable() || lane.queueable_only() || self.warm_probeable_lane(lane)
+        }) {
+            return DispatchDisposition::Proceed;
+        }
+        if self.lanes.iter().any(|lane| lane.soft_only()) {
+            return DispatchDisposition::SoftSkip;
+        }
+        DispatchDisposition::HardSkip
+    }
+
+    /// Ordering rank: serviceable, then queueable/warm-probeable,
+    /// then soft-blocked, then hard/no-lane/quota-only. Blocked
+    /// lanes never outrank a lane that can serve, whatever the
+    /// strategy scored them.
+    pub fn order_rank(&self) -> u8 {
+        if self.quota_only {
+            3
+        } else if self.serviceable() {
+            0
+        } else if self.queueable()
+            || (!self.quota_only
+                && self.lanes.iter().any(|lane| self.warm_probeable_lane(lane)))
+        {
+            1
+        } else if self.disposition() == DispatchDisposition::SoftSkip {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Earliest lane to free (unknown resets last).
+    pub fn earliest_lane(&self) -> Option<&LaneTruth> {
+        self.lanes.iter().min_by_key(|lane| lane.freeing_key())
+    }
+
+    pub fn wait_ms(&self) -> i64 {
+        if self.serviceable() {
+            return 0;
+        }
+        self.earliest_lane().map(|lane| lane.wait_ms()).unwrap_or(0)
+    }
+
+    /// Known wait until some lane frees, for Retry-After: `None`
+    /// when a lane serves now, no lane exists, or every blocked
+    /// lane's reset is unknown.
+    pub fn known_wait_ms(&self) -> Option<i64> {
+        if self.lanes.is_empty() || self.serviceable() {
+            return None;
+        }
+        self.lanes
+            .iter()
+            .filter_map(|lane| lane.known_wait_ms())
+            .filter(|wait| *wait > 0)
+            .min()
+    }
+
+    pub fn model_cooldown_ms(&self) -> i64 {
+        if self.lanes.is_empty()
+            || self
+                .lanes
+                .iter()
+                .any(|lane| lane.component_wait("model-cooldown").is_none())
+        {
+            return 0;
+        }
+        self.lanes
+            .iter()
+            .filter_map(|lane| lane.component_wait("model-cooldown"))
+            .min()
+            .unwrap_or(0)
+    }
+
+    pub fn subscription_wait(&self) -> Option<Option<i64>> {
+        if self.lanes.is_empty()
+            || self.lanes.iter().any(|lane| {
+                lane.components
+                    .iter()
+                    .all(|c| c.reason != "subscription-quota")
+            })
+        {
+            return None;
+        }
+        if self.lanes.iter().any(|lane| {
+            lane.components
+                .iter()
+                .any(|c| c.reason == "subscription-quota" && c.unknown_reset)
+        }) {
+            return Some(None);
+        }
+        Some(
+            self.lanes
+                .iter()
+                .filter_map(|lane| lane.component_wait("subscription-quota"))
+                .min(),
+        )
+    }
+
+    pub fn circuit_gate(&self) -> CandidateCircuitGate {
+        if self.lanes.is_empty() {
+            return CandidateCircuitGate::NoLane;
+        }
+        let mut earliest_blocked: Option<i64> = None;
+        let mut any_saturated = false;
+        for lane in &self.lanes {
+            let circuit = lane.component_wait("circuit-cooldown");
+            let saturated = lane.component_wait("saturated").is_some();
+            if circuit.is_none() && !saturated {
+                return CandidateCircuitGate::Serviceable;
+            }
+            match circuit {
+                Some(wait) => {
+                    earliest_blocked =
+                        Some(earliest_blocked.map_or(wait, |known| known.min(wait)));
+                }
+                None => any_saturated = true,
+            }
+        }
+        if any_saturated {
+            return CandidateCircuitGate::Saturated;
+        }
+        match earliest_blocked {
+            Some(wait) => CandidateCircuitGate::Blocked(wait),
+            None => CandidateCircuitGate::Saturated,
+        }
+    }
+
+    /// Lane ids the draw may pick from in the normal pass:
+    /// serviceable, queueable, or warm-probeable lanes only. A
+    /// blocked sibling is never substituted by selection.
+    pub fn dispatch_lane_ids(&self) -> Vec<String> {
+        self.lanes
+            .iter()
+            .filter(|lane| {
+                lane.serviceable()
+                    || lane.queueable_only()
+                    || self.warm_probeable_lane(lane)
+            })
+            .map(|lane| lane.lane.lane_id())
+            .collect()
+    }
+
+    /// Lane ids with no blocking component — the draw prefers
+    /// these over queueable siblings instead of queueing beside a
+    /// lane that serves now.
+    pub fn serviceable_lane_ids(&self) -> Vec<String> {
+        self.lanes
+            .iter()
+            .filter(|lane| lane.serviceable())
+            .map(|lane| lane.lane.lane_id())
+            .collect()
+    }
+
+    /// Lane ids a half-open probe may draw: no hard component.
+    /// The probe escapes soft gates on its own candidate's lanes,
+    /// never a sibling candidate's claim.
+    pub fn probe_lane_ids(&self) -> Vec<String> {
+        self.lanes
+            .iter()
+            .filter(|lane| !lane.hard_blocked())
+            .map(|lane| lane.lane.lane_id())
+            .collect()
+    }
+
+    /// Lane ids a same-candidate combo retry may draw: the retry
+    /// bypasses the circuit/model cooldown its own failure just
+    /// recorded; every other gate still applies.
+    pub fn retry_lane_ids(&self) -> Vec<String> {
+        self.lanes
+            .iter()
+            .filter(|lane| {
+                lane.components.iter().all(|c| {
+                    c.class == LaneBlockClass::Queueable
+                        || matches!(c.reason, "circuit-cooldown" | "model-cooldown")
+                })
+            })
+            .map(|lane| lane.lane.lane_id())
+            .collect()
+    }
+
+    /// Distinct account identities with a serviceable-or-queueable
+    /// lane (affinity pool eligibility; egress duplicates of one
+    /// account count once).
+    pub fn eligible_account_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        if self.quota_only {
+            return keys;
+        }
+        for lane in &self.lanes {
+            if (lane.serviceable() || lane.queueable_only())
+                && !keys.contains(&lane.lane.quota_key)
+            {
+                keys.push(lane.lane.quota_key.clone());
+            }
+        }
+        keys
+    }
+
+    /// Account keys of serviceable lanes only — the lanes affinity
+    /// may pin to. A blocked pinned account beside a serviceable
+    /// sibling must not make the candidate pin-eligible.
+    pub fn serviceable_account_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        if self.quota_only {
+            return keys;
+        }
+        for lane in &self.lanes {
+            if lane.serviceable() && !keys.contains(&lane.lane.quota_key) {
+                keys.push(lane.lane.quota_key.clone());
+            }
+        }
+        keys
+    }
+
+    /// Operator skip reason, or `None` when a lane serves now.
+    /// Queueable lanes still name their queue: dispatch will wait
+    /// for them, health/skip must not call them serviceable.
+    pub fn skip_reason(&self) -> Option<String> {
+        if self.quota_only {
+            return Some(
+                "quota-only fallback held until an earlier candidate exhausts quota"
+                    .to_string(),
+            );
+        }
+        if self.lanes.is_empty() {
+            return self.no_lane_reason.clone();
+        }
+        if self.lanes.iter().any(|lane| lane.serviceable()) {
+            return None;
+        }
+        let earliest = self.earliest_lane().expect("lanes non-empty");
+        let wait = earliest.wait_ms();
+        Some(match earliest.reason() {
+            Some("model-banned") => format!("model banned, retry in {wait}ms"),
+            Some("subscription-quota") if wait > 0 => {
+                format!("subscription quota exhausted, resets in {wait}ms")
+            }
+            Some("subscription-quota") => "subscription quota exhausted".to_string(),
+            Some("quota-exhausted") => format!(
+                "quota exhausted for every eligible account of {}, retry in {wait}ms",
+                self.provider
+            ),
+            Some("quota-busy") => format!(
+                "every eligible account of {} is busy, retry in {wait}ms",
+                self.provider
+            ),
+            Some("quota-cooldown") | Some("pacing") => {
+                format!("learned rate-limit gate on every eligible account, retry in {wait}ms")
+            }
+            Some("model-cooldown") => {
+                format!("model cooling on every eligible account, retry in {wait}ms")
+            }
+            Some("saturated") | Some("free-lane-saturated") => {
+                format!(
+                    "every eligible account of {} is at its concurrency cap",
+                    self.provider
+                )
+            }
+            Some("free-lane-budget") => {
+                format!("free-lane budget exhausted, retry in {wait}ms")
+            }
+            Some("free-lane-egress-cooldown") => {
+                format!("free-lane egress cooling, retry in {wait}ms")
+            }
+            Some("free-lane-gate") => {
+                format!("free-lane gate parked, retry in {wait}ms")
+            }
+            Some("free-model-denied") => {
+                format!("free model denied on every eligible lane, retry in {wait}ms")
+            }
+            Some("rate-queue") => {
+                format!("provider rate queue full, retry in {wait}ms")
+            }
+            _ => format!("provider unavailable, retry in {wait}ms"),
+        })
+    }
 }
 
 /// One lane's live gate verdict. `reason: None` = serviceable now;
 /// a reason with `wait_ms: 0` is a block whose reset is unknown
-/// (subscription window without a published reset).
+/// (subscription window without a published reset) or which frees
+/// on completion (saturation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateLaneWait {
     pub wait_ms: i64,
@@ -1227,215 +1791,318 @@ pub struct CandidateLaneWait {
     pub scope: Option<&'static str>,
 }
 
+/// Judge one candidate's lanes. `reserve` is the request's token
+/// reserve at dispatch; surfaces without a request pass `None`
+/// and judge a one-token reserve, exactly as before.
+pub fn candidate_truth(state: &AppState, candidate: &Candidate) -> CandidateTruth {
+    candidate_truth_with_reserve(state, candidate, None)
+}
+
+pub fn candidate_truth_with_reserve(
+    state: &AppState,
+    candidate: &Candidate,
+    reserve: Option<crate::router::quota::TokenReserve>,
+) -> CandidateTruth {
+    let now_ms = crate::router::quota::now_ms();
+    let lanes = candidate_lanes(state, candidate);
+    let no_lane_reason = if lanes.is_empty() {
+        Some(candidate_no_lane_reason(state, candidate))
+    } else {
+        None
+    };
+    let reserve = reserve.unwrap_or_else(|| crate::router::quota::TokenReserve::declared(1, 0));
+    let queue_wait_ms = state.quota.limits().queue_wait_ms;
+    let rate_wait = if state.config.rate_auto_enable_api_key_providers
+        && state
+            .registry
+            .get(&candidate.provider)
+            .is_some_and(|entry| !entry.is_local)
+    {
+        state.rate.queue_wait_ms(&candidate.provider)
+    } else {
+        0
+    };
+    let rate_max_wait = state.effective_runtime_limits().rate_max_wait_ms;
+    let free_candidate = is_free_lane_candidate(candidate);
+    let warm_probe_possible = free_candidate
+        && state.config.opencode_free_session_fallback
+        && !crate::opencode_free::warm_session_candidates(&candidate.provider).is_empty();
+    let lane_truths = lanes
+        .into_iter()
+        .map(|lane| {
+            let mut components: Vec<LaneComponent> = Vec::new();
+            if rate_wait > 0 {
+                components.push(LaneComponent::new(
+                    rate_wait.min(i64::MAX as u64) as i64,
+                    "rate-queue",
+                    "provider",
+                    if rate_wait <= rate_max_wait {
+                        LaneBlockClass::Queueable
+                    } else {
+                        LaneBlockClass::Soft
+                    },
+                    3,
+                ));
+            }
+            let circuit = state.circuits.blocked_remaining_ms(&lane.circuit_key);
+            if circuit > 0 {
+                components.push(LaneComponent::new(
+                    circuit,
+                    "circuit-cooldown",
+                    "account",
+                    LaneBlockClass::Soft,
+                    1,
+                ));
+            } else if state.circuits.is_saturated(&lane.circuit_key) {
+                components.push(LaneComponent::new(
+                    0,
+                    "saturated",
+                    "account",
+                    LaneBlockClass::Queueable,
+                    0,
+                ));
+            }
+            let model_cool = state.circuits.account_model_cooldown_remaining_ms(
+                &candidate.provider,
+                &candidate.model,
+                &lane.circuit_key,
+            );
+            if model_cool > 0 {
+                components.push(LaneComponent::new(
+                    model_cool,
+                    "model-cooldown",
+                    "account-model",
+                    LaneBlockClass::Soft,
+                    2,
+                ));
+            }
+            if state
+                .circuits
+                .is_model_banned(&candidate.provider, &candidate.model)
+            {
+                components.push(LaneComponent::new(
+                    state
+                        .circuits
+                        .model_ban_remaining_ms(&candidate.provider, &candidate.model)
+                        .max(0),
+                    "model-banned",
+                    "model",
+                    LaneBlockClass::Hard,
+                    6,
+                ));
+            }
+            if let Some(bucket) = &lane.free_bucket {
+                // Free-lane gates dispatch actually enforces: the
+                // lane gate park, the per-lane learned denial, and
+                // the budget bucket. Learned/pacing/quota-tracker
+                // gates are not charged or enforced on this lane;
+                // judging them here reported blocked lanes dispatch
+                // would serve (and vice versa).
+                if let Some(until) =
+                    crate::opencode_free::lane_gate_until(now_ms as u128)
+                {
+                    components.push(LaneComponent::new(
+                        until
+                            .saturating_sub(now_ms as u128)
+                            .min(i64::MAX as u128) as i64,
+                        "free-lane-gate",
+                        "lane",
+                        LaneBlockClass::Hard,
+                        7,
+                    ));
+                }
+                let decision = crate::opencode_free::decide_for(
+                    &candidate.model,
+                    &candidate.provider,
+                    lane.account_label.as_deref(),
+                );
+                if !decision.allowed {
+                    let mut component = LaneComponent::new(
+                        decision
+                            .denial
+                            .map(|denial| {
+                                denial
+                                    .until_ms
+                                    .saturating_sub(now_ms as u128)
+                                    .min(i64::MAX as u128)
+                                    as i64
+                            })
+                            .unwrap_or(0),
+                        "free-model-denied",
+                        "model",
+                        LaneBlockClass::Hard,
+                        7,
+                    );
+                    component.unknown_reset = decision.denial.is_none();
+                    components.push(component);
+                }
+                let limits =
+                    crate::opencode_free_budget::BudgetLimits::from_config(&state.config);
+                if let Some((wait, reason)) =
+                    crate::opencode_free_budget::bucket_wait(bucket, &limits, now_ms as u128)
+                {
+                    components.push(LaneComponent::new(
+                        wait.min(i64::MAX as u128) as i64,
+                        reason,
+                        "account",
+                        if reason == "free-lane-saturated" {
+                            LaneBlockClass::Queueable
+                        } else {
+                            LaneBlockClass::Hard
+                        },
+                        4,
+                    ));
+                }
+            } else {
+                let learned_cool = state.ratelimit.cooldown_remaining_ms(
+                    &candidate.provider,
+                    &candidate.model,
+                    &lane.quota_key,
+                    now_ms,
+                );
+                let limit_set = state
+                    .quota
+                    .effective_limit_set(&candidate.provider, &lane.quota_key);
+                let pacing = state
+                    .ratelimit
+                    .pacing_block_ms(
+                        &candidate.provider,
+                        &candidate.model,
+                        &lane.quota_key,
+                        reserve,
+                        |dim| {
+                            use crate::router::ratelimit::Dimension::*;
+                            let set = limit_set.as_ref()?;
+                            match dim {
+                                Rps => set.rps,
+                                Tps => set.tps,
+                                Rpm => set.rpm,
+                                Tpm => set.tpm,
+                                Rph => set.rph,
+                                Tph => set.tph,
+                                Rpd => set.rpd,
+                                Tpd => set.tpd,
+                                Rpw => set.rpw,
+                                Tpw => set.tpw,
+                                RpMonth => set.rp_month,
+                                TpMonth => set.tp_month,
+                            }
+                            .filter(|limit| *limit > 0)
+                        },
+                        now_ms,
+                    )
+                    .unwrap_or(0);
+                let learned_wait = learned_cool.max(pacing);
+                if learned_wait > 0 {
+                    components.push(LaneComponent::new(
+                        learned_wait.min(i64::MAX as u64) as i64,
+                        if learned_cool >= pacing {
+                            "quota-cooldown"
+                        } else {
+                            "pacing"
+                        },
+                        "account-model",
+                        if learned_wait <= queue_wait_ms {
+                            LaneBlockClass::Queueable
+                        } else {
+                            LaneBlockClass::Hard
+                        },
+                        3,
+                    ));
+                }
+                match state.quota.check_with_reserve(
+                    &candidate.provider,
+                    &lane.quota_key,
+                    now_ms,
+                    reserve,
+                ) {
+                    crate::router::quota::Verdict::Allowed => {}
+                    crate::router::quota::Verdict::Exhausted {
+                        retry_after_ms, ..
+                    } => components.push(LaneComponent::new(
+                        retry_after_ms.min(i64::MAX as u64) as i64,
+                        "quota-exhausted",
+                        "account",
+                        LaneBlockClass::Hard,
+                        4,
+                    )),
+                    crate::router::quota::Verdict::Busy { retry_after_ms } => {
+                        components.push(LaneComponent::new(
+                            retry_after_ms.min(i64::MAX as u64) as i64,
+                            "quota-busy",
+                            "account",
+                            LaneBlockClass::Queueable,
+                            4,
+                        ))
+                    }
+                }
+                if let Some(reset_wait) = subscription_lane_wait_ms(state, candidate, &lane) {
+                    let mut component = LaneComponent::new(
+                        reset_wait.unwrap_or(0),
+                        "subscription-quota",
+                        "account",
+                        if reset_wait.is_some() {
+                            LaneBlockClass::Hard
+                        } else {
+                            LaneBlockClass::Soft
+                        },
+                        5,
+                    );
+                    component.unknown_reset = reset_wait.is_none();
+                    components.push(component);
+                }
+            }
+            LaneTruth { lane, components }
+        })
+        .collect();
+    CandidateTruth {
+        id: candidate.identity(),
+        provider: candidate.provider.clone(),
+        model: candidate.model.clone(),
+        quota_only: candidate.quota_only,
+        lanes: lane_truths,
+        no_lane_reason,
+        warm_probe_possible,
+    }
+}
+
+/// Per-lane wait view of one lane of the candidate's truth.
 pub fn candidate_lane_wait(
     state: &AppState,
     candidate: &Candidate,
     lane: &CandidateLane,
-    now_ms: u64,
+    _now_ms: u64,
 ) -> CandidateLaneWait {
-    // (wait, reason, scope, tie precedence): the lane frees at the
-    // longest component, so the reason names that component.
-    let mut components: Vec<(i64, &'static str, &'static str, u8)> = Vec::new();
-    let circuit = state.circuits.blocked_remaining_ms(&lane.circuit_key);
-    if circuit > 0 {
-        components.push((circuit, "circuit-cooldown", "account", 1));
-    } else if state.circuits.is_saturated(&lane.circuit_key) {
-        // Saturation is visible lane truth, not a serviceable lane:
-        // dispatch queues for the slot, health/skip name it, and the
-        // wait is unknown (0) because it frees on completion.
-        components.push((0, "saturated", "account", 0));
-    }
-    let model_cool = state.circuits.account_model_cooldown_remaining_ms(
-        &candidate.provider,
-        &candidate.model,
-        &lane.circuit_key,
-    );
-    if model_cool > 0 {
-        components.push((model_cool, "model-cooldown", "account-model", 2));
-    }
-    if state
-        .circuits
-        .is_model_banned(&candidate.provider, &candidate.model)
-    {
-        components.push((
-            state
-                .circuits
-                .model_ban_remaining_ms(&candidate.provider, &candidate.model)
-                .max(0),
-            "model-banned",
-            "model",
-            6,
-        ));
-    }
-    let learned_cool = state.ratelimit.cooldown_remaining_ms(
-        &candidate.provider,
-        &candidate.model,
-        &lane.quota_key,
-        now_ms,
-    ) as i64;
-    // Pacing judged with the operator limits admission enforces:
-    // ignoring them hid user-limit pacing from skip/health/Retry-After
-    // while admit refused on exactly that dimension.
-    let limit_set = state
-        .quota
-        .effective_limit_set(&candidate.provider, &lane.quota_key);
-    let pacing = state
-        .ratelimit
-        .pacing_block_ms(
-            &candidate.provider,
-            &candidate.model,
-            &lane.quota_key,
-            crate::router::quota::TokenReserve::declared(1, 0),
-            |dim| {
-                use crate::router::ratelimit::Dimension::*;
-                let set = limit_set.as_ref()?;
-                match dim {
-                    Rps => set.rps,
-                    Tps => set.tps,
-                    Rpm => set.rpm,
-                    Tpm => set.tpm,
-                    Rph => set.rph,
-                    Tph => set.tph,
-                    Rpd => set.rpd,
-                    Tpd => set.tpd,
-                    Rpw => set.rpw,
-                    Tpw => set.tpw,
-                    RpMonth => set.rp_month,
-                    TpMonth => set.tp_month,
-                }
-                .filter(|limit| *limit > 0)
-            },
-            now_ms,
-        )
-        .unwrap_or(0) as i64;
-    if learned_cool > 0 || pacing > 0 {
-        let (wait, reason) = if learned_cool >= pacing {
-            (learned_cool, "quota-cooldown")
-        } else {
-            (pacing, "pacing")
-        };
-        components.push((wait, reason, "account-model", 3));
-    }
-    match state
-        .quota
-        .check(&candidate.provider, &lane.quota_key, now_ms)
-    {
-        crate::router::quota::Verdict::Allowed => {}
-        crate::router::quota::Verdict::Exhausted {
-            retry_after_ms, ..
-        } => components.push((
-            retry_after_ms as i64,
-            "quota-exhausted",
-            "account",
-            4,
-        )),
-        crate::router::quota::Verdict::Busy { retry_after_ms } => {
-            components.push((retry_after_ms as i64, "quota-busy", "account", 4))
-        }
-    }
-    if let Some(bucket) = &lane.free_bucket {
-        let limits = crate::opencode_free_budget::BudgetLimits::from_config(&state.config);
-        if let Some((wait, reason)) =
-            crate::opencode_free_budget::bucket_wait(bucket, &limits, now_ms as u128)
-        {
-            components.push((wait.min(i64::MAX as u128) as i64, reason, "account", 4));
-        }
-    }
-    if let Some(reset_wait) = subscription_lane_wait_ms(state, candidate, lane) {
-        components.push((
-            reset_wait.unwrap_or(0),
-            "subscription-quota",
-            "account",
-            5,
-        ));
-    }
-    match components
-        .into_iter()
-        .max_by_key(|(wait, _, _, precedence)| (*wait, *precedence))
-    {
-        Some((wait_ms, reason, scope, _)) => CandidateLaneWait {
-            wait_ms: wait_ms.max(0),
-            reason: Some(reason),
-            scope: Some(scope),
-        },
-        None => CandidateLaneWait {
+    candidate_truth(state, candidate)
+        .lanes
+        .iter()
+        .find(|truth| &truth.lane == lane)
+        .map(|truth| truth.lane_wait())
+        .unwrap_or(CandidateLaneWait {
             wait_ms: 0,
-            reason: None,
-            scope: None,
-        },
-    }
+            reason: Some("no-lane"),
+            scope: Some("account"),
+        })
 }
 
 /// Earliest wait until some allowed lane can serve; 0 when one can
 /// serve now (or when the block's reset is unknown / no lane exists —
 /// callers that must distinguish use [`candidate_skip_reason`]).
 pub fn candidate_wait_ms(state: &AppState, candidate: &Candidate) -> i64 {
-    let now_ms = crate::router::quota::now_ms();
-    let lanes = candidate_lanes(state, candidate);
-    let waits: Vec<CandidateLaneWait> = lanes
-        .iter()
-        .map(|lane| candidate_lane_wait(state, candidate, lane, now_ms))
-        .collect();
-    if waits.iter().any(|wait| wait.reason.is_none()) {
-        return 0;
-    }
-    waits
-        .iter()
-        .map(|wait| wait.wait_ms)
-        .filter(|wait| *wait > 0)
-        .min()
-        .unwrap_or(0)
+    candidate_truth(state, candidate).wait_ms()
 }
 
-/// Known wait until some allowed lane can serve, for Retry-After:
-/// `None` when a lane can serve now, no lane exists, or the block's
-/// reset is unknown — none of those may drag the earliest wait to 0
-/// beside a sibling candidate with a known reset.
+/// Known wait until some allowed lane can serve, for Retry-After.
 pub fn candidate_known_wait_ms(state: &AppState, candidate: &Candidate) -> Option<i64> {
-    let now_ms = crate::router::quota::now_ms();
-    let lanes = candidate_lanes(state, candidate);
-    let waits: Vec<CandidateLaneWait> = lanes
-        .iter()
-        .map(|lane| candidate_lane_wait(state, candidate, lane, now_ms))
-        .collect();
-    if waits.is_empty() || waits.iter().any(|wait| wait.reason.is_none()) {
-        return None;
-    }
-    waits
-        .iter()
-        .map(|wait| wait.wait_ms)
-        .filter(|wait| *wait > 0)
-        .min()
+    candidate_truth(state, candidate).known_wait_ms()
 }
 
-/// Model-cooldown wait that actually gates this candidate: the
-/// earliest allowed lane's account-model cooldown, or 0 while any
-/// allowed lane is not cooling this model.
+/// Model-cooldown wait that actually gates this candidate.
 pub fn candidate_model_cooldown_ms(state: &AppState, candidate: &Candidate) -> i64 {
-    let lanes = candidate_lanes(state, candidate);
-    if lanes.is_empty() {
-        return 0;
-    }
-    let waits: Vec<i64> = lanes
-        .iter()
-        .map(|lane| {
-            state.circuits.account_model_cooldown_remaining_ms(
-                &candidate.provider,
-                &candidate.model,
-                &lane.circuit_key,
-            )
-        })
-        .collect();
-    if waits.iter().any(|wait| *wait <= 0) {
-        0
-    } else {
-        waits.into_iter().min().unwrap_or(0).max(0)
-    }
+    candidate_truth(state, candidate).model_cooldown_ms()
 }
 
-/// Circuit/concurrency gate for dispatch, judged on allowed lanes
-/// only: a fresh pinned account serves while a sibling cools, and a
-/// cooling pinned account is never rescued by a fresh sibling.
+/// Circuit/concurrency gate judged on allowed lanes only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateCircuitGate {
     Serviceable,
@@ -1452,128 +2119,78 @@ pub fn candidate_circuit_gate(
     state: &AppState,
     candidate: &Candidate,
 ) -> CandidateCircuitGate {
-    let lanes = candidate_lanes(state, candidate);
-    if lanes.is_empty() {
-        return CandidateCircuitGate::NoLane;
-    }
-    let mut earliest_blocked: Option<i64> = None;
-    let mut any_saturated = false;
-    for lane in &lanes {
-        let blocked = state.circuits.blocked_remaining_ms(&lane.circuit_key);
-        if blocked <= 0 && !state.circuits.is_saturated(&lane.circuit_key) {
-            return CandidateCircuitGate::Serviceable;
-        }
-        if blocked > 0 {
-            earliest_blocked = Some(earliest_blocked.map_or(blocked, |known| known.min(blocked)));
-        } else {
-            any_saturated = true;
-        }
-    }
-    // A saturated lane beside cooling lanes queues for its slot:
-    // hard-skipping on the cooling lane's reset threw away the lane
-    // that frees first (on completion, not on the reset).
-    if any_saturated {
-        return CandidateCircuitGate::Saturated;
-    }
-    match earliest_blocked {
-        Some(wait) => CandidateCircuitGate::Blocked(wait),
-        None => CandidateCircuitGate::Saturated,
-    }
+    candidate_truth(state, candidate).circuit_gate()
 }
 
 /// (tier, reset_in_ms, remaining, spendable, account_keys) for one
-/// candidate judged only on accounts that may serve it: a pin/subset
-/// naming a disabled/missing account is tier 4 (unavailable), never
-/// rescued by a healthy sibling's quota truth.
+/// candidate judged only on lanes that may serve it. Spendable is
+/// lane truth (a serviceable lane exists); account_keys are the
+/// serviceable lanes' keys, the only lanes affinity may pin to.
 fn candidate_quota(
     state: &AppState,
     candidate: &Candidate,
     now_ms: u64,
 ) -> (u8, u64, u64, bool, Vec<String>) {
-    if state
-        .circuits
-        .is_model_banned(&candidate.provider, &candidate.model)
-    {
-        let wait = state
-            .circuits
-            .model_ban_remaining_ms(&candidate.provider, &candidate.model)
-            .max(0) as u64;
-        return (3, wait, 0, false, Vec::new());
-    }
-    let lanes = candidate_lanes(state, candidate);
-    if lanes.is_empty() {
+    let truth = candidate_truth(state, candidate);
+    if truth.lanes.is_empty() {
         return (4, u64::MAX, 0, false, Vec::new());
     }
-    let mut account_keys: Vec<String> = Vec::new();
-    for lane in &lanes {
-        if !account_keys.contains(&lane.quota_key) {
-            account_keys.push(lane.quota_key.clone());
-        }
-    }
+    let account_keys = truth.serviceable_account_keys();
     let mut best: Option<(u8, u64, u64)> = None;
-    for lane in &lanes {
-        // Ordering/spendable truth is lane truth: circuit, model
-        // cooldown, learned/pacing gate, quota tracker, subscription
-        // and free-lane budget/saturation all block the lane here
-        // exactly as they block dispatch — a budget-exhausted free
-        // lane or a saturated account must not order as spendable.
-        let wait = candidate_lane_wait(state, candidate, lane, now_ms);
-        let key = if wait.reason.is_some() {
-            let reset = if wait.wait_ms > 0 {
-                wait.wait_ms as u64
-            } else if matches!(wait.reason, Some("saturated") | Some("free-lane-saturated")) {
+    for lane in &truth.lanes {
+        let key = if lane.serviceable() && !candidate.quota_only {
+            let quota_truth = state.ratelimit.account_model_quota_truth(
+                &candidate.provider,
+                &candidate.model,
+                &lane.lane.quota_key,
+                now_ms,
+            );
+            quota_tier(quota_truth, now_ms)
+        } else {
+            let reset = if lane.wait_ms() > 0 {
+                lane.wait_ms() as u64
+            } else if matches!(
+                lane.reason(),
+                Some("saturated") | Some("free-lane-saturated")
+            ) {
                 0
             } else {
                 u64::MAX
             };
             (3, reset, 0)
-        } else {
-            let truth = state.ratelimit.account_model_quota_truth(
-                &candidate.provider,
-                &candidate.model,
-                &lane.quota_key,
-                now_ms,
-            );
-            quota_tier(truth, now_ms)
         };
         if best.is_none_or(|known| key < known) {
             best = Some(key);
         }
     }
     let (tier, reset_in, remaining) = best.unwrap_or((1, u64::MAX, 0));
-    (tier, reset_in, remaining, tier <= 1, account_keys)
+    (tier, reset_in, remaining, truth.serviceable(), account_keys)
 }
 
-/// Affinity serve-credit eligibility, judged on the same spendable
-/// truth ordering uses — never raw lane/candidate counts, which
-/// credited cap windows for pools where only one lane could serve
-/// (cooling siblings, duplicate egress lanes, dead candidates).
-/// Pool half: at least two distinct serviceable lane identities
-/// for this candidate.
+/// Affinity serve-credit eligibility, judged on lane truth — never
+/// raw lane/candidate counts, which credited cap windows for pools
+/// where only one lane could serve (cooling siblings, duplicate
+/// egress lanes, dead candidates). Pool half: at least two
+/// distinct serviceable-or-queueable account identities.
 pub fn affinity_pool_eligible(state: &AppState, candidate: &Candidate) -> bool {
-    let now_ms = crate::router::quota::now_ms();
-    let mut identities: Vec<String> = Vec::new();
-    for lane in candidate_lanes(state, candidate) {
-        if candidate_lane_wait(state, candidate, &lane, now_ms)
-            .reason
-            .is_none()
-            && !identities.contains(&lane.quota_key)
-        {
-            identities.push(lane.quota_key);
+    candidate_truth(state, candidate)
+        .eligible_account_keys()
+        .len()
+        >= 2
+}
+
+/// Combo half of [`affinity_pool_eligible`]: at least two distinct
+/// candidates with a serviceable-or-queueable lane. Exact
+/// duplicates count once. Computed once per request by dispatch.
+pub fn affinity_combo_eligible(state: &AppState, candidates: &[Candidate]) -> bool {
+    let mut ids: Vec<String> = Vec::new();
+    for candidate in candidates {
+        let truth = candidate_truth(state, candidate);
+        if !truth.eligible_account_keys().is_empty() && !ids.contains(&truth.id) {
+            ids.push(truth.id);
         }
     }
-    identities.len() >= 2
-}
-
-/// Combo half of [`affinity_pool_eligible`]: at least two spendable
-/// candidates in the chain. Computed once per request by dispatch.
-pub fn affinity_combo_eligible(state: &AppState, candidates: &[Candidate]) -> bool {
-    let now_ms = crate::router::quota::now_ms();
-    candidates
-        .iter()
-        .filter(|c| candidate_quota(state, c, now_ms).3)
-        .count()
-        >= 2
+    ids.len() >= 2
 }
 
 fn group_load(state: &AppState, group: &StepGroup) -> i64 {
@@ -1811,6 +2428,58 @@ fn order_groups_with_features(
     order_groups_with_affinity(state, strategy, groups, features, cursor_key, "", None)
 }
 
+/// Stable partition by lane-truth rank after the strategy has
+/// ordered within each rank: a blocked lane never leads a lane
+/// that can serve, whatever the strategy (priority, round-robin,
+/// weighted, cost, decision…) scored it. Nested blocks stay whole;
+/// a block ranks by its best candidate.
+fn partition_groups_by_truth(state: &AppState, groups: &mut [StepGroup]) {
+    let mut ranks: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    let mut rank_of = |candidate: &Candidate| -> u8 {
+        let id = candidate.identity();
+        if let Some(rank) = ranks.get(&id) {
+            return *rank;
+        }
+        let rank = candidate_truth(state, candidate).order_rank();
+        ranks.insert(id, rank);
+        rank
+    };
+    // Within a nested block too: its blocked members tail its
+    // serviceable ones, strategy order preserved inside a rank.
+    for group in groups.iter_mut() {
+        let mut indexed: Vec<(u8, usize, Candidate)> = group
+            .candidates
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, candidate)| (rank_of(&candidate), index, candidate))
+            .collect();
+        indexed.sort_by_key(|(rank, index, _)| (*rank, *index));
+        group.candidates = indexed.into_iter().map(|(_, _, c)| c).collect();
+    }
+    let group_ranks: Vec<u8> = groups
+        .iter()
+        .map(|group| {
+            group
+                .candidates
+                .iter()
+                .map(&mut rank_of)
+                .min()
+                .unwrap_or(3)
+        })
+        .collect();
+    let mut indexed: Vec<(u8, usize, StepGroup)> = groups
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, group)| (group_ranks[index], index, group))
+        .collect();
+    indexed.sort_by_key(|(rank, index, _)| (*rank, *index));
+    for (slot, (_, _, group)) in indexed.into_iter().enumerate() {
+        groups[slot] = group;
+    }
+}
+
 fn order_groups_with_affinity(
     state: &AppState,
     strategy: &str,
@@ -1830,6 +2499,7 @@ fn order_groups_with_affinity(
         .map(|(i, _)| i)
         .collect();
     if slots.len() <= 1 {
+        partition_groups_by_truth(state, &mut groups);
         return groups;
     }
     let mut sub: Vec<StepGroup> = slots.iter().map(|&i| groups[i].clone()).collect();
@@ -2099,6 +2769,7 @@ fn order_groups_with_affinity(
                         flat.push((
                             group_index,
                             crate::router::selection::ComboAffinityCandidate {
+                                candidate_id: candidate.identity(),
                                 provider: candidate.provider.clone(),
                                 model: candidate.model.clone(),
                                 spendable,
@@ -2140,6 +2811,7 @@ fn order_groups_with_affinity(
     for (slot, idx) in slots.iter().enumerate() {
         groups[*idx] = sub[slot].clone();
     }
+    partition_groups_by_truth(state, &mut groups);
     groups
 }
 
@@ -3021,6 +3693,34 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
     filtered
 }
 
+/// Can an unrestricted `auto/*` step serve `provider`? This is the
+/// combo-usage (delete-warning) view of [`auto_candidates`], answered
+/// for one provider without building the whole roster per dashboard
+/// card. `auto/best` is exact: the roster holds one candidate per
+/// keyed provider with a non-hidden model. `auto/free` counts every
+/// keyed provider with a non-hidden zero-cost model: dispatch ranks
+/// that pool and caps it at [`AUTO_FREE_MAX_CANDIDATES`], but a
+/// provider ranked past the cap today enters the roster when a
+/// higher-ranked model retires, so warning on it is the safe side
+/// (the same reason disabled combos/steps and unknown pins count).
+pub fn auto_usage_contains(state: &AppState, canonical: &str, provider: &str) -> bool {
+    if !state.providers_with_keys().iter().any(|id| id == provider) {
+        return false;
+    }
+    let models = state.models_for_provider(provider);
+    if canonical == "auto/free" {
+        let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
+        models.iter().any(|model| {
+            !state.model_is_hidden(provider, model)
+                && is_free_model_with(&merged_free, provider, model)
+        })
+    } else {
+        models
+            .iter()
+            .any(|model| !state.model_is_hidden(provider, model))
+    }
+}
+
 /// Parse against the live prefix registry (custom prefixes, catalogue
 /// defaults, static aliases, dynamic registry ids) — see
 /// [`AppState::parse_model`].
@@ -3533,74 +4233,7 @@ pub struct ComboSkipReason {
 /// would: circuit/cooldown, model ban or cooldown, a missing pinned
 /// connection, or the quota-only reserve gate.
 pub fn candidate_skip_reason(state: &AppState, candidate: &Candidate) -> Option<String> {
-    if candidate.quota_only {
-        return Some(
-            "quota-only fallback held until an earlier candidate exhausts quota".to_string(),
-        );
-    }
-    // One lane truth with dispatch/health: pin and subset both apply
-    // (pin must belong to this provider and sit inside the subset),
-    // an empty eligible set is a skip — never a quota bypass — and
-    // circuit/model/quota gates judge allowed lanes only.
-    let lanes = candidate_lanes(state, candidate);
-    if lanes.is_empty() {
-        return Some(candidate_no_lane_reason(state, candidate));
-    }
-    let now_ms = crate::router::quota::now_ms();
-    let waits: Vec<CandidateLaneWait> = lanes
-        .iter()
-        .map(|lane| candidate_lane_wait(state, candidate, lane, now_ms))
-        .collect();
-    if waits.iter().any(|wait| wait.reason.is_none()) {
-        return None;
-    }
-    // Earliest lane to free names the reason; a block with an unknown
-    // reset (wait 0, reason set) still counts as blocked.
-    let earliest = waits
-        .iter()
-        .min_by_key(|wait| match wait.reason {
-            // Saturation frees on completion: sooner than any known
-            // reset beside it, unlike an unknown subscription reset.
-            Some("saturated") | Some("free-lane-saturated") => 0,
-            _ if wait.wait_ms > 0 => wait.wait_ms,
-            _ => i64::MAX,
-        })
-        .expect("lanes non-empty");
-    let wait = earliest.wait_ms;
-    Some(match earliest.reason {
-        Some("model-banned") => format!("model banned, retry in {wait}ms"),
-        Some("subscription-quota") if wait > 0 => {
-            format!("subscription quota exhausted, resets in {wait}ms")
-        }
-        Some("subscription-quota") => "subscription quota exhausted".to_string(),
-        Some("quota-exhausted") => format!(
-            "quota exhausted for every eligible account of {}, retry in {wait}ms",
-            candidate.provider
-        ),
-        Some("quota-busy") => format!(
-            "every eligible account of {} is busy, retry in {wait}ms",
-            candidate.provider
-        ),
-        Some("quota-cooldown") | Some("pacing") => {
-            format!("learned rate-limit gate on every eligible account, retry in {wait}ms")
-        }
-        Some("model-cooldown") => {
-            format!("model cooling on every eligible account, retry in {wait}ms")
-        }
-        Some("saturated") | Some("free-lane-saturated") => {
-            format!(
-                "every eligible account of {} is at its concurrency cap",
-                candidate.provider
-            )
-        }
-        Some("free-lane-budget") => {
-            format!("free-lane budget exhausted, retry in {wait}ms")
-        }
-        Some("free-lane-egress-cooldown") => {
-            format!("free-lane egress cooling, retry in {wait}ms")
-        }
-        _ => format!("provider unavailable, retry in {wait}ms"),
-    })
+    candidate_truth(state, candidate).skip_reason()
 }
 
 /// Per-step skip reasons for a combo definition (saved or unsaved), so a
@@ -5532,6 +6165,98 @@ mod tests {
     }
 
     #[test]
+    fn free_lane_denial_and_gate_are_truth_gates_not_reclassification() {
+        let _guard = crate::opencode_free::test_lock();
+        crate::opencode_free::reset_for_tests();
+        crate::opencode_free::install_live(vec!["lane-gate-free".to_string()]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        *state.free_lane_opt_in.write().unwrap() = crate::opencode_free::FreeLaneOptIn {
+            enabled: true,
+            source: "settings",
+        };
+        let account = |id: &str, designated: bool, key: Option<&str>| {
+            crate::state::AccountCredential {
+                free_lane_account: designated,
+                connection_id: id.into(),
+                name: id.into(),
+                api_key: key.map(str::to_string),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                proxy_url: None,
+            }
+        };
+        state.refresh_account_pool(
+            "opencode",
+            vec![
+                account("paid", false, Some("sk-paid")),
+                account("free", true, Some("sk-free")),
+            ],
+        );
+        let candidate = Candidate {
+            provider: "opencode".into(),
+            model: "lane-gate-free".into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+            pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
+            expansion_truncated: false,
+        };
+        assert!(candidate_truth(&state, &candidate).serviceable());
+        // A learned region denial gates the free lane; it must not
+        // reclassify the candidate as ordinary (paid sibling lane).
+        crate::opencode_free::record_verdict(
+            "lane-gate-free",
+            "opencode",
+            403,
+            r#"{"error":{"type":"RegionError"}}"#,
+            None,
+        );
+        let truth = candidate_truth(&state, &candidate);
+        assert!(!truth.serviceable());
+        assert_eq!(truth.disposition(), DispatchDisposition::HardSkip);
+        assert!(
+            truth
+                .lanes
+                .iter()
+                .all(|lane| lane.lane.connection_id.as_deref() != Some("paid")),
+            "denied free model must never offer the undesignated account"
+        );
+        assert!(truth
+            .skip_reason()
+            .is_some_and(|reason| reason.contains("denied")));
+        // Lane gate park is a truth gate on every free lane.
+        crate::opencode_free::reset_for_tests();
+        crate::opencode_free::install_live(vec!["lane-gate-free".to_string()]);
+        crate::opencode_free::note_lane_gate(crate::time::now_ms_u128());
+        let truth = candidate_truth(&state, &candidate);
+        assert_eq!(truth.disposition(), DispatchDisposition::HardSkip);
+        assert!(truth
+            .skip_reason()
+            .is_some_and(|reason| reason.contains("gate parked")));
+        crate::opencode_free::reset_for_tests();
+        // Credential-less designated account in key mode: no lane,
+        // and the reason names the credential, not the designation.
+        state.refresh_account_pool("opencode", vec![account("free", true, None)]);
+        state.config.opencode_free_credential_mode =
+            crate::opencode_free_budget::CredentialMode::Key;
+        let truth = candidate_truth(&state, &candidate);
+        assert_eq!(truth.disposition(), DispatchDisposition::NoLane);
+        assert!(truth
+            .skip_reason()
+            .is_some_and(|reason| reason.contains("no usable credential")));
+        crate::opencode_free::reset_for_tests();
+    }
+
+    #[test]
     fn saturation_is_visible_and_mixed_lanes_queue_not_block() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
@@ -5583,6 +6308,239 @@ mod tests {
         // lanes: one saturated + one cooling = no eligible pool.
         assert!(!affinity_pool_eligible(&state, &candidate));
         assert!(!affinity_combo_eligible(&state, std::slice::from_ref(&candidate)));
+    }
+
+    #[test]
+    fn candidate_identity_distinguishes_sibling_pins_not_duplicates() {
+        let base = Candidate {
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+            pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
+            expansion_truncated: false,
+        };
+        let mut pin_a = base.clone();
+        pin_a.pinned_connection_id = Some("conn-a".into());
+        let mut pin_b = base.clone();
+        pin_b.pinned_connection_id = Some("conn-b".into());
+        assert_ne!(pin_a.identity(), pin_b.identity());
+        assert_ne!(pin_a.identity(), base.identity());
+        let mut subset_ab = base.clone();
+        subset_ab.allowed_connection_ids = vec!["conn-b".into(), "conn-a".into(), "conn-a".into()];
+        let mut subset_ba = base.clone();
+        subset_ba.allowed_connection_ids = vec!["conn-a".into(), "conn-b".into()];
+        assert_eq!(subset_ab.identity(), subset_ba.identity());
+        // Delimiter-bearing ids cannot collide across fields.
+        let mut tricky = base.clone();
+        tricky.provider = "openai;5:gpt-4o".into();
+        tricky.model = "x".into();
+        assert_ne!(tricky.identity(), base.identity());
+    }
+
+    #[test]
+    fn lane_truth_surfaces_agree_across_generated_lane_states() {
+        use LaneBlockClass::*;
+        let component = |wait: i64, reason: &'static str, class: LaneBlockClass| {
+            LaneComponent::new(wait, reason, "account", class, 1)
+        };
+        let mut subscription_unknown = component(0, "subscription-quota", Soft);
+        subscription_unknown.unknown_reset = true;
+        // Every lane-state family dispatch/health/skip/order/
+        // affinity/probe must judge identically.
+        let variants: Vec<Vec<LaneComponent>> = vec![
+            vec![],
+            vec![component(0, "saturated", Queueable)],
+            vec![component(200, "rate-queue", Queueable)],
+            vec![component(5_000, "circuit-cooldown", Soft)],
+            vec![component(5_000, "model-cooldown", Soft)],
+            vec![subscription_unknown],
+            vec![component(60_000, "quota-exhausted", Hard)],
+            vec![component(10_000, "model-banned", Hard)],
+            vec![
+                component(5_000, "circuit-cooldown", Soft),
+                component(60_000, "quota-exhausted", Hard),
+            ],
+            vec![
+                component(0, "saturated", Queueable),
+                component(60_000, "quota-exhausted", Hard),
+            ],
+            vec![
+                component(200, "rate-queue", Queueable),
+                component(5_000, "circuit-cooldown", Soft),
+            ],
+        ];
+        let lane = |index: usize, components: Vec<LaneComponent>| LaneTruth {
+            lane: CandidateLane {
+                connection_id: Some(format!("conn-{index}")),
+                account_label: Some(format!("conn-{index}")),
+                quota_key: format!("conn-{index}"),
+                circuit_key: format!("openai#conn-{index}"),
+                free_bucket: None,
+            },
+            components,
+        };
+        for (a_index, a) in variants.iter().enumerate() {
+            for (b_index, b) in variants.iter().enumerate() {
+                let lanes = vec![lane(0, a.clone()), lane(1, b.clone())];
+                let truth = CandidateTruth {
+                    id: "test".into(),
+                    provider: "openai".into(),
+                    model: "gpt-4o".into(),
+                    quota_only: false,
+                    lanes: lanes.clone(),
+                    no_lane_reason: None,
+                    warm_probe_possible: false,
+                };
+                let ctx = format!("lane states {a_index}x{b_index}");
+                let any_serviceable = lanes.iter().any(|l| l.serviceable());
+                assert_eq!(truth.serviceable(), any_serviceable, "{ctx}");
+                assert_eq!(truth.skip_reason().is_none(), any_serviceable, "{ctx}");
+                let any_proceed = lanes
+                    .iter()
+                    .any(|l| l.serviceable() || l.queueable_only());
+                let expected_disposition = if any_proceed {
+                    DispatchDisposition::Proceed
+                } else if lanes.iter().any(|l| l.soft_only()) {
+                    DispatchDisposition::SoftSkip
+                } else {
+                    DispatchDisposition::HardSkip
+                };
+                assert_eq!(truth.disposition(), expected_disposition, "{ctx}");
+                let expected_rank = if any_serviceable {
+                    0
+                } else if any_proceed {
+                    1
+                } else if expected_disposition == DispatchDisposition::SoftSkip {
+                    2
+                } else {
+                    3
+                };
+                assert_eq!(truth.order_rank(), expected_rank, "{ctx}");
+                assert_eq!(
+                    truth.dispatch_lane_ids().len(),
+                    lanes
+                        .iter()
+                        .filter(|l| l.serviceable() || l.queueable_only())
+                        .count(),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    truth.probe_lane_ids().len(),
+                    lanes.iter().filter(|l| !l.hard_blocked()).count(),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    truth.eligible_account_keys().len(),
+                    lanes
+                        .iter()
+                        .filter(|l| l.serviceable() || l.queueable_only())
+                        .count(),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    truth.serviceable_account_keys().len(),
+                    lanes.iter().filter(|l| l.serviceable()).count(),
+                    "{ctx}"
+                );
+                if any_serviceable {
+                    assert_eq!(truth.known_wait_ms(), None, "{ctx}");
+                    assert_eq!(truth.wait_ms(), 0, "{ctx}");
+                } else {
+                    // Known wait is the earliest lane freeing whose
+                    // reset is published; unknown lanes never drag
+                    // it to a promise.
+                    let expected = lanes
+                        .iter()
+                        .filter_map(|l| l.known_wait_ms())
+                        .filter(|wait| *wait > 0)
+                        .min();
+                    assert_eq!(truth.known_wait_ms(), expected, "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_lane_gates_never_mix_into_a_serviceable_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let account = |id: &str| crate::state::AccountCredential {
+            free_lane_account: false,
+            connection_id: id.into(),
+            name: id.into(),
+            api_key: Some(format!("sk-{id}")),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: None,
+        };
+        state.refresh_account_pool("openai", vec![account("conn-a"), account("conn-b")]);
+        // conn-a cools only this model; conn-b's circuit cools.
+        // Per-gate any-lane judging passed both gates; no single
+        // lane can serve.
+        state.circuits.record_account_model_failure(
+            "openai",
+            "gpt-4o",
+            "openai#conn-a",
+            crate::errors::FailureKind::RateLimit,
+            false,
+        );
+        state.circuits.record_failure(
+            "openai#conn-b",
+            crate::errors::FailureKind::RateLimit,
+            false,
+            crate::registry::AuthType::ApiKey,
+        );
+        let candidate = Candidate {
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+            pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
+            expansion_truncated: false,
+        };
+        let truth = candidate_truth(&state, &candidate);
+        assert!(!truth.serviceable());
+        assert_eq!(truth.disposition(), DispatchDisposition::SoftSkip);
+        assert!(truth.skip_reason().is_some());
+        assert!(!affinity_pool_eligible(&state, &candidate));
+        assert!(truth.dispatch_lane_ids().is_empty());
+        assert_eq!(truth.probe_lane_ids().len(), 2);
+        // Affinity keys name serviceable lanes only: with conn-b
+        // fresh again, only conn-b is pin-eligible.
+        state.circuits.record_success("openai#conn-b");
+        let (_, _, _, spendable, account_keys) =
+            candidate_quota(&state, &candidate, crate::router::quota::now_ms());
+        assert!(spendable);
+        assert_eq!(account_keys, vec!["conn-b".to_string()]);
+        // Ordering: the blocked pin never leads the fresh pin,
+        // even under declared priority order.
+        let mut blocked_pin = candidate.clone();
+        blocked_pin.pinned_connection_id = Some("conn-a".into());
+        let mut fresh_pin = candidate.clone();
+        fresh_pin.pinned_connection_id = Some("conn-b".into());
+        let ordered = order_candidates(&state, "priority", vec![blocked_pin, fresh_pin]);
+        assert_eq!(
+            ordered[0].pinned_connection_id.as_deref(),
+            Some("conn-b"),
+            "blocked lane must not lead ordering"
+        );
     }
 
     #[test]

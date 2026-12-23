@@ -1085,30 +1085,29 @@ fn request_error_failover(err: &ApiError) -> bool {
     .any(|known| message.contains(known))
 }
 
-/// Pair each candidate's upstream Retry-After signal with that same
-/// candidate's internal gate wait (max within a candidate), then take
-/// the earliest candidate to free (min across candidates). Mixing
-/// the smallest signal of one lane with the smallest gate of another
-/// told clients to retry at an instant no lane could serve.
-/// `extras` are request-level waits with no candidate pairing left
-/// (quota-gate earliest reset, rate-queue floor): each is its own
-/// lane freeing, so they join the min, never max against a sibling.
-fn paired_retry_after_ms(
-    per_candidate: &[(Option<i64>, Option<i64>)],
-    extras: &[i64],
-) -> i64 {
-    per_candidate
+/// Pair each lane's upstream Retry-After signal with that same
+/// lane's internal gate wait (max within a lane), then take the
+/// earliest lane to free (min across lanes). Mixing the smallest
+/// signal of one account with the smallest gate of its sibling
+/// told clients to retry at an instant no lane could serve, and
+/// request-level extras (quota-gate earliest, rate floor) did the
+/// same unpaired — those waits are lane components now and pair
+/// here like every other gate. A lane entry is
+/// `(signal, known_internal_wait)`: serviceable lanes enter as
+/// `(signal, Some(0))` and free now; unknown-reset lanes enter
+/// with `None` internal and never promise an instant.
+fn paired_retry_after_ms(per_lane: &[(Option<i64>, Option<i64>)]) -> i64 {
+    per_lane
         .iter()
         .filter_map(|(signal, internal)| match (signal, internal) {
+            (_, Some(0)) => Some(0),
             (Some(signal), Some(internal)) => Some((*signal).max(*internal)),
-            (Some(signal), None) => Some(*signal),
             (None, Some(internal)) => Some(*internal),
-            (None, None) => None,
+            (_, None) => None,
         })
-        .chain(extras.iter().copied())
-        .filter(|ms| *ms > 0)
         .min()
         .unwrap_or(0)
+        .max(0)
 }
 
 /// Handle a chat-family request end-to-end and produce the downstream reply.
@@ -2453,7 +2452,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // Also the pre-filtered shapes: auto/free (and a bare free-lane
         // model id) resolve empty because listings already hid the lane.
         let lane_was_the_target = combo::canonical_auto_name(&req.model_str) == Some("auto/free")
-            || crate::opencode_free::decide(&req.model_str, "opencode").allowed;
+            || crate::opencode_free::free_lane_eligible(&req.model_str, "opencode");
         if candidates.is_empty() && (before > 0 || lane_was_the_target) {
             return crate::errors::ApiError::free_lane_opt_in_required()
                 .into_response_for(req.inbound_format);
@@ -2722,7 +2721,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let mut lanes: Vec<(String, ApiError)> = Vec::new();
     // Upstream Retry-After signal per candidate index, paired with
     // that candidate's internal gate at terminal time.
-    let mut lane_signals: Vec<(usize, i64)> = Vec::new();
+    // (candidate identity, lane quota key, signal ms): Retry-After
+    // pairs a signal only with its own lane's gate.
+    let mut lane_signals: Vec<(String, String, i64)> = Vec::new();
     let mut last_account_label: Option<String> = None;
     // Human-readable reasons for candidates that were never dispatched.
     let mut skipped: Vec<String> = Vec::new();
@@ -2733,7 +2734,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Candidates declined only because of a soft gate (provider cooldown /
     // open breaker / rate queue). They stay eligible for the half-open probe
     // pass below, so a transient breaker can no longer hard-fail a combo.
-    let mut soft_skipped: Vec<(String, String)> = Vec::new();
+    // Candidate identities (provider+model+restriction), never
+    // bare provider/model: a sibling pin must not claim another
+    // candidate's soft skip or spend its probe.
+    let mut soft_skipped: Vec<String> = Vec::new();
     let combo_name = candidates
         .first()
         .and_then(|c| c.combo.clone())
@@ -2760,7 +2764,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // chain for the whole cooldown window, which turns a single transient
         // upstream failure into "attempts: 0" hard failures for every combo
         // that happens to list that provider.
-        let mut probed_providers: Vec<String> = Vec::new();
+        let mut probed_candidates: Vec<String> = Vec::new();
         // A queue, not a plain iteration: a retryable failure with retry
         // budget left re-queues the same candidate at the front (marked
         // `is_retry`, which bypasses the cooldown that failure recorded).
@@ -2830,152 +2834,154 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 last_err = Some(ApiError::unknown_provider(500, &cand.provider));
                 continue;
             };
+            // ONE lane truth for this candidate, judged with the
+            // request's real token reserve: disposition, draw
+            // filter, affinity eligibility and skip wording all
+            // derive from it. Gates are never mixed across lanes.
+            let reserved_tokens = {
+                let prompt = req_body_tokens(&req);
+                match crate::translate::helpers::request_output_tokens(&req.body) {
+                    Some(output) => TokenReserve::declared(prompt, output.max(0) as u64),
+                    None => TokenReserve::assumed(prompt, 4096),
+                }
+            };
+            let truth =
+                combo::candidate_truth_with_reserve(&state, cand, Some(reserved_tokens));
+            let allowed_lane_ids: Vec<String>;
             if probe {
-                // Hard gates still apply while probing: only candidates that the
-                // normal pass skipped for a soft reason may be retried, and
-                // only the first such candidate of each provider.
-                if !soft_skipped
-                    .iter()
-                    .any(|(p, m)| p == &cand.provider && m == &cand.model)
-                {
+                // Hard gates still apply while probing: only this
+                // exact candidate (identity, restriction included)
+                // soft-skipped in the normal pass may be retried,
+                // once, and only on lanes with no hard component.
+                if !soft_skipped.iter().any(|id| id == &truth.id) {
                     continue;
                 }
-                if probed_providers
-                    .iter()
-                    .any(|p| p == &format!("{}|{}", cand.provider, cand.model))
-                {
+                if probed_candidates.iter().any(|id| id == &truth.id) {
                     continue;
                 }
-                // Atomic single-flight: one probe per provider across all
-                // concurrent requests, not one per request. Without the
-                // claim every request probed through the cooldown and the
-                // breaker/limiters never actually gated anything.
-                if !state.circuits.try_claim_probe(&cand.provider, &cand.model) {
+                allowed_lane_ids = truth.probe_lane_ids();
+                if allowed_lane_ids.is_empty() {
+                    skipped.push(format!(
+                        "{}/{} ({})",
+                        cand.provider,
+                        cand.model,
+                        truth
+                            .skip_reason()
+                            .unwrap_or_else(|| "unavailable".to_string())
+                    ));
+                    continue;
+                }
+                // Atomic single-flight: one probe per candidate
+                // identity across all concurrent requests, not one
+                // per request and not one per provider/model (a
+                // sibling pin's probe is its own).
+                if !state.circuits.try_claim_probe(&truth.id) {
                     skipped.push(format!(
                         "{}/{} (half-open probe already in flight)",
                         cand.provider, cand.model
                     ));
                     continue;
                 }
-                probed_providers.push(format!("{}|{}", cand.provider, cand.model));
+                probed_candidates.push(truth.id.clone());
+            } else if is_retry {
+                // Combo retry bypasses the circuit/model cooldown
+                // its own failure recorded; every other gate in
+                // lane truth still applies to the draw.
+                allowed_lane_ids = truth.retry_lane_ids();
+                if allowed_lane_ids.is_empty() {
+                    skipped.push(format!(
+                        "{}/{} ({})",
+                        cand.provider,
+                        cand.model,
+                        truth
+                            .skip_reason()
+                            .unwrap_or_else(|| "unavailable".to_string())
+                    ));
+                    continue;
+                }
             } else {
-                let mut circuit_gate = if is_retry {
-                    combo::CandidateCircuitGate::Serviceable
-                } else {
-                    combo::candidate_circuit_gate(&state, cand)
-                };
-                // Saturation queues for a slot (bounded by the same
-                // queue window quota-busy uses), never hard-skips into
-                // the prober and never dispatches over the cap.
-                if circuit_gate == combo::CandidateCircuitGate::Saturated {
-                    let mut waited_ms = 0u64;
-                    while circuit_gate == combo::CandidateCircuitGate::Saturated {
-                        let Some(slice) = quota_slice_after(waited_ms, queue_wait_ms) else {
-                            break;
-                        };
-                        tokio::time::sleep(Duration::from_millis(slice)).await;
-                        waited_ms = waited_ms.saturating_add(slice);
-                        circuit_gate = combo::candidate_circuit_gate(&state, cand);
+                match truth.disposition() {
+                    combo::DispatchDisposition::Proceed => {
+                        allowed_lane_ids = truth.dispatch_lane_ids();
                     }
-                    if circuit_gate == combo::CandidateCircuitGate::Saturated {
-                        quota_gate.note_busy(1_000);
-                        skipped.push(format!(
-                            "{}/{} (every eligible account at its concurrency cap)",
-                            cand.provider, cand.model
-                        ));
-                        continue;
-                    }
-                }
-                if let combo::CandidateCircuitGate::Blocked(wait) = circuit_gate {
-                    tracing::debug!(provider = %crate::sanitize_log_field(&cand.provider), wait_ms = wait, "candidate skipped: circuit open / cooldown / concurrency");
-                    skipped.push(format!(
-                        "{}/{} (unavailable, retry in {}ms)",
-                        cand.provider, cand.model, wait
-                    ));
-                    soft_skipped.push((cand.provider.clone(), cand.model.clone()));
-                    continue;
-                }
-                if state.circuits.is_model_banned(&cand.provider, &cand.model) {
-                    tracing::debug!(provider = %crate::sanitize_log_field(&cand.provider), model = %cand.model, "candidate skipped: model banned");
-                    skipped.push(format!("{}/{} (model banned)", cand.provider, cand.model));
-                    continue;
-                }
-                // A model-level cooldown is per *account*: a 429 answers one API
-                // key, and a sibling account usually still has quota for the
-                // same id. Skip only when every account this candidate may
-                // use is cooling this model — a fresh pinned account serves
-                // while siblings cool, and the wait is the earliest allowed
-                // lane's reset, never the provider-wide verdict's.
-                let model_cool_wait = if is_retry {
-                    0
-                } else {
-                    combo::candidate_model_cooldown_ms(&state, cand)
-                };
-                if model_cool_wait > 0 {
-                    tracing::debug!(
-                        provider = %cand.provider, model = %cand.model, wait_ms = model_cool_wait,
-                        "candidate skipped: every eligible account is cooling this model"
-                    );
-                    skipped.push(format!(
-                        "{}/{} (model cooling on every eligible account, retry in {}ms)",
-                        cand.provider, cand.model, model_cool_wait
-                    ));
-                    soft_skipped.push((cand.provider.clone(), cand.model.clone()));
-                    continue;
-                }
-                // Subscription quota discovered from the provider's usage
-                // endpoint: an exhausted window sends the combo to the next
-                // candidate instead of burning a request on a guaranteed 429.
-                // A stale reading never gates; only paid ids draw against
-                // the subscription. A window that published its reset time
-                // provably cannot serve before then, so the candidate is
-                // dropped hard; no known reset stays soft-skipped so the
-                // half-open probe can still escape it. Judged on allowed
-                // accounts only (combo::subscription_exhausted_wait_ms).
-                if let Some(reset_wait) = combo::subscription_exhausted_wait_ms(&state, cand) {
-                    let resets_ms = reset_wait.unwrap_or(0);
-                    tracing::debug!(
-                        provider = %cand.provider, model = %cand.model, resets_ms,
-                        "candidate skipped: subscription quota exhausted"
-                    );
-                    skipped.push(format!(
-                        "{}/{} (subscription quota exhausted, resets in {}ms)",
-                        cand.provider, cand.model, resets_ms
-                    ));
-                    if reset_wait.is_none() {
-                        soft_skipped.push((cand.provider.clone(), cand.model.clone()));
-                    }
-                    continue;
-                }
-                // rate gate: the original queues up to maxWaitMs before failing the
-                // dispatch; local providers bypass the interval limiter entirely.
-                if state.config.rate_auto_enable_api_key_providers && !entry.is_local {
-                    let granted = state
-                        .rate
-                        .wait_permit(
-                            &cand.provider,
-                            Duration::from_millis(
-                                state.effective_runtime_limits().rate_max_wait_ms,
-                            ),
-                        )
-                        .await;
-                    if !granted {
-                        tracing::debug!(provider = %crate::sanitize_log_field(&cand.provider), "candidate skipped: rate queue wait exceeded");
-                        // Honesty: a queue that waited the full
-                        // max-wait and still refused is a rate
-                        // limit, so the terminal verdict is 429
-                        // with Retry-After, not a generic 503.
-                        quota_gate.note_exhausted(
-                            state.rate.next_slot_ms(&cand.provider).max(1),
-                            "rpm",
+                    disposition => {
+                        let reason = truth
+                            .skip_reason()
+                            .unwrap_or_else(|| "unavailable".to_string());
+                        tracing::debug!(
+                            provider = %crate::sanitize_log_field(&cand.provider),
+                            model = %cand.model,
+                            reason = %reason,
+                            "candidate skipped by lane truth"
                         );
-                        skipped.push(format!(
-                            "{}/{} (rate queue wait exceeded)",
-                            cand.provider, cand.model
-                        ));
-                        soft_skipped.push((cand.provider.clone(), cand.model.clone()));
+                        skipped.push(format!("{}/{} ({reason})", cand.provider, cand.model));
+                        // Local quota exhaustion is quota exhaustion:
+                        // it names the terminal 429 and unlocks a
+                        // quota-only reserve, exactly as an upstream
+                        // quota verdict does.
+                        if let Some(earliest) = truth.earliest_lane() {
+                            let wait = earliest.wait_ms().max(1) as u64;
+                            match earliest.reason() {
+                                Some("quota-exhausted") => {
+                                    quota_gate.note_exhausted(wait, "quota");
+                                    quota_seen = true;
+                                }
+                                Some("free-lane-budget") => {
+                                    quota_gate.note_exhausted(wait, "free-lane-budget");
+                                    quota_seen = true;
+                                }
+                                Some("subscription-quota") if earliest.wait_ms() > 0 => {
+                                    quota_seen = true;
+                                }
+                                Some("rate-queue") => {
+                                    quota_gate.note_exhausted(wait, "rpm");
+                                }
+                                Some("quota-cooldown") | Some("pacing") => {
+                                    quota_gate.note_exhausted(wait, "learned-rate-limit");
+                                }
+                                Some("quota-busy") | Some("saturated")
+                                | Some("free-lane-saturated") => {
+                                    quota_gate.note_busy(wait);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if disposition == combo::DispatchDisposition::SoftSkip
+                            && !soft_skipped.iter().any(|id| id == &truth.id)
+                        {
+                            soft_skipped.push(truth.id.clone());
+                        }
                         continue;
                     }
+                }
+            }
+            // Rate gate (normal pass and combo retry alike): queue up to maxWaitMs before failing
+            // the dispatch; local providers bypass the interval
+            // limiter entirely. Lane truth already judged the
+            // queue wait; this takes the actual slot.
+            if !probe && state.config.rate_auto_enable_api_key_providers && !entry.is_local {
+                let granted = state
+                    .rate
+                    .wait_permit(
+                        &cand.provider,
+                        Duration::from_millis(
+                            state.effective_runtime_limits().rate_max_wait_ms,
+                        ),
+                    )
+                    .await;
+                if !granted {
+                    quota_gate.note_exhausted(
+                        state.rate.queue_wait_ms(&cand.provider).max(1),
+                        "rpm",
+                    );
+                    skipped.push(format!(
+                        "{}/{} (rate queue wait exceeded)",
+                        cand.provider, cand.model
+                    ));
+                    if !soft_skipped.iter().any(|id| id == &truth.id) {
+                        soft_skipped.push(truth.id.clone());
+                    }
+                    continue;
                 }
             }
             if probe {
@@ -2992,7 +2998,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         .await;
                     if !granted {
                         quota_gate.note_exhausted(
-                            state.rate.next_slot_ms(&cand.provider).max(1),
+                            state.rate.queue_wait_ms(&cand.provider).max(1),
                             "rpm",
                         );
                         skipped.push(format!(
@@ -3035,7 +3041,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // credential rotation OR their own verdict in below.
             let candidate_is_fallback =
                 probe || is_retry || !skipped.is_empty() || !lanes.is_empty();
-            let pool_eligible = combo::affinity_pool_eligible(&state, cand);
+            let pool_eligible = truth.eligible_account_keys().len() >= 2;
             let affinity_serve = AffinityServeContext {
                 key: affinity_key.clone(),
                 est_prefix_tokens,
@@ -3043,18 +3049,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 pool_eligible,
                 combo_eligible,
             };
-            let outcome = if is_opencode_free_lane(&cand.provider, &cand.model)
-                && cand.account_restricted()
-                && !state
-                    .accounts_for(&cand.provider)
-                    .iter()
-                    .any(|account| cand.account_allowed(&account.connection_id))
-            {
-                // Pinned/subset free-lane step whose connections are gone/disabled:
-                // skip the candidate (fail over) instead of reporting the
-                // lane's quota as spent.
-                AttemptOutcome::Undispatchable(None)
-            } else if is_opencode_free_lane(&cand.provider, &cand.model) {
+            let outcome = if is_opencode_free_lane(&cand.provider, &cand.model) {
                 let (account, result) = try_free_lane_candidate(
                     &state,
                     &req,
@@ -3066,6 +3061,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     &attempt_budget,
                     candidate_is_fallback,
                     &affinity_serve,
+                    &allowed_lane_ids,
                 )
                 .await;
                 let restriction = if cand.pinned_connection_id.is_some() {
@@ -3082,36 +3078,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 };
                 AttemptOutcome::Dispatched(account, result, reason)
             } else {
-                let mut accounts_left = state
-                    .accounts_for(&cand.provider)
-                    .iter()
-                    .filter(|a| cand.account_allowed(&a.connection_id))
-                    .count()
-                    .max(1);
+                // Rotation/queue budget counts lanes truth cleared,
+                // not raw accounts: a saturated cleared lane beside
+                // a blocked sibling must queue for its slot, not
+                // exhaust its rotation on the sibling it may not draw.
+                let mut accounts_left = allowed_lane_ids.len().max(1);
                 let mut tried_keys: Vec<String> = Vec::new();
-                // Non-streamed requests reserve their estimated tokens at
-                // admission so a concurrent burst cannot all pass a token check
-                // none of them has been charged for; settlement reconciles to
-                // actual usage. A streamed request instead holds its permit in
-                // the pump and settles the final usage there.
-                // Streams reserve exactly like non-streams: reserving 0 let 20
-                // parallel streams settle at 10x the TPM cap. No declared
-                // output cap reserves a default output estimate, reconciled
-                // to actual usage at settlement.
-                // Declared output (max_tokens present, including 0) is a
-                // real worst case and reserves in full. Absent max_tokens
-                // reserves an assumed default, but TokenReserve caps the
-                // assumed part relative to each cap it is judged against
-                // (learned pacing interval, user TPM, pool): projecting a
-                // flat 4096 against a truthful tpm=1000 bricked the
-                // provider after 2 requests.
-                let reserved_tokens = {
-                    let prompt = req_body_tokens(&req);
-                    match crate::translate::helpers::request_output_tokens(&req.body) {
-                        Some(output) => TokenReserve::declared(prompt, output.max(0) as u64),
-                        None => TokenReserve::assumed(prompt, 4096),
-                    }
-                };
+                // `reserved_tokens` was judged by lane truth above
+                // and is charged at admission exactly as judged.
                 // The last upstream result, kept so a "no sibling left to draw"
                 // exit reports it instead of pretending nothing was dispatched.
                 let outcome = loop {
@@ -3128,6 +3102,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         &selection_config,
                         &affinity_key,
                         est_prefix_tokens,
+                        &allowed_lane_ids,
+                        &truth.serviceable_lane_ids(),
                     )
                     .await
                     {
@@ -3608,7 +3584,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         .filter(|ms| *ms > 0)
                         .max()
                     {
-                        lane_signals.push((cand_idx, signal));
+                        lane_signals.push((cand.identity(), account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()), signal));
                     }
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
@@ -3675,7 +3651,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
                         let status = err.status;
                         if let Some(signal) = error_retry_after(&err) {
-                        lane_signals.push((cand_idx, signal.as_millis() as i64));
+                        lane_signals.push((cand.identity(), account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()), signal.as_millis() as i64));
                     }
                     lanes.push((cand.provider.clone(), err.clone()));
                         last_err = Some(err);
@@ -3734,7 +3710,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         let failover = is_model_scoped_failure_bypass(&cand.provider, &entry, &err)
                             || request_error_failover(&err);
                         if let Some(signal) = error_retry_after(&err) {
-                        lane_signals.push((cand_idx, signal.as_millis() as i64));
+                        lane_signals.push((cand.identity(), account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()), signal.as_millis() as i64));
                     }
                     lanes.push((cand.provider.clone(), err.clone()));
                         last_err = Some(err);
@@ -3829,7 +3805,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     let status = err.status;
                     let no_redial = no_redial_after_dispatch(&err);
                     if let Some(signal) = error_retry_after(&err) {
-                        lane_signals.push((cand_idx, signal.as_millis() as i64));
+                        lane_signals.push((cand.identity(), account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()), signal.as_millis() as i64));
                     }
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
@@ -3961,34 +3937,35 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         format!("model '{}' is temporarily unavailable", req.model_str)
     };
     let retry_after_ms = {
-        // Per-candidate pairing: a lane's upstream signal maxes only
-        // against its own internal gate; the client waits for the
-        // earliest candidate to free. Quota-gate and rate-queue waits
-        // are their own lanes freeing and join the same min.
-        let per_candidate: Vec<(Option<i64>, Option<i64>)> = candidates
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| {
+        // Per-lane pairing from lane truth: a lane's upstream
+        // signal maxes only against that same lane's gate; the
+        // client waits for the earliest lane to free. Quota and
+        // rate-queue waits are lane components, paired here — no
+        // unpaired request-level extras.
+        let mut per_lane: Vec<(Option<i64>, Option<i64>)> = Vec::new();
+        for candidate in &candidates {
+            if candidate.quota_only && !quota_seen {
+                continue;
+            }
+            let truth = combo::candidate_truth(&state, candidate);
+            for lane in &truth.lanes {
                 let signal = lane_signals
                     .iter()
-                    .filter(|(lane_index, _)| *lane_index == index)
-                    .map(|(_, ms)| *ms)
+                    .filter(|(id, quota_key, _)| {
+                        id == &truth.id && quota_key == &lane.lane.quota_key
+                    })
+                    .map(|(_, _, ms)| *ms)
                     .filter(|ms| *ms > 0)
                     .min();
-                let internal =
-                    crate::router::combo::candidate_known_wait_ms(&state, candidate);
-                (signal, internal)
-            })
-            .collect();
-        let rate_floor = if skipped.iter().any(|s| s.contains("rate queue")) {
-            state.effective_runtime_limits().rate_min_interval_ms as i64
-        } else {
-            0
-        };
-        paired_retry_after_ms(
-            &per_candidate,
-            &[quota_gate.earliest_retry_after_ms() as i64, rate_floor],
-        )
+                let internal = if lane.serviceable() {
+                    Some(0)
+                } else {
+                    lane.known_wait_ms()
+                };
+                per_lane.push((signal, internal));
+            }
+        }
+        paired_retry_after_ms(&per_lane)
     };
     // One request-level line so an operator reading the journal can see the
     // outcome directly. Without it the failure is only visible as a trail of
@@ -4788,22 +4765,6 @@ impl QuotaDenial {
         self.exhausted.is_some() || self.busy_ms.is_some()
     }
 
-    /// Milliseconds until the provider may serve again (0 = unknown).
-    fn earliest_retry_after_ms(&self) -> u64 {
-        // Earliest reset that frees a lane, across busy and exhausted
-        // (never the slowest budget: max_exhausted_ms is diagnostics).
-        [self.exhausted.map(|(ms, _)| ms), self.busy_ms]
-            .into_iter()
-            .flatten()
-            .filter(|ms| *ms > 0)
-            .min()
-            .unwrap_or(0)
-    }
-
-    fn retry_after_ms(&self) -> u64 {
-        self.earliest_retry_after_ms()
-    }
-
     /// Operator-facing reason. Quota window names match the tracker's limit
     /// names (`rpm`, `tpm`, …), so a skip row and a `quota-limits.json` entry
     /// are the same word (`quotaSkipDiagnostics.ts:44-48@v3.8.55`).
@@ -4966,6 +4927,13 @@ async fn admit_account(
     selection_config: &crate::router::selection::SelectionConfig,
     affinity_key: &crate::router::selection::AffinityKey,
     est_prefix_tokens: u64,
+    // Lane ids lane truth cleared for this draw (serviceable /
+    // queueable / probe / retry lanes). Selection never substitutes
+    // a blocked sibling lane truth refused.
+    allowed_lane_ids: &[String],
+    // Serviceable subset of the allowed lanes: preferred over
+    // queueable siblings when any is drawable.
+    preferred_lane_ids: &[String],
 ) -> Admit {
     let tracker = &state.quota;
     let mut waited_ms = 0u64;
@@ -5001,6 +4969,12 @@ async fn admit_account(
             return Admit::NoCredential;
         }
         let key = provider.to_string();
+        if !allowed_lane_ids
+            .iter()
+            .any(|id| id == &combo::lane_id_for(&key, &key, None))
+        {
+            return Admit::NoAccount;
+        }
         if tried.iter().any(|tried| tried == &key) {
             return Admit::NoAccount;
         }
@@ -5146,6 +5120,11 @@ async fn admit_account(
                     continue;
                 }
                 let key = account.circuit_key(provider);
+                if !allowed_lane_ids.iter().any(|id| {
+                    id == &combo::lane_id_for(&account.quota_key(provider), &key, None)
+                }) {
+                    continue;
+                }
                 if tried.contains(&key) || exhausted.contains(&key) || busy_here.contains(&key) {
                     continue;
                 }
@@ -5221,6 +5200,29 @@ async fn admit_account(
                     cost: combo::provider_cost(provider),
                     index,
                     priority: priorities.get(&account.connection_id).copied(),
+                });
+            }
+            if !preferred_lane_ids.is_empty()
+                && eligible.iter().any(|signal| {
+                    let account = &accounts[signal.index];
+                    preferred_lane_ids.iter().any(|id| {
+                        id == &combo::lane_id_for(
+                            &account.quota_key(provider),
+                            &account.circuit_key(provider),
+                            None,
+                        )
+                    })
+                })
+            {
+                eligible.retain(|signal| {
+                    let account = &accounts[signal.index];
+                    preferred_lane_ids.iter().any(|id| {
+                        id == &combo::lane_id_for(
+                            &account.quota_key(provider),
+                            &account.circuit_key(provider),
+                            None,
+                        )
+                    })
                 });
             }
             if eligible.is_empty() {
@@ -5332,7 +5334,7 @@ async fn admit_account(
 
 fn is_opencode_free_lane(provider: &str, model: &str) -> bool {
     crate::opencode_free::is_free_lane_provider(provider)
-        && crate::opencode_free::decide(model, provider).allowed
+        && crate::opencode_free::free_lane_eligible(model, provider)
 }
 
 /// Try one free-lane candidate across the provider's credential pool.
@@ -5360,6 +5362,8 @@ async fn try_free_lane_candidate(
     // rotation inside the lane ORs its own verdict in.
     base_is_fallback: bool,
     affinity: &AffinityServeContext,
+    // Lane ids lane truth cleared for this draw.
+    allowed_lane_ids: &[String],
 ) -> (Option<crate::state::AccountCredential>, TryResult) {
     use crate::opencode_free_budget::{self as budget, Begin};
 
@@ -5384,6 +5388,21 @@ async fn try_free_lane_candidate(
                 .is_some_and(|account| cand.account_allowed(&account.connection_id))
         });
     }
+    // Lane-truth draw filter: a credential whose lane truth
+    // blocked (circuit/ban/denial/gate/budget) is never drawn
+    // because a sibling lane cleared.
+    credentials.retain(|credential| {
+        let (quota_key, circuit_key) = match &credential.account {
+            Some(account) => (
+                account.quota_key(&cand.provider),
+                account.circuit_key(&cand.provider),
+            ),
+            None => (cand.provider.clone(), cand.provider.clone()),
+        };
+        allowed_lane_ids.iter().any(|id| {
+            id == &combo::lane_id_for(&quota_key, &circuit_key, Some(&credential.bucket))
+        })
+    });
     let mut lane_session = crate::opencode_free::session_for(&seed, now_ms());
     let mut warm_retried = false;
     let mut tried: Vec<String> = Vec::new();
@@ -14279,23 +14298,29 @@ mod quota_dispatch_tests {
         // candidate to free. A: signal 10s/gate 3600s, B: signal
         // 3600s/gate 10s -> 3600s, never the mixed 10s.
         assert_eq!(
-            paired_retry_after_ms(
-                &[(Some(10_000), Some(3_600_000)), (Some(3_600_000), Some(10_000))],
-                &[]
-            ),
+            paired_retry_after_ms(&[
+                (Some(10_000), Some(3_600_000)),
+                (Some(3_600_000), Some(10_000))
+            ]),
             3_600_000
         );
         assert_eq!(
-            paired_retry_after_ms(&[(Some(60_000), Some(120_000))], &[]),
+            paired_retry_after_ms(&[(Some(60_000), Some(120_000))]),
             120_000
         );
-        // Extras (quota gate / rate floor) join the min as their own
-        // lane freeing, never max against a sibling's long reset.
+        // No unpaired extras: a quota/rate wait is a lane component
+        // and pairs with its own lane; an unknown-reset lane never
+        // promises an instant beside a known sibling.
         assert_eq!(
-            paired_retry_after_ms(&[(None, Some(3_600_000))], &[1_000]),
-            1_000
+            paired_retry_after_ms(&[(None, Some(3_600_000)), (Some(1_000), None)]),
+            3_600_000
         );
-        assert_eq!(paired_retry_after_ms(&[(None, None)], &[0]), 0);
+        assert_eq!(paired_retry_after_ms(&[(None, None)]), 0);
+        assert_eq!(
+            paired_retry_after_ms(&[(Some(60_000), Some(0)), (None, Some(5_000))]),
+            0,
+            "a serviceable lane frees now"
+        );
         // Legacy logprobs top-k int maps to chat bool + top_logprobs.
         let projected = completions_request_to_chat(&json!({
             "model": "m", "prompt": "hi", "logprobs": 5

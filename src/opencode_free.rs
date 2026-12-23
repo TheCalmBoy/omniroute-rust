@@ -2217,6 +2217,23 @@ struct CacheFile {
     lane_gate_until_ms: u128,
 }
 
+/// Is this a free-lane model at all, ignoring learned denials and
+/// the lane gate? Lane identity must not flip on a denial: a
+/// region-blocked free id judged by [`decide`] alone read as an
+/// ordinary paid candidate, so lane truth offered undesignated
+/// accounts and dispatch dialled it in the ordinary shape. The
+/// denial is a gate *on* the free lane, never a reclassification.
+pub fn free_lane_eligible(model: &str, provider: &str) -> bool {
+    if FREE_LANE_BLOCKLIST.contains(&model) {
+        return true;
+    }
+    let entry = crate::model_catalog::lookup(provider, model);
+    let decision = metadata_decision(model, entry.as_ref());
+    decision.allowed
+        || (decision.source != DecisionSource::Deprecated
+            && STATIC_VERIFIED_FREE.contains(&model))
+}
+
 /// Decide one model against the current roster, metadata and learned denials.
 pub fn decide(model: &str, provider: &str) -> Decision {
     decide_for(model, provider, None)
@@ -2638,6 +2655,11 @@ pub fn prune() {
 /// Serializes every unit test that touches the process-wide roster, including
 /// tests in other modules (they reach it through `crate::opencode_free::`).
 #[cfg(test)]
+#[cfg(test)]
+pub fn reset_for_tests() {
+    write_state(|state| *state = State::default());
+}
+
 pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))

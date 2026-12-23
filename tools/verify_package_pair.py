@@ -111,8 +111,19 @@ def validate_pair(
     if gw_ver and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+(\.[0-9]+)?", gw_ver):
         errors.append(f"gateway pkgver {gw_ver!r} is not <semver>-<pkgrel>")
     exact = f"omniroute={gw_ver}" if gw_ver else None
-    if exact and exact not in gw.get("provides", []):
-        errors.append(f"gateway provides {gw.get('provides')} lacks exact {exact}")
+    # Exactly the one exact virtual, nothing else: an extra
+    # provides version (omniroute=<other>) beside the exact one
+    # would let a mismatched GUI install against this gateway,
+    # which is the whole pair contract failing open.
+    if exact and gw.get("provides", []) != [exact]:
+        errors.append(
+            f"gateway provides {gw.get('provides')} != exactly [{exact}]"
+        )
+    if ui.get("provides"):
+        errors.append(
+            f"gui provides {ui.get('provides')} != [] "
+            "(the GUI must not provide its own gateway pin)"
+        )
     if exact and exact not in ui.get("depend", []):
         errors.append(f"gui depend {ui.get('depend')} lacks exact pin {exact}")
     for depend in ui.get("depend", []):

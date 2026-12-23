@@ -234,16 +234,63 @@ def parse_pkgbuild_depends(text):
     assignments = list(re.finditer(r"(?m)^depends(\+?=)\(", text))
     if not assignments:
         raise SbomError("PKGBUILD has no depends=() declaration")
-    stray = [
-        m
-        for m in re.finditer(r"(?m)^[ \t]*depends\+?=", text)
-        if not any(m.start() == a.start() for a in assignments)
-    ]
-    if stray:
+    # Every other spelling bash/makepkg would honor must fail
+    # closed, not slip past the line-anchored assignments above:
+    # scalar depends=glibc, `true; depends=(...)`, an env-prefix
+    # assignment before it, declare/local/export depends=(...),
+    # arch-specific depends_x86_64=(...) (makepkg merges it),
+    # indexed depends[0]=..., unset, printf -v/read into depends,
+    # and eval/source of code this parser cannot see. Comments are
+    # stripped quote-aware first so a comment naming depends=()
+    # is not an assignment; a quoted string spelling one fails
+    # closed (simplify the recipe).
+    code_lines = []
+    for line in text.splitlines():
+        if line.lstrip(" \t").startswith("#"):
+            code_lines.append("")
+            continue
+        quote = None
+        cut = len(line)
+        for idx, char in enumerate(line):
+            if quote:
+                if char == quote:
+                    quote = None
+            elif char in "'\"":
+                quote = char
+            elif char == "#" and (idx == 0 or line[idx - 1] in " \t"):
+                cut = idx
+                break
+        code_lines.append(line[:cut])
+    code = "\n".join(code_lines)
+    every_assignment = list(re.finditer(r"(?<![\w-])depends\+?=", code))
+    if len(every_assignment) != len(assignments):
         raise SbomError(
             "PKGBUILD has a depends assignment this parser cannot "
-            "evaluate (indented or inside a function)"
+            "evaluate (scalar, after ;/&&/env-prefix, declare/local, "
+            "indented or inside a function)"
         )
+    for pattern, spelling in (
+        (r"(?<![\w-])depends_[A-Za-z0-9_]+\+?=", "arch-specific depends_<arch>"),
+        (r"(?<![\w-])depends\[[^\]]*\]\+?=", "indexed depends[...]"),
+        (
+            r"(?<![\w-])(?:declare|local|export|readonly|typeset)"
+            r"(?:[ \t]+-\w+)*[ \t]+depends\b",
+            "declare/local/export depends",
+        ),
+        (r"(?<![\w-])(?:eval|source)[ \t]+[\"'./$]", "eval/source"),
+        (r"(?m)(?:^|[;|&{])[ \t]*\.[ \t]+\S", "sourced file"),
+        (
+            r"(?<![\w-])(?:printf[ \t]+-v|read|mapfile|readarray)"
+            r"(?:[ \t]+-\w+)*[ \t]+depends\b",
+            "printf/read into depends",
+        ),
+        (r"(?<![\w-])unset(?:[ \t]+-\w+)*[ \t]+depends\b", "unset depends"),
+    ):
+        if re.search(pattern, code):
+            raise SbomError(
+                f"PKGBUILD uses {spelling}, which this parser "
+                "cannot evaluate; simplify the recipe"
+            )
     depends = []
     for match in assignments:
         tokens, end = _parse_depends_array(text, match.end())

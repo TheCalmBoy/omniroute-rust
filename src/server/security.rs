@@ -2896,10 +2896,13 @@ impl ApiKeyStore {
         let provider = provider.trim().to_ascii_lowercase();
         entry.allowed_models.iter().any(|allowed| {
             let allowed = allowed.trim().to_ascii_lowercase();
+            // `provider/` (empty model) grants nothing here either:
+            // `admits_provider` and `admits_model` already refuse
+            // it, and the search verdict must not read it as a
+            // wildcard the other surfaces deny.
             allowed == "*"
                 || allowed == format!("{provider}/search")
                 || allowed == format!("{provider}/*")
-                || allowed == format!("{provider}/")
         })
     }
 
@@ -3116,6 +3119,11 @@ mod auth_tests {
         assert!(!store.admits_search_candidate(&entry, "tavily"));
         entry.allowed_models = vec!["exa/*".to_string()];
         assert!(store.admits_search_candidate(&entry, "exa"));
+        // `provider/` (empty model) is not a grant on any surface.
+        entry.allowed_models = vec!["exa/".to_string()];
+        assert!(!store.admits_search_candidate(&entry, "exa"));
+        assert!(!store.admits_provider(&entry, "exa"));
+        assert!(!store.admits_model(&entry, "exa/search", false));
         entry.allowed_providers = vec!["tavily".to_string()];
         assert!(!store.admits_search_candidate(&entry, "exa"));
         // Admin + unknown mode: same bypass as every other verdict,

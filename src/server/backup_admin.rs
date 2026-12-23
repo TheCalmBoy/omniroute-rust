@@ -321,6 +321,13 @@ impl RestoreQuery {
 #[serde(deny_unknown_fields)]
 pub struct EmptyQuery {}
 
+/// Is a staged history restore pending on this host? Preview
+/// truth includes its fate (clear/retain/replace), which the
+/// uploaded backup alone cannot say.
+fn pending_history_present(data_dir: &Path) -> bool {
+    std::fs::symlink_metadata(data_dir.join(crate::history::PENDING_RESTORE_FILE)).is_ok()
+}
+
 /// Narrow a JSON backup to the operator's document selection, if any.
 /// Selection errors (unknown/empty) are 400s before anything is read
 /// or written, matching the export filter.
@@ -513,7 +520,7 @@ fn write_snapshot(data_dir: &Path, backup: &Backup) -> Result<Snapshot, ApiError
         id,
         created_at_ms: backup.created_at_ms,
         mode: backup.mode.clone(),
-        redacted: backup.is_redacted(),
+        redacted: backup.effectively_redacted(),
         app_version: backup.app_version.clone(),
         bytes: text.len() as u64,
         documents: backup
@@ -567,7 +574,7 @@ fn list_snapshots_detailed(data_dir: &Path) -> (Vec<Snapshot>, Vec<InvalidSnapsh
                 id,
                 created_at_ms: backup.created_at_ms,
                 mode: backup.mode.clone(),
-                redacted: backup.is_redacted(),
+                redacted: backup.effectively_redacted(),
                 app_version: backup.app_version.clone(),
                 bytes: meta.len(),
                 documents: backup.files.iter().filter(|f| f.present).count(),
@@ -1033,12 +1040,24 @@ pub async fn inspect(
     // documents= narrows the inspected backup exactly like a
     // selective restore would, instead of being ignored (Eli major).
     let parsed = select_documents(backup::parse_upload(&bytes).map_err(bad_request)?, &q)?;
-    let preview = backup::preview_backup(&parsed, q.allow_redacted()?).map_err(bad_request)?;
+    let preview = backup::preview_backup(
+        &parsed,
+        q.allow_redacted()?,
+        pending_history_present(&state.config.data_dir),
+    )
+    .map_err(bad_request)?;
     let mut value = serde_json::to_value(parsed.summary())
         .map_err(|e| internal(format_args!("serialize summary: {e}")))?;
     value["format"] = serde_json::json!("json");
     value["would_write"] = serde_json::json!(preview.would_write);
     value["would_delete"] = serde_json::json!(preview.would_delete);
+    value["skipped_absent"] = serde_json::json!(preview.skipped_absent);
+    value["missing_documents"] = serde_json::json!(preview.missing_documents);
+    value["history_action"] = serde_json::json!(preview.history_action);
+    value["pending_history_present"] =
+        serde_json::json!(preview.pending_history_present);
+    value["history_db_pending_restart"] =
+        serde_json::json!(parsed.history_change_pending_restart());
     value["warnings"] = serde_json::json!(preview.warnings);
     Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
 }
@@ -1190,18 +1209,27 @@ pub async fn restore_upload(
     )?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
-        let preview =
-            backup::preview_backup(&backup, allow_redacted).map_err(bad_request)?;
+        let preview = backup::preview_backup(
+            &backup,
+            allow_redacted,
+            pending_history_present(&state.config.data_dir),
+        )
+        .map_err(bad_request)?;
         return Ok(no_store(axum::response::IntoResponse::into_response(Json(
             serde_json::json!({
                 "format": "json",
                 "dry_run": true,
                 "would_restore": backup.mode,
+                "effectively_redacted": backup.effectively_redacted(),
                 "format_version": backup.format_version,
                 "created_at_ms": backup.created_at_ms,
                 "documents": preview.would_write.len(),
                 "would_write": preview.would_write,
                 "would_delete": preview.would_delete,
+                "skipped_absent": preview.skipped_absent,
+                "missing_documents": preview.missing_documents,
+                "history_action": preview.history_action,
+                "pending_history_present": preview.pending_history_present,
                 "warnings": preview.warnings,
                 "history_db_pending_restart": backup.history_change_pending_restart(),
                 "omissions": backup.omissions(),
@@ -1250,16 +1278,25 @@ pub async fn restore_saved(
     let dry_run = q.dry_run()?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
-        let preview =
-            backup::preview_backup(&backup, allow_redacted).map_err(bad_request)?;
+        let preview = backup::preview_backup(
+            &backup,
+            allow_redacted,
+            pending_history_present(&state.config.data_dir),
+        )
+        .map_err(bad_request)?;
         return Ok(Json(serde_json::json!({
             "dry_run": true,
             "id": id,
             "mode": backup.mode,
+            "effectively_redacted": backup.effectively_redacted(),
             "created_at_ms": backup.created_at_ms,
             "documents": preview.would_write.len(),
             "would_write": preview.would_write,
             "would_delete": preview.would_delete,
+            "skipped_absent": preview.skipped_absent,
+            "missing_documents": preview.missing_documents,
+            "history_action": preview.history_action,
+            "pending_history_present": preview.pending_history_present,
             "warnings": preview.warnings,
             "history_db_pending_restart": backup.history_change_pending_restart(),
             "omissions": backup.omissions(),
@@ -1314,7 +1351,7 @@ pub async fn get_snapshot(
     // a full snapshot is every credential in one click.
     let backup = match q.requested_full()? {
         Some(true) => {
-            if backup.is_redacted() {
+            if backup.effectively_redacted() {
                 return Err(ApiError::new(
                     400,
                     "this snapshot was stored redacted; full=1/redacted=0 cannot unmask it",
@@ -1324,7 +1361,7 @@ pub async fn get_snapshot(
         }
         Some(false) => backup.redacted_copy().map_err(bad_request)?,
         None => {
-            if backup.is_redacted() {
+            if backup.effectively_redacted() {
                 backup
             } else {
                 return Err(ApiError::new(

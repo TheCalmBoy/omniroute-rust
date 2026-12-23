@@ -662,14 +662,16 @@ impl CircuitStore {
         }
     }
 
-    /// Atomically claim the single half-open probe slot for a provider.
-    /// One probe per cooldown episode across *all* concurrent requests;
-    /// the claim expires so a probe that never reports cannot wedge it.
-    /// Claim scoped to provider+model: one model's probe must not
-    /// starve a sibling model's (or account's) probe for 60s.
-    pub fn try_claim_probe(&self, provider: &str, model: &str) -> bool {
+    /// Atomically claim the single half-open probe slot for one
+    /// candidate identity (provider+model+restriction, see
+    /// `Candidate::identity`). One probe per identity across *all*
+    /// concurrent requests; the claim expires so a probe that
+    /// never reports cannot wedge it. A sibling pin on the same
+    /// provider/model claims its own slot — and can never spend
+    /// this candidate's.
+    pub fn try_claim_probe(&self, candidate_identity: &str) -> bool {
         let now = Instant::now();
-        let mut h = self.entry(&format!("probe:{provider}|{model}"));
+        let mut h = self.entry(&format!("probe:{candidate_identity}"));
         if h.probe_claim_until.is_some_and(|u| now < u) {
             return false;
         }
@@ -679,9 +681,20 @@ impl CircuitStore {
 
     pub fn release_probe(&self, key: &str) {
         let bare = key.split('#').next().unwrap_or(key);
-        let prefix = format!("probe:{bare}|");
         for mut e in self.map.iter_mut() {
-            if e.key().starts_with(&prefix) {
+            let Some(identity) = e.key().strip_prefix("probe:") else {
+                continue;
+            };
+            // Identity's first length-prefixed field is the provider.
+            let provider = identity
+                .split_once(':')
+                .and_then(|(len, rest)| {
+                    len.parse::<usize>()
+                        .ok()
+                        .and_then(|len| rest.get(..len))
+                })
+                .unwrap_or("");
+            if provider == bare {
                 e.probe_claim_until = None;
             }
         }
@@ -1726,14 +1739,18 @@ mod breaker_recovery_tests {
     #[test]
     fn half_open_probe_is_single_flight() {
         let store = CircuitStore::new();
-        assert!(store.try_claim_probe("alpha", "m"));
+        assert!(store.try_claim_probe("5:alpha;1:m;0:;-"));
         assert!(
-            !store.try_claim_probe("alpha", "m"),
-            "second probe must be refused"
+            !store.try_claim_probe("5:alpha;1:m;0:;-"),
+            "second probe of the same candidate must be refused"
+        );
+        assert!(
+            store.try_claim_probe("5:alpha;1:m;6:conn-2;-"),
+            "a sibling pin claims its own probe slot"
         );
         store.record_success("alpha#conn-1");
         assert!(
-            store.try_claim_probe("alpha", "m"),
+            store.try_claim_probe("5:alpha;1:m;0:;-"),
             "outcome releases the claim"
         );
     }

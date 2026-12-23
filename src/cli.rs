@@ -1321,6 +1321,11 @@ fn resolve_base_url(base: Option<String>, port: Option<u16>) -> anyhow::Result<(
         return Ok((format!("http://127.0.0.1:{port}"), port));
     };
     let normalized = normalize_base_url(&base);
+    if normalized.is_empty() {
+        anyhow::bail!(
+            "--base-url is empty; pass a URL like http://127.0.0.1:20129 or drop the flag"
+        );
+    }
     match reqwest::Url::parse(&normalized) {
         Ok(mut url) => {
             if let Some(port) = port {
@@ -2532,6 +2537,18 @@ mod r30f_tests {
         );
         assert!(super::resolve_base_url(Some("http://gw.example".into()), Some(0)).is_err());
         assert!(super::resolve_base_url(Some("not a url".into()), Some(20130)).is_err());
+        // Empty base URL is an explicit error, never a probe of a
+        // relative path against nothing.
+        for empty in ["", "   ", "///"] {
+            assert!(
+                super::resolve_base_url(Some(empty.into()), None).is_err(),
+                "{empty:?}"
+            );
+            assert!(
+                super::resolve_base_url(Some(empty.into()), Some(20130)).is_err(),
+                "{empty:?}"
+            );
+        }
     }
 
     #[test]

@@ -269,6 +269,54 @@ pub struct HistoryDbBackup {
 /// export (`documents=history.db`); not a tracked JSON document.
 pub const HISTORY_DB_DOCUMENT: &str = "history.db";
 
+/// Provenance of one tracked document in a backup. The three
+/// states are distinct instructions and must never be conflated:
+/// `Missing` (no entry: older/filtered backup, restore leaves the
+/// live document untouched), `Absent` (`present: false`, no
+/// content: the source had no such document; a complete restore
+/// deletes the live one, subject to credential preservation), and
+/// `Present` (`present: true` with content: restore writes it,
+/// subject to the same preservation). Any other combination
+/// (`present: false` carrying content, `present: true` without) is
+/// inconsistent provenance and is refused, never laundered into a
+/// neighbouring state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentState {
+    Missing,
+    Absent,
+    Present,
+}
+
+/// What a restore does with `history.db` and any previously staged
+/// `history.db.restore-pending`. Computed in one place from
+/// (snapshot carried, complete, effectively-redacted) so preview,
+/// dry-run and the real restore can never disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryAction {
+    /// Stage the carried snapshot for the next boot.
+    StageSnapshot,
+    /// Complete full backup, no snapshot: the source had no
+    /// database, so stage its deletion.
+    StageDeletion,
+    /// Complete redacted backup: live history is preserved, so a
+    /// previously staged snapshot is cleared.
+    ClearPending,
+    /// Filtered backup that did not select history: a previously
+    /// staged snapshot stays pending.
+    RetainPending,
+}
+
+impl HistoryAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HistoryAction::StageSnapshot => "stage_snapshot",
+            HistoryAction::StageDeletion => "stage_deletion",
+            HistoryAction::ClearPending => "clear_pending",
+            HistoryAction::RetainPending => "retain_pending",
+        }
+    }
+}
+
 impl Backup {
     /// The entry for `name`, if the backup carries it.
     pub fn file(&self, name: &str) -> Option<&BackupFile> {
@@ -294,17 +342,47 @@ impl Backup {
         })
     }
 
-    /// Redacted by declaration or by content.
+    /// Redacted by declaration or by content. This is the one
+    /// computation every gate uses: declared `mode` alone is
+    /// attacker-controlled text in an uploaded file, so a
+    /// mode-flipped backup must be redacted everywhere (selective
+    /// restore, snapshot download, filename, history), not only
+    /// where someone remembered to check content too.
     pub fn effectively_redacted(&self) -> bool {
         self.is_redacted() || self.carries_masked_secrets()
+    }
+
+    /// Provenance state of one tracked document (see
+    /// [`DocumentState`]).
+    pub fn document_state(&self, name: &str) -> DocumentState {
+        match self.file(name) {
+            None => DocumentState::Missing,
+            Some(entry) if entry.present => DocumentState::Present,
+            Some(_) => DocumentState::Absent,
+        }
+    }
+
+    /// The history fate of a restore of this backup.
+    pub fn history_action(&self) -> HistoryAction {
+        if self.history_db.is_some() {
+            HistoryAction::StageSnapshot
+        } else if self.complete && !self.effectively_redacted() {
+            HistoryAction::StageDeletion
+        } else if self.complete {
+            HistoryAction::ClearPending
+        } else {
+            HistoryAction::RetainPending
+        }
     }
 
     /// A restore will stage a history change for the next boot: a
     /// carried snapshot, or (complete full backup with no snapshot:
     /// the source had no database) a staged deletion.
     pub fn history_change_pending_restart(&self) -> bool {
-        self.history_db.is_some()
-            || (self.complete && !self.effectively_redacted())
+        matches!(
+            self.history_action(),
+            HistoryAction::StageSnapshot | HistoryAction::StageDeletion
+        )
     }
 
     /// What this backup does not carry, for inspect/preview surfaces.
@@ -437,6 +515,10 @@ impl Backup {
                     out.push(format!(
                         "settings.json default_strategy \"{strategy}\" will be migrated to \"{canonical}\" on restore"
                     ));
+                } else if !crate::router::combo::is_known_strategy(strategy) {
+                    out.push(format!(
+                        "settings.json default_strategy \"{strategy}\" is unknown; it will be migrated to \"priority\" on restore (the same fallback loading applies)"
+                    ));
                 }
             }
         }
@@ -515,7 +597,14 @@ impl Backup {
                 return Err(format!("unknown document \"{name}\" in documents filter"));
             }
         }
-        if self.is_redacted() && documents.iter().any(|name| name == HISTORY_DB_DOCUMENT) {
+        reject_unknown_entries(self)?;
+        // Effectively, not declared: selecting only `history.db`
+        // from a mode-flipped backup used to drop every masked
+        // document that proved it redacted and install the snapshot
+        // as a full restore.
+        if self.effectively_redacted()
+            && documents.iter().any(|name| name == HISTORY_DB_DOCUMENT)
+        {
             return Err(
                 "history.db cannot be included in a redacted export (history rows \
                  carry requester names and client IPs); use a full export"
@@ -524,6 +613,14 @@ impl Backup {
         }
         let mut narrowed = self.clone();
         narrowed.complete = false;
+        // Provenance travels with the narrowing: if the source was
+        // effectively redacted, the selection is redacted even when
+        // the masked documents that proved it were not selected
+        // (selecting only an unmasked credential document out of a
+        // masked backup must not launder it into a full restore).
+        if self.effectively_redacted() {
+            narrowed.mode = "redacted".to_string();
+        }
         narrowed
             .files
             .retain(|file| documents.iter().any(|name| name == &file.name));
@@ -611,12 +708,18 @@ const NEVER_EXPORTED: &[&str] = &[
 /// file) would let the session writer clobber that document, so it
 /// is refused here rather than backed up/restored over it.
 pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>) -> Result<std::path::PathBuf, String> {
-    let Some(name) = session_file.map(str::trim).filter(|n| !n.is_empty()) else {
-        return Ok(data_dir.join(SESSION_DOCUMENT));
-    };
-    if name == SESSION_DOCUMENT {
-        return Ok(data_dir.join(SESSION_DOCUMENT));
+    let name = session_file.map(str::trim).filter(|n| !n.is_empty());
+    // The default/canonical name gets the same filesystem checks as
+    // a custom one: `opencode-free-sessions.json` planted as a
+    // symlink (or hardlink) to `settings.json` / `history.db` used
+    // to return early here, so export read the target as the memo
+    // and restore/memo-writes clobbered it through the alias.
+    if name.is_none() || name == Some(SESSION_DOCUMENT) {
+        let path = data_dir.join(SESSION_DOCUMENT);
+        check_memo_filesystem_alias(data_dir, &path, SESSION_DOCUMENT, true)?;
+        return Ok(path);
     }
+    let name = name.unwrap();
     // Name-only collision checks miss the forms that actually reach a
     // tracked document: `sub/../settings.json`, a symlink (file or
     // parent component) pointing at one, a hardlink to one, and
@@ -682,25 +785,74 @@ pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>)
             return Err(refuse("resolves through a symlink"));
         }
     }
-    // Hardlink / bind-mount alias of a tracked or never-export file.
-    // Canonical paths do NOT catch a hardlink: two names for one
-    // inode canonicalize to their own spellings, so comparing path
-    // strings waves the alias through and the session writer would
-    // clobber the tracked document through its second name. Compare
-    // file identity (device + inode) instead. A candidate that does
-    // not exist yet aliases nothing; creating it is a new file.
+    check_memo_filesystem_alias(data_dir, &path, name, false)?;
+    Ok(path)
+}
+
+/// Filesystem alias checks for a resolved memo path, shared by the
+/// default and custom names: the final component must not be a
+/// symlink, its canonical location must stay inside the canonical
+/// data directory (bind mount / junction escape), and it must not
+/// be the same file (hardlink) as any tracked or never-exported
+/// document. `is_default` exempts the memo document itself from
+/// the identity list — it legitimately *is* that document.
+fn check_memo_filesystem_alias(
+    data_dir: &Path,
+    path: &Path,
+    display_name: &str,
+    is_default: bool,
+) -> Result<(), String> {
+    let refuse = |why: &str| {
+        format!(
+            "session memo file '{display_name}' {why}; refusing backup/restore over it"
+        )
+    };
+    if std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(refuse("is a symlink"));
+    }
+    // Canonical containment: canonicalize the nearest existing
+    // ancestor (the file itself when present) and require it under
+    // the canonical data directory. A symlinked component is
+    // already refused above; this catches bind mounts and other
+    // aliases with no symlink to see.
+    if let Ok(canonical_dir) = std::fs::canonicalize(data_dir) {
+        let mut ancestor = path;
+        loop {
+            match std::fs::canonicalize(ancestor) {
+                Ok(canonical) => {
+                    if !canonical.starts_with(&canonical_dir) {
+                        return Err(refuse(
+                            "resolves outside the data directory",
+                        ));
+                    }
+                    break;
+                }
+                Err(_) => match ancestor.parent() {
+                    Some(parent) if parent != ancestor => ancestor = parent,
+                    _ => break,
+                },
+            }
+        }
+    }
+    // Hardlink alias: canonical paths do NOT catch it (two names
+    // for one inode canonicalize to their own spellings), so
+    // compare file identity (device + inode). A candidate that
+    // does not exist yet aliases nothing.
     let protected = TRACKED
         .iter()
         .map(|t| t.name)
+        .filter(|name| !(is_default && *name == SESSION_DOCUMENT))
         .chain(NEVER_EXPORTED.iter().copied());
     for protected_name in protected {
-        if same_file_identity(&path, &data_dir.join(protected_name)) {
+        if same_file_identity(path, &data_dir.join(protected_name)) {
             return Err(format!(
-                "custom session_memo_file '{name}' is the same file as tracked document '{protected_name}'; refusing backup/restore over it"
+                "session memo file '{display_name}' is the same file as tracked document '{protected_name}'; refusing backup/restore over it"
             ));
         }
     }
-    Ok(path)
+    Ok(())
 }
 
 /// True when both paths name the same file, however they are spelled:
@@ -764,7 +916,6 @@ pub fn export_filtered_with_session_file(
     session_file: Option<&str>,
 ) -> Result<Backup, String> {
     let _io_guard = backup_io_lock();
-    let _known_sessions = redacted.then(KnownSessionIdsGuard::install);
     let want_history_db = match documents {
         None => true,
         Some(names) => names.iter().any(|n| n == HISTORY_DB_DOCUMENT),
@@ -799,6 +950,29 @@ pub fn export_filtered_with_session_file(
         }
     };
     let session_path = session_document_path(data_dir, session_file)?;
+    // Seed known session ids from the session document on disk,
+    // not only live memory: a memo id the process no longer holds
+    // (stale file, another host's snapshot, a filtered export that
+    // does not select the memo) still must not ride out embedded
+    // in another document's string. The memo is read for masking
+    // only; unselected, it is never exported. Unreadable or
+    // unparseable memo = cannot seed = refuse the redacted export.
+    let _known_sessions = if redacted {
+        let seeded = match std::fs::read_to_string(&session_path) {
+            Ok(text) => extract_session_ids(&text).map_err(|e| {
+                format!("refusing redacted export: cannot seed session ids: {e}")
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(format!(
+                    "refusing redacted export: session document could not be read ({e})"
+                ))
+            }
+        };
+        Some(KnownSessionIdsGuard::install_with(seeded))
+    } else {
+        None
+    };
     let mut files = Vec::with_capacity(selected.len());
     for tracked in selected {
         let path = if tracked.name == SESSION_DOCUMENT {
@@ -1093,20 +1267,92 @@ thread_local! {
 struct KnownSessionIdsGuard;
 
 impl KnownSessionIdsGuard {
-    fn install() -> Self {
+    /// Live ids plus ids extracted from the documents actually
+    /// being redacted (a stored snapshot's memo, the on-disk memo
+    /// behind a filtered export). Live-only seeding leaked a
+    /// snapshot's non-`ses_` warm id embedded in another document
+    /// of the same snapshot: this process never held that id.
+    fn install_with(document_ids: Vec<String>) -> Self {
         // Only non-`ses_`/`sess_` ids need exact matching; the
         // prefix scan in mask_embedded_secrets covers the rest,
         // and scanning a thousand memo ids per string is waste.
         let mut ids: Vec<String> = crate::opencode_free::all_session_ids()
             .into_iter()
+            .chain(document_ids)
             .filter(|id| {
                 id.len() >= 5 && !id.starts_with("ses_") && !id.starts_with("sess_")
             })
             .collect();
         ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
+        ids.dedup();
         KNOWN_SESSION_IDS.with(|slot| *slot.borrow_mut() = ids);
         Self
     }
+}
+
+/// Every session id a sessions document carries, in every shape
+/// the redactor knows: memo seed hashes and `session` values,
+/// warm lane ids, warm-refusal keys, and any string under a
+/// session-shaped key in unknown/future fields.
+fn extract_session_ids(text: &str) -> Result<Vec<String>, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        format!("{SESSION_DOCUMENT} is not valid JSON ({e})")
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        format!("{SESSION_DOCUMENT} is not an object")
+    })?;
+    let mut ids = Vec::new();
+    if let Some(memo) = object.get("memo").and_then(|v| v.as_object()) {
+        for (seed_hash, entry) in memo {
+            ids.push(seed_hash.clone());
+            if let Some(session) =
+                entry.get("session").and_then(|v| v.as_str())
+            {
+                ids.push(session.to_string());
+            }
+        }
+    }
+    if let Some(warm) = object.get("warm").and_then(|v| v.as_object()) {
+        for lane in warm.values() {
+            if let Some(rows) = lane.as_array() {
+                ids.extend(
+                    rows.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string)),
+                );
+            }
+        }
+    }
+    if let Some(refusals) =
+        object.get("warm_refusals").and_then(|v| v.as_object())
+    {
+        for lane in refusals.values() {
+            if let Some(lane) = lane.as_object() {
+                ids.extend(lane.keys().cloned());
+            }
+        }
+    }
+    fn walk(value: &serde_json::Value, ids: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(object) => {
+                for (key, slot) in object {
+                    if crate::credential_shaped_name(key) {
+                        if let Some(raw) = slot.as_str() {
+                            ids.push(raw.to_string());
+                        }
+                    }
+                    walk(slot, ids);
+                }
+            }
+            serde_json::Value::Array(rows) => {
+                for row in rows {
+                    walk(row, ids);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&value, &mut ids);
+    Ok(ids)
 }
 
 impl Drop for KnownSessionIdsGuard {
@@ -1195,37 +1441,17 @@ fn mask_embedded_secrets(text: &str) -> String {
                     continue;
                 }
             }
-            // `credential_name=value` / `credential_name: value`.
-            let word_len = rest
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                .count();
-            if word_len > 0 && crate::credential_shaped_name(&rest[..word_len]) {
-                let after_word = &rest[word_len..];
-                let trimmed = after_word.trim_start_matches(' ');
-                if let Some(after_sep) = trimmed
-                    .strip_prefix('=')
-                    .or_else(|| trimmed.strip_prefix(':'))
-                {
-                    let value = after_sep.trim_start_matches(' ');
-                    // A URL after `dsn:`/`webhook:` is sanitized by
-                    // the URL branch, not token-masked here.
-                    if !value.starts_with("//") {
-                        let value_start = text.len() - value.len();
-                        let mut end = value_start;
-                        while end < text.len()
-                            && (bytes[end].is_ascii_alphanumeric()
-                                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
-                        {
-                            end += 1;
-                        }
-                        if end - value_start >= 4 {
-                            out.push_str(&text[i..value_start]);
-                            out.push_str(&mask(&text[value_start..end]));
-                            i = end;
-                            continue;
-                        }
-                    }
+            // Embedded credential assignment, judged by the one
+            // shared predicate and grammar (quoted names/values,
+            // tabs, full secret charset, `auth.value`, the
+            // `*_key` family) — the hand-rolled scan this replaces
+            // leaked all of those from redacted exports.
+            if let Some(found) = crate::credential_assignment_at(text, i) {
+                if found.value_end - found.value_start >= 4 {
+                    out.push_str(&text[i..found.value_start]);
+                    out.push_str(&mask(&text[found.value_start..found.value_end]));
+                    i = found.value_end;
+                    continue;
                 }
             }
         }
@@ -1280,17 +1506,15 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                 // lists); numeric neighbours
                 // (sticky_session_window_seconds) survive because
                 // mask_credential_value leaves numbers/bools alone —
-                // except a numeric PIN/OTP, which is the secret.
+                // except a numeric password-family value (PIN/OTP),
+                // which is the secret.
                 let credential_shaped = crate::credential_shaped_name(key);
                 if credential_shaped {
                     if matches!(normalized.as_str(), "username" | "user" | "login")
                         && slot.is_string()
                     {
                         *slot = serde_json::json!("");
-                    } else if (normalized.starts_with("pin")
-                        || normalized.ends_with("pin")
-                        || normalized.starts_with("otp")
-                        || normalized.ends_with("otp"))
+                    } else if crate::credential_kind(key) == "password"
                         && slot.is_number()
                     {
                         *slot = serde_json::json!(mask(&slot.to_string()));
@@ -1600,7 +1824,7 @@ pub struct RestoreReport {
 /// never promise a restore that the real thing would refuse. Returns the
 /// names of the documents that would be restored.
 pub fn validate_backup(backup: &Backup, allow_redacted: bool) -> Result<Vec<String>, String> {
-    Ok(preview_backup(backup, allow_redacted)?.would_write)
+    Ok(preview_backup(backup, allow_redacted, false)?.would_write)
 }
 
 /// What a restore would do, for inspect/dry-run: writes AND deletions
@@ -1612,27 +1836,94 @@ pub struct BackupPreview {
     pub would_write: Vec<String>,
     pub would_delete: Vec<String>,
     pub skipped_absent: Vec<String>,
+    /// Tracked documents with no entry in this backup at all
+    /// (missing, not absent): restore leaves them untouched.
+    pub missing_documents: Vec<String>,
+    /// History fate (see [`HistoryAction`]): preview truth
+    /// includes what happens to a previously staged restore,
+    /// which the backup alone cannot say — the caller supplies
+    /// whether one is pending on this host.
+    pub history_action: String,
+    pub pending_history_present: bool,
     pub warnings: Vec<String>,
 }
 
-pub fn preview_backup(backup: &Backup, allow_redacted: bool) -> Result<BackupPreview, String> {
+pub fn preview_backup(
+    backup: &Backup,
+    allow_redacted: bool,
+    pending_history_present: bool,
+) -> Result<BackupPreview, String> {
     let (plan, skipped_absent, mut deleted_absent, history_db, mut warnings) =
         validated_documents(backup, allow_redacted)?;
     let mut would_write: Vec<String> =
         plan.into_iter().map(|(name, _)| name.to_string()).collect();
-    if history_db.is_some() {
-        would_write.push(HISTORY_DB_DOCUMENT.to_string());
-    } else if backup.complete && !backup.effectively_redacted() {
-        deleted_absent.push(HISTORY_DB_DOCUMENT.to_string());
-        warnings.push(
-            "history.db absent in this complete full backup: live request history and audit will be deleted on the next restart"
-                .to_string(),
-        );
+    let action = backup.history_action();
+    debug_assert_eq!(history_db.is_some(), action == HistoryAction::StageSnapshot);
+    match action {
+        HistoryAction::StageSnapshot => {
+            would_write.push(HISTORY_DB_DOCUMENT.to_string());
+            warnings.push(if pending_history_present {
+                "history.db snapshot will be staged, replacing the previously staged history restore, and will replace the live database on the next restart"
+                    .to_string()
+            } else {
+                "history.db snapshot will be staged and will replace the live database on the next restart"
+                    .to_string()
+            });
+        }
+        HistoryAction::StageDeletion => {
+            deleted_absent.push(HISTORY_DB_DOCUMENT.to_string());
+            if pending_history_present {
+                deleted_absent
+                    .push(crate::history::PENDING_RESTORE_FILE.to_string());
+            }
+            warnings.push(
+                "history.db absent in this complete full backup: live request history and audit will be deleted on the next restart"
+                    .to_string(),
+            );
+        }
+        HistoryAction::ClearPending => {
+            if pending_history_present {
+                deleted_absent
+                    .push(crate::history::PENDING_RESTORE_FILE.to_string());
+                warnings.push(
+                    "a previously staged history.db restore will be cleared: a complete redacted restore preserves live history"
+                        .to_string(),
+                );
+            } else {
+                warnings.push(
+                    "complete redacted restore preserves live history; no staged history restore is pending to clear"
+                        .to_string(),
+                );
+            }
+        }
+        HistoryAction::RetainPending => {
+            if pending_history_present {
+                warnings.push(
+                    "a previously staged history.db restore is still pending and will replace the live database on the next restart (this filtered restore does not select history.db)"
+                        .to_string(),
+                );
+            } else {
+                warnings.push(
+                    "filtered restore does not select history.db; live history is untouched and no staged history restore is pending"
+                        .to_string(),
+                );
+            }
+        }
     }
+    let missing_documents: Vec<String> = TRACKED
+        .iter()
+        .filter(|tracked| {
+            backup.document_state(tracked.name) == DocumentState::Missing
+        })
+        .map(|tracked| tracked.name.to_string())
+        .collect();
     Ok(BackupPreview {
         would_write,
         would_delete: deleted_absent,
         skipped_absent,
+        missing_documents,
+        history_action: action.as_str().to_string(),
+        pending_history_present,
         warnings,
     })
 }
@@ -1671,7 +1962,17 @@ fn migrate_settings_document(text: &str) -> (String, Vec<String>) {
         .and_then(|v| v.as_str())
         .map(str::to_string)
     {
-        if let Some(canonical) = crate::router::combo::legacy_strategy_migration(&strategy) {
+        // Legacy names migrate to their canonical spelling;
+        // unknown names fall back to `priority`, exactly as
+        // SettingsStore::load treats a stored document. Restore
+        // used to refuse the unknown name the gateway itself loads
+        // fine, making its own backup unrestorable.
+        let migrated = crate::router::combo::legacy_strategy_migration(&strategy)
+            .or_else(|| {
+                (!crate::router::combo::is_known_strategy(&strategy))
+                    .then_some("priority")
+            });
+        if let Some(canonical) = migrated {
             if let Some(proxy) = doc
                 .get_mut("proxy_defaults")
                 .and_then(|v| v.as_object_mut())
@@ -2119,6 +2420,80 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
     }
 }
 
+/// Dry-run attribution for combo strategies and references: a
+/// legacy strategy name (`auto` above all), an unknown strategy,
+/// a legacy auto-router step, and a nested `combo/<name>` step
+/// whose combo this backup does not carry are each named with the
+/// combo that owns them, so the preview says what routing will
+/// actually do instead of a bare `would_write: combos.json`.
+/// Stored spellings are not rewritten (legacy names are honoured
+/// at routing time); this is disclosure, not migration.
+fn combo_document_warnings(text: &str) -> Vec<String> {
+    let Ok(rows) = serde_json::from_str::<
+        Vec<crate::server::combos_admin::ManagedCombo>,
+    >(text) else {
+        return Vec::new();
+    };
+    let names: std::collections::HashSet<&str> =
+        rows.iter().map(|row| row.name.trim()).collect();
+    let mut warnings = Vec::new();
+    for row in &rows {
+        if let Some(strategy) = row
+            .strategy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(canonical) =
+                crate::router::combo::legacy_strategy_migration(strategy)
+            {
+                warnings.push(format!(
+                    "combos.json: combo '{}' strategy \"{strategy}\" is a legacy name; routing honours it as \"{canonical}\"",
+                    row.name
+                ));
+            } else if !crate::router::combo::is_known_strategy(strategy) {
+                warnings.push(format!(
+                    "combos.json: combo '{}' has unknown strategy \"{strategy}\"; naming this combo fails explicitly and nested ordering falls back to \"priority\" until it is fixed",
+                    row.name
+                ));
+            }
+        }
+        let steps: Vec<&str> = row
+            .targets
+            .iter()
+            .map(|target| target.target.as_str())
+            .chain(row.providers.iter().map(String::as_str))
+            .chain(row.models.iter().map(String::as_str))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for step in steps {
+            let step = step.trim().split('=').next().unwrap_or(step).trim();
+            if !seen.insert(step) {
+                continue;
+            }
+            let bare = step.strip_prefix("combo/").unwrap_or(step);
+            if let Some(canonical) =
+                crate::router::combo::canonical_auto_name(bare)
+            {
+                if bare != canonical {
+                    warnings.push(format!(
+                        "combos.json: combo '{}' step \"{step}\" is a legacy auto-router name; routing honours it as \"{canonical}\"",
+                        row.name
+                    ));
+                }
+            } else if step.starts_with("combo/")
+                && !names.contains(bare)
+            {
+                warnings.push(format!(
+                    "combos.json: combo '{}' nested step \"{step}\" names a combo this backup does not carry; the step is skipped unless that combo exists on this host",
+                    row.name
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 fn validated_documents(
     backup: &Backup,
     allow_redacted: bool,
@@ -2148,17 +2523,13 @@ fn validated_documents(
         let text = entry.json.as_deref().unwrap_or_default();
         present.push((tracked.name, text.to_string()));
     }
-    // Any document, not only secret-flagged ones: a redacted
-    // export masks unknown credential fields in non-secret
-    // documents too, and extras header values / settings egress
-    // URLs carry their masks under non-credential key names
-    // (`value`, `egress_proxy_url`) the old key-shaped check
-    // missed — a mode-flipped backup installed those placeholders
-    // as live credentials.
-    let carries_masks = present
-        .iter()
-        .any(|(_, text)| document_carries_masked_secret(text));
-    let redacted_restore = backup.is_redacted() || carries_masks;
+    // One computation, shared with every other gate: declared
+    // mode or masked content in any document (extras headers mask
+    // under `value`, settings egress as `http://****@host`, warm
+    // ids as bare strings — a credential-key-shaped check missed
+    // all three and a mode-flipped backup installed placeholders
+    // as live credentials).
+    let redacted_restore = backup.effectively_redacted();
     if redacted_restore && !allow_redacted {
         let secret_docs: Vec<&str> = present
             .iter()
@@ -2176,6 +2547,19 @@ fn validated_documents(
         }
     }
     let mut warnings = Vec::new();
+    let missing: Vec<&str> = TRACKED
+        .iter()
+        .filter(|tracked| {
+            backup.document_state(tracked.name) == DocumentState::Missing
+        })
+        .map(|tracked| tracked.name)
+        .collect();
+    if !missing.is_empty() {
+        warnings.push(format!(
+            "documents not carried by this backup (missing, not absent) are left untouched: {}",
+            missing.join(", ")
+        ));
+    }
     // A redacted restore never deletes or overwrites credential
     // documents, even with allow_redacted: placeholders are not
     // installed over live credentials, and present:false in a
@@ -2213,7 +2597,7 @@ fn validated_documents(
             (text, Vec::new())
         };
         warnings.append(&mut migration_warnings);
-        let (text, mut doc_warnings) = if allow_redacted || carries_masks {
+        let (text, mut doc_warnings) = if allow_redacted || redacted_restore {
             sanitize_placeholders(name, &text)
                 .map_err(|e| format!("refusing to restore {name}: {e}"))?
         } else {
@@ -2222,6 +2606,9 @@ fn validated_documents(
         warnings.append(&mut doc_warnings);
         validate_document(name, &text)
             .map_err(|e| format!("refusing to restore {name}: {e}"))?;
+        if name == "combos.json" {
+            warnings.extend(combo_document_warnings(&text));
+        }
         plan.push((name, text));
     }
     let history_db = validated_history_db(backup, redacted_restore)?;
@@ -2481,21 +2868,9 @@ fn restore_with_writer(
     //   over this restore on the next boot;
     // - filtered: history was not selected, so a prior pending
     //   snapshot stays — but say so, never silently.
-    #[derive(Clone, Copy)]
-    enum HistoryAction<'a> {
-        Stage(&'a [u8]),
-        StageDeletion,
-        ClearPending,
-        RetainPending,
-    }
-    let action = match &history_db {
-        Some(bytes) => HistoryAction::Stage(bytes),
-        None if backup.complete && !backup.effectively_redacted() => {
-            HistoryAction::StageDeletion
-        }
-        None if backup.complete => HistoryAction::ClearPending,
-        None => HistoryAction::RetainPending,
-    };
+    // The same computation preview/dry-run report.
+    let action = backup.history_action();
+    debug_assert_eq!(history_db.is_some(), action == HistoryAction::StageSnapshot);
     let pending = data_dir.join(crate::history::PENDING_RESTORE_FILE);
     let prior_pending = std::fs::read(&pending).ok();
     let mut history_db_pending_restart = false;
@@ -2510,9 +2885,10 @@ fn restore_with_writer(
         }
         action => {
             let staged = match action {
-                HistoryAction::Stage(bytes) => {
-                    crate::history::stage_pending_restore(data_dir, bytes)
-                }
+                HistoryAction::StageSnapshot => crate::history::stage_pending_restore(
+                    data_dir,
+                    history_db.as_deref().unwrap_or_default(),
+                ),
                 HistoryAction::StageDeletion => {
                     crate::history::stage_pending_deletion(data_dir)
                 }
@@ -2559,7 +2935,7 @@ fn restore_with_writer(
                 return Err(message);
             }
             match action {
-                HistoryAction::Stage(_) => history_db_pending_restart = true,
+                HistoryAction::StageSnapshot => history_db_pending_restart = true,
                 HistoryAction::StageDeletion => {
                     history_db_pending_restart = true;
                     warnings.push(
@@ -3010,7 +3386,7 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
 /// matters because that is the file that must be handled carefully.
 pub fn suggested_filename(backup: &Backup) -> String {
     let stamp = format_utc_stamp(backup.created_at_ms);
-    let suffix = if backup.is_redacted() { "" } else { "-full" };
+    let suffix = if backup.effectively_redacted() { "" } else { "-full" };
     format!("omniroute-backup-{stamp}{suffix}.json")
 }
 
@@ -3037,6 +3413,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub struct BackupSummary {
     pub format_version: u32,
     pub mode: String,
+    /// Redacted by declaration or masked content; `mode` alone is
+    /// declared text and can lie in an uploaded file.
+    pub effectively_redacted: bool,
     pub created_at_ms: u128,
     pub app_version: String,
     /// One row per document: name, present, and byte size.
@@ -3066,6 +3445,10 @@ pub struct BackupSummary {
 pub struct DocumentSummary {
     pub name: String,
     pub present: bool,
+    /// `missing` | `absent` | `present` — `present: false` alone
+    /// conflated a document this backup never carried with one
+    /// recorded absent (a deletion instruction when complete).
+    pub state: String,
     pub bytes: usize,
 }
 
@@ -3073,36 +3456,77 @@ impl Backup {
     /// A redacted rendering of this backup (for snapshot download with
     /// ?redacted=1): secret documents masked, history dropped.
     pub fn redacted_copy(&self) -> Result<Backup, String> {
-        let _known_sessions = KnownSessionIdsGuard::install();
-        let mut files = Vec::new();
-        for tracked in TRACKED {
-            let entry = self.file(tracked.name);
-            let file = match entry.and_then(|e| e.json.as_deref()) {
-                Some(text) if tracked.secret => BackupFile {
-                    name: tracked.name.to_string(),
-                    json: Some(redact_document(tracked.name, text)?),
-                    present: true,
-                },
-                Some(text) if !tracked.text => {
-                    let mut value: serde_json::Value = serde_json::from_str(text)
-                        .map_err(|e| format!("{} is not valid JSON ({e})", tracked.name))?;
-                    redact_credential_shaped(&mut value);
-                    BackupFile {
-                        name: tracked.name.to_string(),
-                        json: Some(finish_redaction(&value)?),
-                        present: true,
-                    }
+        // Provenance is preserved exactly, never invented or
+        // laundered: a missing document stays missing (the old
+        // copy synthesised `present: false` for every tracked
+        // document, turning a filtered/legacy snapshot into a
+        // complete-looking set of deletion instructions), an
+        // absent document stays absent, and inconsistent entries
+        // (`present: false` with content, `present: true` without)
+        // are refused instead of being flipped to whichever state
+        // their content suggested.
+        if self.format_version == 0 || self.format_version > FORMAT_VERSION {
+            return Err(format!(
+                "unsupported backup format version {} (this build reads 1..={FORMAT_VERSION})",
+                self.format_version
+            ));
+        }
+        if self.mode != "redacted" && self.mode != "full" {
+            return Err(format!("unknown backup mode \"{}\"", self.mode));
+        }
+        reject_unknown_entries(self)?;
+        // Seed session ids from this snapshot's own memo, not only
+        // live memory: a non-`ses_` warm id from another host,
+        // embedded in another document of the same snapshot, is
+        // unknown to this process.
+        let seeded = match self.file(SESSION_DOCUMENT) {
+            Some(entry) if entry.present => extract_session_ids(
+                entry.json.as_deref().unwrap_or_default(),
+            )
+            .map_err(|e| {
+                format!("refusing redacted copy: cannot seed session ids: {e}")
+            })?,
+            _ => Vec::new(),
+        };
+        let _known_sessions = KnownSessionIdsGuard::install_with(seeded);
+        let mut files = Vec::with_capacity(self.files.len());
+        for entry in &self.files {
+            let tracked = TRACKED
+                .iter()
+                .find(|t| t.name == entry.name)
+                .expect("reject_unknown_entries checked tracked names");
+            let file = match self.document_state(&entry.name) {
+                DocumentState::Missing => {
+                    unreachable!("entry exists, so it is not missing")
                 }
-                Some(text) => BackupFile {
-                    name: tracked.name.to_string(),
-                    json: Some(text.to_string()),
-                    present: true,
-                },
-                None => BackupFile {
-                    name: tracked.name.to_string(),
+                DocumentState::Absent => BackupFile {
+                    name: entry.name.clone(),
                     json: None,
                     present: false,
                 },
+                DocumentState::Present => {
+                    let text = entry.json.as_deref().unwrap_or_default();
+                    let json = if tracked.secret {
+                        redact_document(tracked.name, text)?
+                    } else if !tracked.text {
+                        let mut value: serde_json::Value =
+                            serde_json::from_str(text).map_err(|e| {
+                                format!(
+                                    "{} is not valid JSON ({e})",
+                                    tracked.name
+                                )
+                            })?;
+                        redact_credential_shaped(&mut value);
+                        finish_redaction(&value)?
+                    } else {
+                        text.to_string()
+                    };
+                    BackupFile {
+                        name: entry.name.clone(),
+                        json: Some(json),
+                        present: true,
+                    }
+                }
             };
             files.push(file);
         }
@@ -3128,6 +3552,12 @@ impl Backup {
                 DocumentSummary {
                     name: tracked.name.to_string(),
                     present: entry.map(|e| e.present).unwrap_or(false),
+                    state: match self.document_state(tracked.name) {
+                        DocumentState::Missing => "missing",
+                        DocumentState::Absent => "absent",
+                        DocumentState::Present => "present",
+                    }
+                    .to_string(),
                     bytes: entry
                         .and_then(|e| e.json.as_deref())
                         .map(|s| s.len())
@@ -3138,6 +3568,7 @@ impl Backup {
         BackupSummary {
             format_version: self.format_version,
             mode: self.mode.clone(),
+            effectively_redacted: self.effectively_redacted(),
             created_at_ms: self.created_at_ms,
             app_version: self.app_version.clone(),
             total_bytes: documents.iter().map(|d| d.bytes).sum::<usize>()
@@ -3264,7 +3695,7 @@ mod backup_tests {
             ("provider-credentials.json", live_creds),
             ("quotas.json", "[]"),
         ]);
-        let preview = preview_backup(&backup, true).unwrap();
+        let preview = preview_backup(&backup, true, false).unwrap();
         assert!(
             preview.would_delete.contains(&"quotas.json".to_string()),
             "complete present:false deletion disclosed: {preview:?}"
@@ -4701,7 +5132,7 @@ mod backup_tests {
             );
             let source = data_dir_with(&[("settings.json", &settings)]);
             let backup = export(source.path(), false).unwrap();
-            let preview = preview_backup(&backup, false).unwrap();
+            let preview = preview_backup(&backup, false, false).unwrap();
             assert!(
                 preview.warnings.iter().any(|w| w.contains("locale")),
                 "{locale}: migration disclosed in preview: {preview:?}"
@@ -4830,14 +5261,14 @@ mod backup_tests {
     fn preview_discloses_would_delete_for_complete_restore() {
         let source = data_dir_with(&[("combos.json", "[]")]);
         let complete = export(source.path(), false).unwrap();
-        let preview = preview_backup(&complete, false).unwrap();
+        let preview = preview_backup(&complete, false, false).unwrap();
         assert!(preview.would_write.contains(&"combos.json".to_string()));
         assert!(preview.would_delete.contains(&"quotas.json".to_string()), "{preview:?}");
         assert!(complete.omissions().join(" ").contains("will be DELETED"));
         // Filtered: nothing deleted, absent left untouched.
         let filtered =
             export_filtered(source.path(), false, Some(&["combos.json".to_string()])).unwrap();
-        let preview = preview_backup(&filtered, false).unwrap();
+        let preview = preview_backup(&filtered, false, false).unwrap();
         assert!(preview.would_delete.is_empty(), "{preview:?}");
     }
     #[test]
@@ -4869,6 +5300,69 @@ mod backup_tests {
             "bearercanary", "embeddedcanary", "assigncanary",
         ] {
             assert!(!blob.contains(canary), "{canary} leaked: {blob}");
+        }
+    }
+
+    #[test]
+    fn secret_family_canary_corpus_backup_surfaces() {
+        // Generated corpus (Eli BLOCK3 item 6), backup side: the
+        // same name variants x assignment spellings as the
+        // secret-redaction corpus must mask in embedded text and
+        // as structured fields of a redacted export.
+        let names = [
+            "auth", "auth.value", "tokens", "signature", "key",
+            "private", "webhook", "webhook_url", "connection_string",
+            "encryption_key", "master_key", "hmac_key", "api_key",
+            "client_secret", "refresh_token", "authorization",
+            "cookie", "credentials", "password", "pin", "otp", "dsn",
+            "x-api-key", "encryptionKey", "masterKey",
+        ];
+        let canary = "Canary9f8e7d6c5b4a3210";
+        for name in names {
+            for spelling in [
+                format!("{name}={canary}"),
+                format!("{name}: {canary}"),
+                format!("\"{name}\": \"{canary}\""),
+                format!("'{name}': '{canary}'"),
+                format!("{name}:\t{canary}"),
+                format!("{name}\t=\t{canary}"),
+                format!("{name} = 'canary phrase 9f8e7d6c'"),
+                format!("{name}=Canary+9f/8e=7d~6c!5b@4a#3"),
+                format!("{name}: {{\"value\": \"{canary}\"}}"),
+                format!("{name}: [\"{canary}\"]"),
+            ] {
+                let masked = mask_embedded_secrets(&spelling);
+                assert!(
+                    !masked.contains(canary)
+                        && !masked.contains("canary phrase")
+                        && !masked.contains("9f/8e"),
+                    "embedded {name}: {spelling:?} -> {masked}"
+                );
+            }
+            // Structured field, nested object leaf, array leaf.
+            for value in [
+                serde_json::json!(canary),
+                serde_json::json!({ "value": canary }),
+                serde_json::json!([canary]),
+            ] {
+                let mut doc = serde_json::json!({ name: value });
+                redact_credential_shaped(&mut doc);
+                assert!(
+                    !doc.to_string().contains(canary),
+                    "structured {name} = {doc}"
+                );
+            }
+        }
+        // Non-secret key identifiers survive a redacted export.
+        let mut doc = serde_json::json!({
+            "public_key": "publicmaterial123",
+            "prompt_cache_key": "cache-group-123",
+            "monkey": "banana123456",
+        });
+        redact_credential_shaped(&mut doc);
+        let text = doc.to_string();
+        for kept in ["publicmaterial123", "cache-group-123", "banana123456"] {
+            assert!(text.contains(kept), "kept {kept}: {text}");
         }
     }
 
@@ -4931,7 +5425,7 @@ mod backup_tests {
         let source = data_dir_with(&[("combos.json", "[]")]);
         let complete = export(source.path(), false).unwrap();
         assert!(complete.history_change_pending_restart());
-        let preview = preview_backup(&complete, false).unwrap();
+        let preview = preview_backup(&complete, false, false).unwrap();
         assert!(
             preview.would_delete.contains(&"history.db".to_string()),
             "{preview:?}"
@@ -5039,5 +5533,362 @@ mod backup_tests {
             .is_err(),
             "memo writer must refuse escaping the data dir"
         );
+    }
+
+    // ── provenance state machine (Eli BLOCK3 item 5) ─────────────
+
+    fn state_file(name: &str, state: DocumentState, present_json: &str) -> Option<BackupFile> {
+        match state {
+            DocumentState::Missing => None,
+            DocumentState::Absent => Some(BackupFile {
+                name: name.into(),
+                json: None,
+                present: false,
+            }),
+            DocumentState::Present => Some(BackupFile {
+                name: name.into(),
+                json: Some(present_json.into()),
+                present: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn provenance_matrix_modes_documents_present_states() {
+        // Generated matrix: declared mode x complete x credential
+        // state x non-credential state, with a masked carrier
+        // document for the mode-flipped variant. Invariants are
+        // computed from the inputs, not from the code under test.
+        let states = [
+            DocumentState::Missing,
+            DocumentState::Absent,
+            DocumentState::Present,
+        ];
+        for mode in ["full", "redacted"] {
+            for flipped in [false, true] {
+                if flipped && mode == "redacted" {
+                    continue;
+                }
+                for complete in [false, true] {
+                    for cred_state in states {
+                        for doc_state in states {
+                            let mut files = Vec::new();
+                            if let Some(f) = state_file(
+                                "api-keys.json",
+                                cred_state,
+                                API_KEYS_JSON,
+                            ) {
+                                files.push(f);
+                            }
+                            if let Some(f) =
+                                state_file("quotas.json", doc_state, "[]")
+                            {
+                                files.push(f);
+                            }
+                            if flipped {
+                                files.push(BackupFile {
+                                    name: "combos.json".into(),
+                                    json: Some(
+                                        r#"[{"id":"c1","name":"x","providers":["p/m"],"description":"sk-****"}]"#
+                                            .into(),
+                                    ),
+                                    present: true,
+                                });
+                            }
+                            let mut backup = backup_with(files);
+                            backup.mode = mode.into();
+                            backup.complete = complete;
+                            let effectively = mode == "redacted" || flipped;
+                            let ctx = format!(
+                                "mode={mode} flipped={flipped} complete={complete} cred={cred_state:?} doc={doc_state:?}"
+                            );
+                            assert_eq!(backup.effectively_redacted(), effectively, "{ctx}");
+                            assert_eq!(backup.document_state("api-keys.json"), cred_state, "{ctx}");
+                            assert_eq!(backup.document_state("quotas.json"), doc_state, "{ctx}");
+                            assert_eq!(
+                                backup.document_state("settings.json"),
+                                DocumentState::Missing,
+                                "{ctx}"
+                            );
+
+                            let preview =
+                                preview_backup(&backup, true, false).unwrap();
+                            let write = |n: &str| preview.would_write.iter().any(|w| w == n);
+                            let delete = |n: &str| preview.would_delete.iter().any(|w| w == n);
+                            // Credential document: redacted (declared
+                            // or flipped) never writes or deletes it.
+                            assert_eq!(
+                                write("api-keys.json"),
+                                cred_state == DocumentState::Present && !effectively,
+                                "{ctx} {preview:?}"
+                            );
+                            assert_eq!(
+                                delete("api-keys.json"),
+                                cred_state == DocumentState::Absent
+                                    && complete
+                                    && !effectively,
+                                "{ctx} {preview:?}"
+                            );
+                            // Non-credential document follows state.
+                            assert_eq!(
+                                write("quotas.json"),
+                                doc_state == DocumentState::Present,
+                                "{ctx} {preview:?}"
+                            );
+                            assert_eq!(
+                                delete("quotas.json"),
+                                doc_state == DocumentState::Absent && complete,
+                                "{ctx} {preview:?}"
+                            );
+                            // Missing is never a write or a deletion.
+                            assert!(!write("settings.json") && !delete("settings.json"), "{ctx}");
+                            assert!(preview.missing_documents.contains(&"settings.json".to_string()), "{ctx}");
+
+                            // redacted_copy preserves every state
+                            // exactly and invents no deletions.
+                            let copy = backup.redacted_copy().unwrap();
+                            assert_eq!(copy.mode, "redacted", "{ctx}");
+                            assert_eq!(copy.complete, complete, "{ctx}");
+                            assert!(copy.history_db.is_none(), "{ctx}");
+                            for tracked in TRACKED {
+                                assert_eq!(
+                                    copy.document_state(tracked.name),
+                                    backup.document_state(tracked.name),
+                                    "{ctx} {}",
+                                    tracked.name
+                                );
+                            }
+                            if cred_state == DocumentState::Present {
+                                let blob = copy.file("api-keys.json").unwrap().json.clone().unwrap();
+                                assert!(!blob.contains("or-abcdefghijkl"), "{ctx}: {blob}");
+                            }
+
+                            // Selective narrowing keeps provenance:
+                            // history selection refused iff
+                            // effectively redacted; credential-only
+                            // selection stays redacted.
+                            let history_sel = vec![HISTORY_DB_DOCUMENT.to_string()];
+                            assert_eq!(
+                                backup.filtered(&history_sel).is_err(),
+                                effectively,
+                                "{ctx}"
+                            );
+                            let cred_sel = vec!["api-keys.json".to_string()];
+                            let narrowed = backup.filtered(&cred_sel).unwrap();
+                            assert_eq!(narrowed.effectively_redacted(), effectively, "{ctx}");
+                            assert_eq!(narrowed.document_state("api-keys.json"), cred_state, "{ctx}");
+                            assert_eq!(
+                                narrowed.document_state("quotas.json"),
+                                DocumentState::Missing,
+                                "{ctx}"
+                            );
+                            let narrowed_preview =
+                                preview_backup(&narrowed, true, false).unwrap();
+                            if effectively {
+                                assert!(
+                                    !narrowed_preview.would_write.contains(&"api-keys.json".to_string())
+                                        && !narrowed_preview.would_delete.contains(&"api-keys.json".to_string()),
+                                    "{ctx} {narrowed_preview:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inconsistent_provenance_is_refused_never_laundered() {
+        for entry in [
+            BackupFile {
+                name: "api-keys.json".into(),
+                json: Some(API_KEYS_JSON.into()),
+                present: false,
+            },
+            BackupFile {
+                name: "api-keys.json".into(),
+                json: None,
+                present: true,
+            },
+        ] {
+            let backup = backup_with(vec![entry]);
+            assert!(preview_backup(&backup, true, false).is_err());
+            assert!(backup.redacted_copy().is_err());
+            assert!(backup.filtered(&["api-keys.json".to_string()]).is_err());
+            assert!(backup.filtered(&[HISTORY_DB_DOCUMENT.to_string()]).is_err());
+        }
+    }
+
+    #[test]
+    fn preview_history_action_matrix_discloses_pending_fate() {
+        for complete in [false, true] {
+            for mode in ["full", "redacted"] {
+                for pending in [false, true] {
+                    let mut backup = backup_with(vec![BackupFile {
+                        name: "combos.json".into(),
+                        json: Some("[]".into()),
+                        present: true,
+                    }]);
+                    backup.mode = mode.into();
+                    backup.complete = complete;
+                    let preview = preview_backup(&backup, true, pending).unwrap();
+                    let expected = match (complete, mode) {
+                        (true, "full") => "stage_deletion",
+                        (true, _) => "clear_pending",
+                        (false, _) => "retain_pending",
+                    };
+                    let ctx = format!("complete={complete} mode={mode} pending={pending}");
+                    assert_eq!(preview.history_action, expected, "{ctx}");
+                    assert_eq!(preview.pending_history_present, pending, "{ctx}");
+                    let warnings = preview.warnings.join(" ");
+                    match expected {
+                        "stage_deletion" => {
+                            assert!(preview.would_delete.contains(&"history.db".to_string()), "{ctx}");
+                            assert_eq!(
+                                preview.would_delete.contains(&crate::history::PENDING_RESTORE_FILE.to_string()),
+                                pending,
+                                "{ctx} {preview:?}"
+                            );
+                        }
+                        "clear_pending" => {
+                            assert_eq!(
+                                preview.would_delete.contains(&crate::history::PENDING_RESTORE_FILE.to_string()),
+                                pending,
+                                "{ctx} {preview:?}"
+                            );
+                            assert!(warnings.contains("preserves live history"), "{ctx}: {warnings}");
+                        }
+                        _ => {
+                            assert!(!preview.would_delete.contains(&crate::history::PENDING_RESTORE_FILE.to_string()), "{ctx}");
+                            if pending {
+                                assert!(warnings.contains("still pending"), "{ctx}: {warnings}");
+                            } else {
+                                assert!(warnings.contains("no staged history restore is pending"), "{ctx}: {warnings}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selective_history_from_mode_flipped_backup_is_refused() {
+        let mut backup = backup_with(vec![BackupFile {
+            name: "combos.json".into(),
+            json: Some(r#"[{"id":"c1","name":"x","providers":["p/m"],"description":"sk-****"}]"#.into()),
+            present: true,
+        }]);
+        backup.history_db = Some(HistoryDbBackup {
+            base64: "AAAA".into(),
+            bytes: 3,
+            history_rows: 0,
+            audit_rows: 0,
+        });
+        assert!(backup.effectively_redacted());
+        assert!(backup.filtered(&[HISTORY_DB_DOCUMENT.to_string()]).is_err());
+        // And unfiltered preview refuses the carried snapshot too.
+        assert!(preview_backup(&backup, true, false).is_err());
+    }
+
+    #[test]
+    fn snapshot_session_ids_seed_redaction_from_snapshot_documents() {
+        // Non-`ses_` warm id this process never held, embedded in
+        // another document of the same snapshot.
+        let backup = backup_with(vec![
+            BackupFile {
+                name: "opencode-free-sessions.json".into(),
+                json: Some(r#"{"memo":{},"warm":{"opencode-zen":["warmcanary12345"]}}"#.into()),
+                present: true,
+            },
+            BackupFile {
+                name: "combos.json".into(),
+                json: Some(r#"[{"id":"c1","name":"lane warmcanary12345 was warm","providers":["p/m"]}]"#.into()),
+                present: true,
+            },
+        ]);
+        let copy = backup.redacted_copy().unwrap();
+        let blob = copy.files.iter().filter_map(|f| f.json.as_deref()).collect::<Vec<_>>().join("\n");
+        assert!(!blob.contains("warmcanary12345"), "{blob}");
+        assert!(blob.contains("was warm"), "{blob}");
+
+        // Filtered export that does not select the memo still seeds
+        // from the memo on disk.
+        let source = data_dir_with(&[
+            ("opencode-free-sessions.json", r#"{"memo":{},"warm":{"opencode-zen":["diskcanary12345"]}}"#),
+            ("combos.json", r#"[{"id":"c1","name":"lane diskcanary12345 was warm","providers":["p/m"]}]"#),
+        ]);
+        let filtered = export_filtered(source.path(), true, Some(&["combos.json".to_string()])).unwrap();
+        let blob = filtered.files.iter().filter_map(|f| f.json.as_deref()).collect::<Vec<_>>().join("\n");
+        assert!(!blob.contains("diskcanary12345"), "{blob}");
+        assert!(filtered.file("opencode-free-sessions.json").is_none());
+    }
+
+    #[test]
+    fn unknown_default_strategy_migrates_like_load() {
+        let settings = r#"{"ui":{"locale":"en"},"proxy_defaults":{"default_strategy":"bogus-strategy"}}"#;
+        let source = data_dir_with(&[("settings.json", settings)]);
+        let backup = export(source.path(), false).unwrap();
+        assert!(
+            backup.omissions().iter().any(|o| o.contains("bogus-strategy") && o.contains("priority")),
+            "{:?}",
+            backup.omissions()
+        );
+        let preview = preview_backup(&backup, false, false).unwrap();
+        assert!(preview.warnings.iter().any(|w| w.contains("default_strategy")), "{preview:?}");
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &backup, false).unwrap();
+        let restored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(target.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored["proxy_defaults"]["default_strategy"], "priority");
+    }
+
+    #[test]
+    fn combo_preview_attributes_legacy_auto_and_nested_steps() {
+        let combos = r#"[
+            {"id":"c1","name":"outer","strategy":"auto","providers":["combo/inner","auto/fast","combo/ghost"]},
+            {"id":"c2","name":"inner","strategy":"bogus","providers":["p/m"]}
+        ]"#;
+        let backup = backup_with(vec![BackupFile {
+            name: "combos.json".into(),
+            json: Some(combos.into()),
+            present: true,
+        }]);
+        let preview = preview_backup(&backup, false, false).unwrap();
+        let warnings = preview.warnings.join("\n");
+        assert!(warnings.contains("combo 'outer' strategy \"auto\""), "{warnings}");
+        assert!(warnings.contains("combo 'outer' step \"auto/fast\""), "{warnings}");
+        assert!(warnings.contains("combo 'outer' nested step \"combo/ghost\""), "{warnings}");
+        assert!(warnings.contains("combo 'inner' has unknown strategy \"bogus\""), "{warnings}");
+        assert!(!warnings.contains("combo/inner\" names"), "{warnings}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_session_memo_symlink_or_hardlink_alias_refused() {
+        let source = data_dir_with(&[("settings.json", "{}")]);
+        std::os::unix::fs::symlink(
+            source.path().join("settings.json"),
+            source.path().join("opencode-free-sessions.json"),
+        )
+        .unwrap();
+        assert!(session_document_path(source.path(), None).is_err());
+        assert!(session_document_path(source.path(), Some("opencode-free-sessions.json")).is_err());
+        assert!(export(source.path(), false).is_err());
+
+        let source = data_dir_with(&[("history.db", "db")]);
+        std::fs::hard_link(
+            source.path().join("history.db"),
+            source.path().join("opencode-free-sessions.json"),
+        )
+        .unwrap();
+        assert!(session_document_path(source.path(), None).is_err());
+
+        // A plain default memo still resolves.
+        let source = data_dir_with(&[("opencode-free-sessions.json", r#"{"memo":{},"warm":{}}"#)]);
+        assert!(session_document_path(source.path(), None).is_ok());
     }
 }

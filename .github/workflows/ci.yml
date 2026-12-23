@@ -189,13 +189,10 @@ jobs:
     needs: [test, supply_chain, cargo_audit, perf_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # id-token + attestations: build-provenance and SBOM
-    # attestations for the package built below (L-02). Nothing
-    # else in this job may write; contents stays read.
+    # Least privilege: read-only; no attestation/provenance
+    # is created or claimed for these assets (deferred).
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     outputs:
       pkgver: ${{ steps.version.outputs.pkgver }}
     steps:
@@ -291,7 +288,7 @@ jobs:
           cp dist/arch/PKGBUILD dist/arch/.SRCINFO dist/arch/omniroute-rust.install dist/release/
           # Exact release set: anything extra in dist/release
           # (the container had dist/ rw) fails instead of being
-          # attested/uploaded unverified.
+          # uploaded unverified.
           expected=(
             ".SRCINFO" "PKGBUILD" "$ARCHIVE" "$ARCHIVE.sha256"
             "omniroute-rust-${PKGVER}.cdx.json"
@@ -301,26 +298,6 @@ jobs:
           mapfile -t actual < <(find dist/release -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
           [[ "$(printf '%s\n' "${expected[@]}" | sort)" == "$(printf '%s\n' "${actual[@]}")" ]]
           [[ -z "$(find dist/release -mindepth 1 ! -type f -print -quit)" ]]
-      - name: Attest build provenance (package, tarball, SBOM, checksums)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/release/*.pkg.tar.zst
-            dist/release/*.tar.gz
-            dist/release/*.cdx.json
-            dist/release/*.sha256
-      - name: Attest build provenance (gateway PKGBUILD assets)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/release/PKGBUILD
-            dist/release/.SRCINFO
-            dist/release/omniroute-rust.install
-      - name: Attest SBOM for the gateway package
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
-        with:
-          subject-path: dist/release/*.pkg.tar.zst
-          sbom-path: dist/release/omniroute-rust-${{ steps.version.outputs.pkgver }}.cdx.json
       - name: Upload package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -346,13 +323,10 @@ jobs:
     needs: [test, supply_chain, cargo_audit, perf_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # id-token + attestations: build-provenance and SBOM
-    # attestations for the package built below (L-02). Nothing
-    # else in this job may write; contents stays read.
+    # Least privilege: read-only; no attestation/provenance
+    # is created or claimed for these assets (deferred).
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     outputs:
       pkgver: ${{ steps.version.outputs.pkgver }}
     steps:
@@ -443,25 +417,6 @@ jobs:
           mapfile -t actual < <(find dist/release-gui -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
           [[ "$(printf '%s\n' "${expected[@]}" | sort)" == "$(printf '%s\n' "${actual[@]}")" ]]
           [[ -z "$(find dist/release-gui -mindepth 1 ! -type f -print -quit)" ]]
-      - name: Attest build provenance (GUI package, SBOM, checksums)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/release-gui/*.pkg.tar.zst
-            dist/release-gui/*.cdx.json
-            dist/release-gui/*.sha256
-      - name: Attest build provenance (GUI PKGBUILD assets)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/release-gui/PKGBUILD.gui
-            dist/release-gui/.SRCINFO.gui
-            dist/release-gui/omniroute-rust-gui.install
-      - name: Attest SBOM for the GUI package
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
-        with:
-          subject-path: dist/release-gui/*.pkg.tar.zst
-          sbom-path: dist/release-gui/omniroute-gui-${{ steps.version.outputs.pkgver }}.cdx.json
       - name: Upload GUI package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -522,18 +477,15 @@ jobs:
     # Publish gate (separate from the merge gate): a release is a
     # matched gateway+GUI pair or it does not publish. Both build
     # jobs and the pair install proof must succeed, both SBOMs
-    # must have the right content, checksums must verify, and
-    # every attested asset must verify against this exact
-    # workflow, source ref and commit before upload.
+    # must have the right content, and checksums must verify
+    # before upload. No provenance/attestation is claimed.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.arch_bin.result == 'success' && needs.arch_gui.result == 'success' && needs.pair_install_proof.result == 'success' }}
     needs: [arch_bin, arch_gui, pair_install_proof]
     runs-on: ubuntu-24.04
     # Least privilege: contents:write only to create the release
-    # and upload assets; attestations:read only to verify them.
-    # Nothing else in this job may write.
+    # and upload assets. Nothing else in this job may write.
     permissions:
       contents: write
-      attestations: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -546,9 +498,8 @@ jobs:
         with:
           name: omniroute-rust-gui-${{ needs.arch_gui.outputs.pkgver }}-x86_64
           path: dist/release
-      - name: Verify pair, SBOMs, checksums, provenance, predicates
+      - name: Verify pair, SBOMs and checksums
         env:
-          GH_TOKEN: ${{ github.token }}
           PKGVER: ${{ needs.arch_bin.outputs.pkgver }}
           GUI_PKGVER: ${{ needs.arch_gui.outputs.pkgver }}
         run: |
@@ -591,49 +542,9 @@ jobs:
           (cd dist/release && sha256sum -c "$archive.sha256" \
             "omniroute-rust-bin-${PKGVER}-x86_64.pkg.tar.zst.sha256" \
             "omniroute-rust-gui-${PKGVER}-x86_64.pkg.tar.zst.sha256")
-          # Provenance drill on every asset about to be uploaded,
-          # including the .sha256 and PKGBUILD assets: signer is
-          # this workflow, source is this tag at this commit, on
-          # a GitHub-hosted runner. Repo-only verification would
-          # accept any workflow in the repo at any ref.
           for asset in "${assets[@]}"; do
             test -s "dist/release/$asset"
-            gh attestation verify "dist/release/$asset" \
-              --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
-              --source-ref "$GITHUB_REF" \
-              --source-digest "$GITHUB_SHA" \
-              --signer-digest "$GITHUB_SHA" \
-              --deny-self-hosted-runners
           done
-          # SBOM predicate content, not existence: the verified
-          # CycloneDX statement for each package must subject-match
-          # the package hash and its predicate must hash-equal the
-          # release SBOM file being uploaded.
-          gh attestation verify "$gateway_pkg" \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
-            --source-ref "$GITHUB_REF" \
-            --source-digest "$GITHUB_SHA" \
-            --signer-digest "$GITHUB_SHA" \
-            --predicate-type https://cyclonedx.org/bom \
-            --deny-self-hosted-runners \
-            --format json > "$RUNNER_TEMP/gateway-predicate.json"
-          python3 tools/verify_sbom_predicate.py \
-            "$RUNNER_TEMP/gateway-predicate.json" "$gateway_pkg" \
-            "dist/release/omniroute-rust-${PKGVER}.cdx.json"
-          gh attestation verify "$gui_pkg" \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
-            --source-ref "$GITHUB_REF" \
-            --source-digest "$GITHUB_SHA" \
-            --signer-digest "$GITHUB_SHA" \
-            --predicate-type https://cyclonedx.org/bom \
-            --deny-self-hosted-runners \
-            --format json > "$RUNNER_TEMP/gui-predicate.json"
-          python3 tools/verify_sbom_predicate.py \
-            "$RUNNER_TEMP/gui-predicate.json" "$gui_pkg" \
-            "dist/release/omniroute-gui-${PKGVER}.cdx.json"
       - name: Create release and attach exactly the verified assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -674,11 +585,10 @@ jobs:
         run: |
           python3 tools/check_toolchain_pins.py
           python3 tools/test_check_toolchain_pins.py
-      - name: SBOM, package-pair and predicate gate fixture tests
+      - name: SBOM and package-pair gate fixture tests
         run: |
           python3 tools/test_generate_sbom.py
           python3 tools/test_verify_package_pair.py
-          python3 tools/test_verify_sbom_predicate.py
       - name: Generate and lockfile-verify SBOMs from both lockfiles
         run: |
           version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"

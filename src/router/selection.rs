@@ -532,16 +532,19 @@ struct Inner {
     save_seq: u64,
 }
 
-/// One combo candidate as affinity may judge it: spendable means an
-/// allowed, enabled account can serve it now (quota tier usable or
-/// unknown, not cooling/banned). Affinity never pins the rest.
+/// One combo candidate as affinity may judge it: spendable means
+/// lane truth has a serviceable lane for it now. Affinity never
+/// pins the rest.
 #[derive(Clone, Debug)]
 pub struct ComboAffinityCandidate {
+    /// Candidate identity (provider+model+restriction): exact
+    /// duplicates count once toward eligibility and cap share.
+    pub candidate_id: String,
     pub provider: String,
     pub model: String,
     pub spendable: bool,
-    /// Quota keys of allowed enabled accounts; empty = config credential
-    /// keyed by provider id.
+    /// Quota keys of serviceable lanes only — a blocked pinned
+    /// account beside a serviceable sibling is not pin-eligible.
     pub account_keys: Vec<String>,
 }
 
@@ -1416,8 +1419,17 @@ impl SelectionStore {
         candidates: &[ComboAffinityCandidate],
         now_ms: u64,
     ) -> Option<usize> {
+        let spendable = {
+            let mut ids: Vec<&str> = Vec::new();
+            for candidate in candidates.iter().filter(|c| c.spendable) {
+                if !ids.contains(&candidate.candidate_id.as_str()) {
+                    ids.push(candidate.candidate_id.as_str());
+                }
+            }
+            ids.len()
+        };
         if est_prefix_tokens < AFFINITY_MIN_PREFIX_TOKENS
-            || candidates.iter().filter(|c| c.spendable).count() < 2
+            || spendable < 2
             || config.affinity_ttl_seconds == 0
         {
             return None;
@@ -1440,11 +1452,7 @@ impl SelectionStore {
             ) else {
                 continue;
             };
-            let allowed_keys: Vec<String> = if candidate.account_keys.is_empty() {
-                vec![candidate.provider.clone()]
-            } else {
-                candidate.account_keys.clone()
-            };
+            let allowed_keys = &candidate.account_keys;
             let account_ok = allowed_keys.iter().any(|account_key| {
                 account_key == &pin.account_key || config.group_of(account_key) == pin.group
             });
@@ -1491,7 +1499,6 @@ impl SelectionStore {
             .get(&window_key)
             .and_then(|entry| entry.1.get(&win_key).copied())
             .unwrap_or(0);
-        let spendable = candidates.iter().filter(|c| c.spendable).count();
         let over_cap =
             total >= 10 && (wins as f64) >= affinity_cap_share(spendable) * (total as f64);
         if over_cap {
@@ -1595,6 +1602,7 @@ mod tests {
         let now = 1_000_000u64;
         store.record_served(&config, "pb", "m", &key, "pb", 4096, 0, now);
         let cand = |provider: &str, spendable: bool| ComboAffinityCandidate {
+            candidate_id: provider.to_string(),
             provider: provider.to_string(),
             model: "m".to_string(),
             spendable,

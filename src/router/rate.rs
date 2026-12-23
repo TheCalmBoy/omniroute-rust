@@ -162,6 +162,38 @@ impl RateLimiter {
 }
 
 impl RateLimiter {
+    /// Estimated wait for a *new* arrival to be admitted: the next
+    /// slot release plus every waiter already queued ahead of it.
+    /// `next_slot_ms` alone told lane truth a provider with ten
+    /// queued waiters freed in one min-interval, so ordering/skip/
+    /// Retry-After promised a slot ten requests away. Each queued
+    /// waiter consumes one admission, spaced by the min interval
+    /// and by the RPM window when that binds harder.
+    pub fn queue_wait_ms(&self, provider: &str) -> u64 {
+        let next = self.next_slot_ms(provider);
+        let queued = self
+            .windows
+            .get(provider)
+            .map(|w| w.queue.len() as u64)
+            .unwrap_or(0);
+        if queued == 0 {
+            return next;
+        }
+        let interval = self.min_interval_ms.load(Ordering::Relaxed);
+        let rpm = self.rpm();
+        // Admissions ahead of a new arrival: the queued waiters.
+        // They release at least `interval` apart, and at most `rpm`
+        // per 60s window, so the last of them frees no sooner than
+        // both spacings allow; the new arrival is one spacing later.
+        let by_interval = queued.saturating_mul(interval);
+        let by_rpm = if rpm > 0 {
+            (queued / rpm).saturating_mul(60_000)
+        } else {
+            0
+        };
+        next.saturating_add(by_interval.max(by_rpm))
+    }
+
     /// Queue-like wait for a rate slot (parity: the original's request queue
     /// waits up to `maxWaitMs` before failing the dispatch). Returns true and
     /// records the hit when a slot was acquired.
@@ -252,6 +284,27 @@ mod tests {
         // The default min interval rejects an immediate second hit.
         assert!(rl.allow("fast"));
         assert!(!rl.allow("fast"));
+    }
+
+    #[test]
+    fn queue_wait_counts_waiters_ahead_of_a_new_arrival() {
+        let rl = RateLimiter::with_limits(60, 200);
+        assert!(rl.allow("p"));
+        // One interval until the next slot, nobody queued.
+        assert!(rl.queue_wait_ms("p") > 0 && rl.queue_wait_ms("p") <= 200);
+        // Queue two waiters behind the interval; a new arrival
+        // frees after theirs, not at the next slot.
+        {
+            let mut w = rl.windows.get_mut("p").unwrap();
+            w.queue.push_back(1);
+            w.queue.push_back(2);
+        }
+        assert!(
+            rl.queue_wait_ms("p") > 400,
+            "queued waiters must push the new arrival out: {}",
+            rl.queue_wait_ms("p")
+        );
+        assert_eq!(rl.queue_wait_ms("other"), 0);
     }
 
     #[test]

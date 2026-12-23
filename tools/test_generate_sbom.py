@@ -326,6 +326,13 @@ makedepends=('rustup')
             ),
             ["glibc", "omniroute=$pkgver-$pkgrel"],
         )
+        self.assertEqual(
+            sbom.parse_pkgbuild_depends(
+                "# depends=('evil') is only a comment, don't count it\n"
+                "depends=('glibc') # trailing depends=('evil')\n"
+            ),
+            ["glibc"],
+        )
         for bad in (
             # Indented/function-local assignment makepkg would honor.
             "depends=('glibc')\npackage() {\n  depends=('dbus')\n}\n",
@@ -340,6 +347,26 @@ makedepends=('rustup')
             "depends=('glibc' '-rf')\n",
             "depends=()\n",
             "depends=('glibc'\n",
+            # Bypass spellings makepkg/bash would honor but a
+            # line-anchored parser would miss.
+            "depends=('glibc')\ndepends_x86_64=('dbus')\n",
+            "depends=('glibc')\ndepends[1]='dbus'\n",
+            "depends=('glibc')\ntrue; depends=('dbus')\n",
+            "depends=('glibc')\nFOO=1 depends=('dbus')\n",
+            "depends=('glibc')\ndeclare depends=('dbus')\n",
+            "depends=('glibc')\nlocal depends\n",
+            "depends=glibc\n",
+            "depends=('glibc')\ndepends+=dbus\n",
+            "depends=('glibc')\n{ depends=('dbus'); }\n",
+            "depends=('glibc')\nif true; then depends=('dbus'); fi\n",
+            "depends=('glibc')\neval \"depends=('dbus')\"\n",
+            "depends=('glibc')\nsource ./extra.sh\n",
+            "depends=('glibc')\n. ./extra.sh\n",
+            "depends=('glibc')\nunset depends\n",
+            "depends=('glibc')\nprintf -v depends %s dbus\n",
+            "depends=('glibc')\ntrue; eval \"depends=('dbus')\"\n",
+            "depends=('glibc')\nx=$(eval \"echo dbus\")\n",
+            "depends=('glibc')\ntrue; . ./extra.sh\n",
         ):
             with self.assertRaises(sbom.SbomError, msg=bad):
                 sbom.parse_pkgbuild_depends(bad)

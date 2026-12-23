@@ -4805,7 +4805,7 @@ pub async fn probe_connection_with_model_budget(
     // a canonical `ses_*` session. A probe that skips that contract gets
     // `403 FreeTierError`, a false alarm about the operator's connection.
     let free_lane = crate::opencode_free::is_free_lane_provider(&conn.provider)
-        && crate::opencode_free::decide(&model, &conn.provider).allowed;
+        && crate::opencode_free::free_lane_eligible(&model, &conn.provider);
     if free_lane && !state.free_lane_enabled() {
         // A test message is egress like any other: the built-in lane does
         // not dial opencode.ai until the operator opts in.

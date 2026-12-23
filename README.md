@@ -592,7 +592,7 @@ strings rather than rendered behaviour — treat a green suite as
 regression evidence for what it exercises, not proof of the rest.
 User-facing changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
-## SBOM and build provenance
+## SBOM
 
 Each release ships a CycloneDX SBOM per binary
 (`omniroute-rust-<version>.cdx.json`,
@@ -620,46 +620,25 @@ root package is not published on crates.io. `cargo-deny`/`cargo-vet`
 are deliberately not part of this yet (SBOM + SHA-pinned actions
 first).
 
-CI also creates GitHub artifact attestations for the built Arch
-packages, the Linux tarball, the SBOMs, the `.sha256` checksum
-files, and the `PKGBUILD`/`.SRCINFO`/`.install` assets (build
-provenance, plus an SBOM attestation binding each package to its
-SBOM). Verify a downloaded asset with the GitHub CLI, naming the
-signer workflow and source ref — repo-only verification accepts
-any workflow in the repo at any ref:
+No build-provenance or SBOM attestation is created or claimed
+for these assets; that label is deferred until it can be bound
+and verified end to end. The trust anchors that do exist are
+the Arch binary repo's signed packages and repo database
+(`SigLevel = Required`, see `packaging/arch/README.md`), the
+release `.sha256` checksums, and the exact-pin pair install
+proof below. An SBOM file here is a generated inventory with
+the scope stated above, not a provenance statement.
 
-```bash
-gh attestation verify omniroute-rust-bin-<version>-<pkgrel>-x86_64.pkg.tar.zst \
-  --repo TheCalmBoy/omniroute-rust \
-  --signer-workflow TheCalmBoy/omniroute-rust/.github/workflows/ci.yml \
-  --source-ref refs/tags/v<version> \
-  --deny-self-hosted-runners
-# SBOM predicate for the same package (default is SLSA provenance):
-gh attestation verify omniroute-rust-bin-<version>-<pkgrel>-x86_64.pkg.tar.zst \
-  --repo TheCalmBoy/omniroute-rust \
-  --signer-workflow TheCalmBoy/omniroute-rust/.github/workflows/ci.yml \
-  --source-ref refs/tags/v<version> \
-  --predicate-type https://cyclonedx.org/bom \
-  --deny-self-hosted-runners
-```
-
-Attestations prove the asset was built by this repository's
-workflow from the attested commit; they are not a signature by a
-personal key, and the Arch binary repo's package signing is a
-separate mechanism (see `packaging/arch/README.md`).
-
-Plainly: packages rebuilt in the separate Arch binary repo are
-**not** attested by this workflow — attestations cover only the
-CI-built assets attached to the GitHub release. Before uploading,
-the publish gate proves the exact-pin pair actually installs
+Before uploading a tagged release, the publish gate proves the
+exact-pin pair actually installs
 (`tools/prove_package_pair_install.sh`: `pacman -U` of both
 packages in an Arch container with no `-dd`, plus mismatched,
-single-move and removal negatives and a pair downgrade), verifies
-both SBOM contents and every checksum, and verifies every
-asset's provenance and each package's SBOM predicate against
-this workflow, tag and commit. That publish gate is separate
-from the merge gate (tests/supply chain on every PR, including
-fixture tests for the pair/SBOM gates).
+single-move and removal negatives and a pair downgrade) and
+verifies both SBOM contents and every checksum. That publish
+gate runs only on version tags and is separate from the merge
+gate (tests/supply chain on every PR, including fixture tests
+for the pair/SBOM gates); a manual workflow dispatch exercises
+the package builds and pair install proof, not publishing.
 
 ## License
 

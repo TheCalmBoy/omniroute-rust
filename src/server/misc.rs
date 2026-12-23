@@ -209,6 +209,8 @@ pub async fn combos_test(
     let mut chain: Vec<Value> = candidates
         .iter()
         .map(|c| {
+            let truth = combo::candidate_truth(&state, c);
+            let skip_reason = truth.skip_reason();
             json!({
                 "provider": c.provider,
                 "model": c.model,
@@ -222,9 +224,11 @@ pub async fn combos_test(
                 "quotaOnly": c.quota_only,
                 "pinnedConnectionId": c.pinned_connection_id,
                 "allowedConnectionIds": c.allowed_connection_ids,
-                "available": combo::candidate_skip_reason(&state, c).is_none(),
-                "modelBanned": state.circuits.is_model_banned(&c.provider, &c.model),
-                "skipReason": combo::candidate_skip_reason(&state, c),
+                "available": skip_reason.is_none(),
+                "modelBanned": truth.lanes.iter().any(|lane| {
+                    lane.components.iter().any(|comp| comp.reason == "model-banned")
+                }),
+                "skipReason": skip_reason,
             })
         })
         .collect();
@@ -253,22 +257,31 @@ pub async fn combos_test(
                 result["attempts"] = json!([]);
                 continue;
             }
+            // Probe lanes are lane truth's lanes: pin/subset,
+            // designated free-lane accounts (either alias) and
+            // mode fences apply exactly as at dispatch — an
+            // undesignated paid sibling is never probed for a
+            // free-lane step.
+            let truth = combo::candidate_truth(&state, candidate);
             let mut siblings: Vec<_> = connections
                 .iter()
                 .filter(|c| {
                     c.enabled
-                        && c.provider == candidate.provider
-                        && candidate.account_allowed(&c.id)
+                        && truth
+                            .lanes
+                            .iter()
+                            .any(|lane| lane.lane.connection_id.as_deref() == Some(c.id.as_str()))
                 })
                 .cloned()
                 .collect();
+            siblings.dedup_by(|a, b| a.id == b.id);
             // How many accounts may serve this step: the synthetic
             // fallback below is a single probe, not an account to rotate over.
             let accounts = siblings.len();
-            if siblings.is_empty() && candidate.account_restricted() {
-                // Restricted step with no eligible account: dispatch would
-                // skip it, so the probe reports the skip instead of
-                // substituting an account outside the pin/subset.
+            if truth.lanes.is_empty() {
+                // No dispatch lane: the probe reports lane truth's
+                // skip instead of substituting an account outside
+                // the pin/subset/designated fence.
                 result["tested"] = json!(false);
                 result["ok"] = json!(false);
                 result["skipped"] = json!(true);
@@ -290,18 +303,31 @@ pub async fn combos_test(
                 result["attempts"] = json!([]);
                 continue;
             }
-            if siblings.is_empty() {
-                // No managed account: the synthetic probe represents the
-                // provider's config/env credential explicitly, so probe
-                // resolution never has to fall back across accounts.
+            if siblings.is_empty()
+                && truth
+                    .lanes
+                    .iter()
+                    .any(|lane| lane.lane.connection_id.is_none())
+            {
+                // No managed account: the synthetic probe represents
+                // the config/env credential — or, on a free lane,
+                // the anonymous credential, never a paid config key.
+                let anonymous_free = truth
+                    .lanes
+                    .iter()
+                    .any(|lane| lane.lane.free_bucket.is_some());
                 siblings.push(crate::server::providers_admin::ProviderConnection {
-                    free_lane_account: false,
+                    free_lane_account: anonymous_free,
             custom_kind: None,
                     oauth: Default::default(),
                     id: format!("probe-{}", candidate.provider),
                     provider: candidate.provider.clone(),
                     name: candidate.provider.clone(),
-                    api_key: state.api_key_for(&candidate.provider),
+                    api_key: if anonymous_free {
+                        Some(crate::opencode_free::ANONYMOUS_KEY.to_string())
+                    } else {
+                        state.api_key_for(&candidate.provider)
+                    },
                     base_url: state.base_url_for(&state.registry, &candidate.provider),
                     api_type: None,
                     force_responses_upstream: None,
@@ -350,24 +376,21 @@ pub async fn combos_test(
                     }));
                     continue;
                 }
-                // Quota gate first: an exhausted/busy account is skipped
-                // with the reason recorded, never probed. The synthetic
-                // unmanaged probe checks the provider key dispatch charges.
-                let quota_key = if accounts == 0 {
-                    candidate.provider.as_str()
-                } else {
-                    connection.id.as_str()
-                };
-                match state.quota.check(
-                    &candidate.provider,
-                    quota_key,
-                    crate::router::quota::now_ms(),
-                ) {
-                    crate::router::quota::Verdict::Allowed => {}
-                    crate::router::quota::Verdict::Exhausted {
-                        retry_after_ms,
-                        limit,
-                    } => {
+                // Lane-truth gate first: a hard-blocked or merely
+                // queueable lane is skipped with its truth reason,
+                // never probed over its cap/budget/ban. A soft-only
+                // lane may be probed — proving recovery is the
+                // point of a test probe.
+                let lane_truth = truth
+                    .lanes
+                    .iter()
+                    .filter(|lane| {
+                        lane.lane.connection_id.as_deref() == Some(connection.id.as_str())
+                            || (accounts == 0 && lane.lane.connection_id.is_none())
+                    })
+                    .min_by_key(|lane| (!lane.serviceable(), lane.freeing_key()));
+                if let Some(lane_truth) = lane_truth {
+                    if lane_truth.hard_blocked() || lane_truth.queueable_only() {
                         attempts.push(json!({
                             "connectionId": connection.id,
                             "connection": connection.name,
@@ -375,20 +398,10 @@ pub async fn combos_test(
                             "skipped": true,
                             "latency_ms": 0,
                             "detail": format!(
-                                "quota exhausted ({limit} limit, resets in {retry_after_ms}ms); not probed"
-                            ),
-                        }));
-                        continue;
-                    }
-                    crate::router::quota::Verdict::Busy { retry_after_ms } => {
-                        attempts.push(json!({
-                            "connectionId": connection.id,
-                            "connection": connection.name,
-                            "ok": false,
-                            "skipped": true,
-                            "latency_ms": 0,
-                            "detail": format!(
-                                "quota busy (in-flight cap, retry in {retry_after_ms}ms); not probed"
+                                "{}; not probed",
+                                truth
+                                    .skip_reason()
+                                    .unwrap_or_else(|| "lane unavailable".to_string())
                             ),
                         }));
                         continue;

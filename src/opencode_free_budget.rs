@@ -782,7 +782,7 @@ fn lane_credentials_inner(
                 continue;
             };
             let circuit_key = account.circuit_key(provider);
-            if !include_cooling && state.circuits.cooldown_remaining_ms(&circuit_key) > 0 {
+            if !include_cooling && state.circuits.blocked_remaining_ms(&circuit_key) > 0 {
                 continue;
             }
             if !include_cooling
@@ -900,70 +900,64 @@ fn lane_credentials_inner(
 /// Lane-truth surfaces (skip reason, health, Retry-After, ordering)
 /// judge this instead of assuming every planned credential serves.
 /// Never mutates: no bucket is created and no window rolled over —
-/// a stale window reads as the fresh window dispatch would open.
+/// a stale window reads as the fresh window dispatch would open
+/// (used reset, scope cleared, cooldowns that outlive the window
+/// kept, exactly as `rollover` leaves them).
+///
+/// Every blocker contributes its own freeing instant and the bucket
+/// frees at the *latest* of them: a due probe lifts the scope park
+/// and the bucket cooldown, but it never lifts an exhausted ceiling
+/// or a cooling exit, so reporting the probe instant beside either
+/// promised a lane `begin` would still refuse.
 pub fn bucket_wait(bucket: &str, limits: &BudgetLimits, now: u128) -> Option<(u128, &'static str)> {
     let guard = shared().read().unwrap_or_else(|e| e.into_inner());
     let state = &*guard;
     let fresh_window = state.file.window != window_day(now);
     let egress = bucket_egress(bucket);
-    let (exit_scope, exit_cooldown, last_probe) = if fresh_window {
-        (BucketScope::Unknown, 0, 0)
-    } else {
-        match egress {
-            None => (state.file.scope, 0, state.file.last_probe_ms),
-            Some(label) => state
-                .file
-                .exits
-                .get(label)
-                .map(|exit| (exit.scope, exit.cooldown_until_ms, exit.last_probe_ms))
-                .unwrap_or((BucketScope::Unknown, 0, 0)),
-        }
+    let (raw_scope, exit_cooldown, last_probe) = match egress {
+        None => (state.file.scope, 0, state.file.last_probe_ms),
+        Some(label) => state
+            .file
+            .exits
+            .get(label)
+            .map(|exit| (exit.scope, exit.cooldown_until_ms, exit.last_probe_ms))
+            .unwrap_or((BucketScope::Unknown, 0, 0)),
     };
-    if exit_scope == BucketScope::Egress
-        && last_probe > 0
-        && now.saturating_sub(last_probe) < EGRESS_RECHECK_INTERVAL_MS
-    {
-        // Earliest freeing is the half-open probe, not the window.
-        let probe_wait = last_probe
-            .saturating_add(EGRESS_RECHECK_INTERVAL_MS)
-            .saturating_sub(now);
-        return Some((
-            probe_wait.min(window_reset_at(now).saturating_sub(now)),
+    // Rollover clears the scope lesson, keeps a cooldown that
+    // outlives the window, and leaves the probe stamp standing.
+    let exit_scope = if fresh_window {
+        BucketScope::Unknown
+    } else {
+        raw_scope
+    };
+    let probe_due = last_probe > 0
+        && now.saturating_sub(last_probe) >= EGRESS_RECHECK_INTERVAL_MS;
+    let egress_probe_due =
+        exit_scope == BucketScope::Egress && (last_probe == 0 || probe_due);
+    // (freeing instant, reason, tie precedence)
+    let mut blockers: Vec<(u128, &'static str, u8)> = Vec::new();
+    if exit_scope == BucketScope::Egress && !egress_probe_due {
+        let probe_at = last_probe.saturating_add(EGRESS_RECHECK_INTERVAL_MS);
+        blockers.push((
+            probe_at.min(window_reset_at(now)),
             "free-lane-budget",
+            1,
         ));
     }
     if exit_cooldown > now {
-        return Some((exit_cooldown - now, "free-lane-egress-cooldown"));
-    }
-    // A due half-open probe is dispatchable: begin lifts the bucket
-    // cooldown for exactly one credential, so lane truth must not
-    // report the parked window while that probe may run.
-    let egress_probe_due = exit_scope == BucketScope::Egress
-        && (last_probe == 0
-            || now.saturating_sub(last_probe) >= EGRESS_RECHECK_INTERVAL_MS);
-    if egress_probe_due {
-        let in_flight = state.in_flight.get(bucket).copied().unwrap_or(0);
-        if limits.max_in_flight > 0 && in_flight >= limits.max_in_flight as u64 {
-            return Some((0, "free-lane-saturated"));
-        }
-        return None;
+        blockers.push((exit_cooldown, "free-lane-egress-cooldown", 2));
     }
     if let Some(row) = state.file.buckets.get(bucket) {
-        if row.cooldown_until_ms > now {
-            let probe_due = last_probe > 0
-                && now.saturating_sub(last_probe) >= EGRESS_RECHECK_INTERVAL_MS;
-            if !probe_due {
-                let mut wait = row.cooldown_until_ms - now;
-                if last_probe > 0 {
-                    wait = wait.min(
-                        last_probe
-                            .saturating_add(EGRESS_RECHECK_INTERVAL_MS)
-                            .saturating_sub(now),
-                    );
-                }
-                return Some((wait, "free-lane-budget"));
+        if row.cooldown_until_ms > now && !egress_probe_due && !probe_due {
+            let mut free_at = row.cooldown_until_ms;
+            if last_probe > 0 {
+                free_at = free_at.min(
+                    last_probe.saturating_add(EGRESS_RECHECK_INTERVAL_MS),
+                );
             }
-        } else if !fresh_window {
+            blockers.push((free_at, "free-lane-budget", 3));
+        }
+        if !fresh_window {
             // Learned ceiling as dispatch would refresh it: a stale
             // lesson raised past the configured ceiling no longer binds.
             let configured = limits.limit_for(bucket);
@@ -975,9 +969,15 @@ pub fn bucket_wait(bucket: &str, limits: &BudgetLimits, now: u128) -> Option<(u1
                 } else {
                     window_reset_at(now)
                 };
-                return Some((reset.saturating_sub(now), "free-lane-budget"));
+                blockers.push((reset, "free-lane-budget", 4));
             }
         }
+    }
+    if let Some((free_at, reason, _)) = blockers
+        .into_iter()
+        .max_by_key(|(free_at, _, precedence)| (*free_at, *precedence))
+    {
+        return Some((free_at.saturating_sub(now), reason));
     }
     let in_flight = state.in_flight.get(bucket).copied().unwrap_or(0);
     if limits.max_in_flight > 0 && in_flight >= limits.max_in_flight as u64 {
@@ -1199,13 +1199,18 @@ pub fn begin(
         let mut window_reset = 0u128;
         let mut considered = 0usize;
         let mut scope_blocked = 0usize;
-        let mut any_probe = false;
         for index in order {
             let credential = &credentials[index];
             if tried.iter().any(|bucket| bucket == &credential.bucket) {
                 continue;
             }
             considered += 1;
+            // Probe identity is this credential's alone: a probe due
+            // on a skipped sibling must neither lift this bucket's
+            // cooldown nor stamp this exit's probe clock when this
+            // credential serves ordinarily.
+            let mut probe = false;
+            let mut lift_cooldown = false;
             // Exit-level gates run before any bucket is created: an
             // egress-scoped window or a cooling proxy must not leak one probe
             // through a lazily created bucket (this was the "one probe per
@@ -1246,10 +1251,8 @@ pub fn begin(
                 // probe is charged to `tried`, so a failing probe cannot spin.
                 // The egress park also cooled every bucket to the reset, so
                 // lift this one's cooldown or the probe would be refused below.
-                any_probe = true;
-                if let Some(bucket) = state.file.buckets.get_mut(&credential.bucket) {
-                    bucket.cooldown_until_ms = 0;
-                }
+                probe = true;
+                lift_cooldown = true;
                 tracing::info!(
                     bucket = %mask_bucket(&credential.bucket),
                     egress = ?egress,
@@ -1278,7 +1281,7 @@ pub fn begin(
             if refreshed {
                 state.dirty = true;
             }
-            if bucket.cooldown_until_ms > now {
+            if bucket.cooldown_until_ms > now && !lift_cooldown {
                 // A daily-quota cooldown is also a guess, and for a proxied
                 // bucket it is the *only* guess: two exits each 429 once never
                 // escalate to an egress lesson (`bucket_egress` differs), so
@@ -1305,8 +1308,8 @@ pub fn begin(
                     earliest_cooldown = earliest_cooldown.min(bucket.cooldown_until_ms);
                     continue;
                 }
-                any_probe = true;
-                bucket.cooldown_until_ms = 0;
+                probe = true;
+                lift_cooldown = true;
                 tracing::info!(
                     bucket = %mask_bucket(&credential.bucket),
                     egress = ?egress,
@@ -1331,6 +1334,9 @@ pub fn begin(
             let Some(bucket) = state.file.buckets.get_mut(&credential.bucket) else {
                 continue;
             };
+            if lift_cooldown {
+                bucket.cooldown_until_ms = 0;
+            }
             bucket.used += 1;
             let effective = bucket.effective_limit(configured);
             let warn_at_ninety =
@@ -1350,7 +1356,7 @@ pub fn begin(
                     "opencode free lane: credential budget at 90% of its UTC-day ceiling"
                 );
             }
-            if any_probe {
+            if probe {
                 // Stamp the probe so a failing one cannot spin this loop: the
                 // next attempt waits EGRESS_RECHECK_INTERVAL_MS.
                 match egress {
@@ -3079,6 +3085,111 @@ mod tests {
         assert_eq!(wait.1, "free-lane-budget");
         assert!(wait.0 > 0);
         drop(guard);
+    }
+
+    #[test]
+    fn bucket_wait_agrees_with_begin_across_generated_states() {
+        let _guard = serial();
+        let now = midday();
+        let mut lim = limits();
+        lim.per_account = 2;
+        lim.max_in_flight = 1;
+        let credential = proxied_credential("conn:matrix", "http://127.0.0.1:3199");
+        let label = credential.egress.label().expect("proxied label");
+        // scope x probe stamp x exit cooldown x bucket cooldown x
+        // exhausted x saturated x fresh window: bucket_wait must
+        // call the bucket serviceable exactly when begin reserves
+        // it, saturated exactly when begin is Busy, and blocked
+        // with a positive wait exactly when begin is Exhausted.
+        for scope_egress in [false, true] {
+            for probe_stamp in [0, now - 60_000, now - EGRESS_RECHECK_INTERVAL_MS - 1] {
+                for exit_cooling in [false, true] {
+                    for bucket_cooling in [false, true] {
+                        for exhausted in [false, true] {
+                            for saturated in [false, true] {
+                                for fresh_window in [false, true] {
+                                    reset();
+                                    with_state(|state| {
+                                        state.file.window = if fresh_window {
+                                            window_day(now) - 1
+                                        } else {
+                                            window_day(now)
+                                        };
+                                        state.file.exits.insert(
+                                            label.clone(),
+                                            ExitState {
+                                                scope: if scope_egress {
+                                                    BucketScope::Egress
+                                                } else {
+                                                    BucketScope::Unknown
+                                                },
+                                                last_429: None,
+                                                last_probe_ms: probe_stamp,
+                                                cooldown_until_ms: if exit_cooling {
+                                                    now + 3_600_000
+                                                } else {
+                                                    0
+                                                },
+                                                failures: 0,
+                                            },
+                                        );
+                                        state.file.buckets.insert(
+                                            credential.bucket.clone(),
+                                            Bucket {
+                                                used: if exhausted { 2 } else { 0 },
+                                                limit: 2,
+                                                reset_at_ms: window_reset_at(now),
+                                                cooldown_until_ms: if bucket_cooling {
+                                                    now + 3_600_000
+                                                } else {
+                                                    0
+                                                },
+                                                ..Default::default()
+                                            },
+                                        );
+                                        if saturated {
+                                            state
+                                                .in_flight
+                                                .insert(credential.bucket.clone(), 1);
+                                        }
+                                    });
+                                    let ctx = format!(
+                                        "scope={scope_egress} probe={probe_stamp} exit={exit_cooling} \
+                                         bucket={bucket_cooling} exhausted={exhausted} \
+                                         saturated={saturated} fresh={fresh_window}"
+                                    );
+                                    let wait = bucket_wait(&credential.bucket, &lim, now);
+                                    match begin(
+                                        std::slice::from_ref(&credential),
+                                        &lim,
+                                        &[],
+                                        now,
+                                    ) {
+                                        Begin::Ready(_, guard) => {
+                                            assert_eq!(wait, None, "{ctx}");
+                                            drop(guard);
+                                        }
+                                        Begin::Busy => {
+                                            assert_eq!(
+                                                wait,
+                                                Some((0, "free-lane-saturated")),
+                                                "{ctx}"
+                                            );
+                                        }
+                                        Begin::Exhausted(_) => {
+                                            let (wait_ms, _) =
+                                                wait.expect("exhausted bucket waits");
+                                            assert!(wait_ms > 0, "{ctx}: wait {wait_ms}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        reset();
     }
 
     #[test]

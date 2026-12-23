@@ -1185,24 +1185,11 @@ const PATTERNS: &[Pattern] = &[
         regex: r"(?i)\bbearer\s+([A-Za-z0-9_\-.~+/=]{16,})",
         group: 1,
     },
-    Pattern {
-        category: "generic",
-        kind: "unknown",
-        regex: r#"(?i)\b(?:api[_-]?key|subscription[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|auth[_-]?code|client[_-]?secret|secret[_-]?key|signing[_-]?key|private[_-]?key)\s*[:=]\s*["']?([A-Za-z0-9_\-.]{16,})["']?"#,
-        group: 1,
-    },
-    Pattern {
-        category: "passwords",
-        kind: "password",
-        regex: r#"(?i)\b(?:password|passwd|pwd)\s*[:=]\s*["']?([^\s"']{8,})["']?"#,
-        group: 1,
-    },
-    Pattern {
-        category: "passwords",
-        kind: "password",
-        regex: r#"(?i)\b(?:otp|pin|dsn)\s*[:=]\s*["']?([^\s"']{4,})["']?"#,
-        group: 1,
-    },
+    // Credential assignments (`api_key = …`, `"master_key": "…"`)
+    // are not regex patterns: `detect` runs the one shared
+    // assignment scanner (`crate::credential_assignments`) so the
+    // name family and the quoted/tab/charset grammar cannot
+    // diverge from backup redaction.
     Pattern {
         // "set my password to hunter2hunter2" / "the password is …":
         // unquoted values need a digit, or ordinary prose ("password is
@@ -1410,6 +1397,68 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
                 kind,
             });
         }
+    }
+    // Embedded credential assignments, judged by the one shared
+    // predicate and grammar. A quoted value is an explicit
+    // assignment and masks from 4 chars (the structured floor);
+    // an unquoted generic value needs 8, so prose (`token: expired`)
+    // stays readable, while password-family values (incl. short
+    // codes) mask from 4. An assignment span replaces any shape
+    // detection it wholly contains — the whole quoted value is the
+    // secret, not just the key-shaped part inside it.
+    for assignment in crate::credential_assignments(text) {
+        let kind = crate::credential_kind(&assignment.name);
+        let category = if kind == "password" {
+            "passwords"
+        } else {
+            "generic"
+        };
+        if !category_enabled(cats, category) {
+            continue;
+        }
+        let secret = &text[assignment.value_start..assignment.value_end];
+        let normalized = crate::normalized_field_name(&assignment.name);
+        let explicit = normalized.contains("connectionstring")
+            || normalized.contains("webhook")
+            || ["dsn", "code", "sig"]
+                .iter()
+                .any(|suffix| normalized.ends_with(suffix));
+        let min_len = if assignment.quoted || kind == "password" || explicit {
+            4
+        } else {
+            8
+        };
+        // Bracketed objects and URL/connection-string values carry
+        // words like `example` (a host) or `placeholder` (a path
+        // segment) inside a real secret; the placeholder filter
+        // only judges bare token values.
+        let bracketed = secret.trim_start().starts_with(['{', '[']);
+        let urlish = secret.contains("://")
+            || (secret.contains(';') && secret.contains('='));
+        if secret.trim().len() < min_len
+            || (!bracketed && !urlish && looks_like_placeholder(secret.trim()))
+        {
+            continue;
+        }
+        let (start, end) = (assignment.value_start, assignment.value_end);
+        if found
+            .iter()
+            .any(|d| start < d.end && end > d.start && !(start <= d.start && d.end <= end))
+        {
+            continue;
+        }
+        found.retain(|d| !(start <= d.start && d.end <= end));
+        let kind = if kind == "password" {
+            "password".to_string()
+        } else {
+            context_hint(text, start).unwrap_or_else(|| "unknown".into())
+        };
+        found.push(Detection {
+            start,
+            end,
+            secret: secret.to_string(),
+            kind,
+        });
     }
     found.sort_by_key(|d| d.start);
     found
@@ -1653,55 +1702,18 @@ fn kind_from_label(label: &str) -> String {
 /// Is this JSON key name itself a secret context? Structured payloads
 /// (`{"metadata": {"password": "hunter2..."}}`, tool-call argument
 /// objects, schema defaults) carry the context in the key, not in
-/// `password:` prose the shape detector can see.
+/// `password:` prose the shape detector can see. Judged by the one
+/// shared predicate (`crate::credential_shaped_name`) — the private
+/// list this replaces missed `auth.value` / `tokens` / `signature`
+/// / `key` / `private` / `webhook` / `connection_string` and the
+/// `*_key` family (`encryption_key`, `master_key`, `hmac_key`, …)
+/// that backup redaction and seeding already knew.
 fn secret_key_kind(key: &str) -> Option<&'static str> {
-    let k = key.to_ascii_lowercase().replace('-', "_");
-    if matches!(
-        k.as_str(),
-        "password" | "passwd" | "pwd" | "passphrase" | "pin"
-    ) || k.ends_with("_password")
-        || k.ends_with("_passphrase")
-    {
-        return Some("password");
+    if crate::credential_shaped_name(key) {
+        Some(crate::credential_kind(key))
+    } else {
+        None
     }
-    if k.contains("api_key")
-        || k.contains("apikey")
-        || k.contains("subscription_key")
-        || k.contains("subscriptionkey")
-        || k == "otp"
-        || k.starts_with("otp_")
-        || k.ends_with("_otp")
-        || k == "dsn"
-        || k.starts_with("dsn_")
-        || k.ends_with("_dsn")
-        || k.contains("auth_code")
-        || k.contains("signing")
-        || k == "cookie"
-        || k.ends_with("_cookie")
-        || k == "jwt"
-        || k == "bearer"
-        || k == "session"
-        || k.contains("session_id")
-        || k.contains("client_secret")
-        || k.contains("secret_key")
-        || k.contains("access_token")
-        || k.contains("auth_token")
-        || k.contains("refresh_token")
-        || k.contains("private_key")
-        || k.contains("access_key")
-        || k == "secret"
-        || k.ends_with("_secret")
-        || k == "token"
-        || k.ends_with("_token")
-        || k == "authorization"
-        || k == "credential"
-        || k == "credentials"
-        || k.contains("session_key")
-        || k.contains("signing_key")
-    {
-        return Some("generic");
-    }
-    None
 }
 
 fn mask_secret_value(
@@ -1730,13 +1742,39 @@ fn mask_secret_value(
             }
         }
         Value::Object(object) => {
-            // Schema-shaped value under a secret-named property:
-            // default/example/const/enum carry the literal secret.
+            // Credential context propagates into the object: every
+            // string leaf under a secret-named key is suspect
+            // whatever its own field name (`auth: {value: …}`,
+            // `tokens: {access: …}`, schema `default`/`enum`), the
+            // same rule seeding's leaf collection uses. Pure shape
+            // metadata (`type`/`kind`/`scheme`/`method`/`format`/
+            // `description`/`title`) keeps its value unless the
+            // text itself carries a detectable secret, so a tool
+            // schema for an `api_key` property stays usable.
             for (key, slot) in object.iter_mut() {
-                if matches!(key.as_str(), "default" | "example" | "const" | "enum") {
-                    mask_secret_value(slot, kind, cfg, vault, taken);
-                } else {
+                let normalized = crate::normalized_field_name(key);
+                if matches!(
+                    normalized.as_str(),
+                    "type" | "kind" | "scheme" | "method" | "format"
+                        | "description" | "title"
+                ) && !crate::credential_shaped_name(key)
+                {
                     mask_value(slot, cfg, vault, taken);
+                } else {
+                    mask_secret_value(slot, kind, cfg, vault, taken);
+                }
+            }
+        }
+        Value::Number(number) => {
+            // A numeric PIN/OTP/password is the secret itself
+            // (backup redaction masks it too); other numeric
+            // neighbours (`session_window: 3600`) are configuration.
+            if kind == "password" {
+                let text = number.to_string();
+                if text.len() >= 4 {
+                    let label = vault.label_for(&text, kind, &cfg.label_style, taken);
+                    vault.kinds.push(kind.to_string());
+                    *value = Value::String(label);
                 }
             }
         }
@@ -4904,6 +4942,126 @@ mod tests {
         seed_known_secret(&mut vault, "hunter2", "gateway", &HashSet::new());
         assert_eq!(vault.entries.len(), 1);
         assert!(!vault.exact_mask_text("pw hunter2 ok").contains("hunter2"));
+    }
+
+    #[test]
+    fn secret_family_canary_corpus_names_spellings_surfaces() {
+        // Generated corpus (Eli BLOCK3 item 6): every name variant
+        // the divergent lists used to split on, crossed with every
+        // assignment spelling, must mask on every surface —
+        // structured value, nested object/array leaf, and embedded
+        // assignment in prose. One predicate decides everywhere.
+        let names = [
+            "auth", "auth.value", "auth_token", "tokens", "token",
+            "signature", "key", "keys", "private", "private_key",
+            "webhook", "webhook_url", "connection_string",
+            "encryption_key", "master_key", "hmac_key", "signing_key",
+            "session_key", "secret_key", "access_key", "api_key",
+            "client_secret", "refresh_token", "authorization",
+            "cookie", "credential", "credentials", "password",
+            "db_password", "pin", "otp", "dsn", "subscription_key",
+            "x-api-key", "encryptionKey", "masterKey", "HMACKey",
+            "encryptionkey", "bearer", "jwt", "salt", "username",
+            "session", "auth_code", "signing",
+        ];
+        let canary = "Canary9f8e7d6c5b4a3210";
+        for name in names {
+            assert!(credential_shaped_name(name), "predicate: {name}");
+            assert!(secret_key_kind(name).is_some(), "structured kind: {name}");
+            // Structured: bare value, nested object leaf, array leaf.
+            for value in [
+                json!(canary),
+                json!({ "value": canary }),
+                json!({ "nested": { "leaf": canary } }),
+                json!([canary]),
+            ] {
+                let mut body = json!({ "metadata": { name: value } });
+                mask(&mut body, &cfg());
+                assert!(
+                    !body.to_string().contains(canary),
+                    "structured {name} = {body}"
+                );
+            }
+            // Embedded assignment spellings: bare/quoted name,
+            // space/tab separators, quoted value with spaces, and
+            // the full secret charset unquoted.
+            let spellings = [
+                format!("{name}={canary}"),
+                format!("{name}: {canary}"),
+                format!("{name} = \"{canary}\""),
+                format!("\"{name}\": \"{canary}\""),
+                format!("'{name}': '{canary}'"),
+                format!("{name}:\t{canary}"),
+                format!("{name}\t=\t{canary}"),
+                format!("{name} = 'canary phrase 9f8e7d6c'"),
+                format!("{name}=Canary+9f/8e=7d~6c!5b@4a#3"),
+                format!("{name}:\n\t{canary}"),
+                format!("\\\"{name}\\\": \\\"{canary}\\\""),
+            ];
+            for spelling in spellings {
+                let mut body = json!({
+                    "messages": [{ "role": "user", "content": spelling }]
+                });
+                mask(&mut body, &cfg());
+                let text = body["messages"][0]["content"].as_str().unwrap();
+                assert!(
+                    !text.contains(canary)
+                        && !text.contains("canary phrase")
+                        && !text.contains("9f/8e"),
+                    "embedded {name}: {spelling:?} -> {text}"
+                );
+            }
+        }
+        // Whole-value spellings for URL/connection-string secrets:
+        // separators inside the value must not truncate it.
+        for spelling in [
+            "webhook_url=https://hooks.example/services/T1/B2/canary9f8e7d6c?x=1&y=2",
+            "connection_string=Server=db;User Id=app;Password=canary9f8e7d6c",
+            "dsn: postgres://app:canary9f8e7d6c@db.internal/app",
+            "{\"auth\": {\"value\": \"canary9f8e7d6c\"}}",
+            "tokens: [\"canary9f8e7d6c\", \"other\"]",
+            "\"credentials\": {\"user\": \"app\", \"password\": \"canary9f8e7d6c\"}",
+            "tokens:\n  - canary9f8e7d6c\n  - othercanary123",
+        ] {
+            let mut body = json!({
+                "messages": [{ "role": "user", "content": spelling }]
+            });
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                !text.contains("canary9f8e7d6c") && !text.contains("othercanary123"),
+                "{spelling} -> {text}"
+            );
+        }
+        // Numeric password-family values mask; numeric neighbours
+        // and non-secret key identifiers stay readable.
+        let mut body = json!({ "metadata": {
+            "pin": 987654, "otp": 123456,
+            "session_window": 3600, "public_key": "publicmaterial789",
+            "prompt_cache_key": "cache-group-789",
+            "idempotency_key": "idem-789012",
+            "monkey": "banana789012", "author": "someone123",
+        }});
+        mask(&mut body, &cfg());
+        let text = body.to_string();
+        assert!(!text.contains("987654"), "{text}");
+        assert!(!text.contains("123456"), "{text}");
+        for kept in [
+            "3600", "publicmaterial789", "cache-group-789",
+            "idem-789012", "banana789012", "someone123",
+        ] {
+            assert!(text.contains(kept), "kept {kept}: {text}");
+        }
+        // Schema metadata under a secret-named property survives;
+        // its default does not.
+        let mut body = json!({ "metadata": { "api_key": {
+            "type": "string", "description": "the api key",
+            "default": canary,
+        }}});
+        mask(&mut body, &cfg());
+        let text = body.to_string();
+        assert!(!text.contains(canary), "{text}");
+        assert!(text.contains("\"string\""), "{text}");
     }
 
     #[test]

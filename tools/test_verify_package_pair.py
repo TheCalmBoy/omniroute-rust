@@ -158,6 +158,37 @@ class VerifyPackagePairTest(unittest.TestCase):
         errors, _ = self.validate(ui=gui_info(pkgrel="30"))
         self.assertTrue(any("pkgver mismatch" in e for e in errors), errors)
 
+    def test_extra_provides_versions_fail(self):
+        # Exact pin present but not alone: a second provided
+        # version lets a mismatched GUI install against this
+        # gateway, so presence of the exact line is not proof.
+        for provides in (
+            [f"omniroute={VERSION}-{PKGREL}", "omniroute=9.9.9-9"],
+            [f"omniroute={VERSION}-{PKGREL}", f"omniroute={VERSION}-{PKGREL}"],
+            [f"omniroute={VERSION}-{PKGREL}", "omniroute"],
+            ["omniroute=9.9.9-9"],
+            [],
+        ):
+            gw = pkginfo(
+                "omniroute-rust-bin",
+                f"{VERSION}-{PKGREL}",
+                ["gcc-libs", "glibc"],
+                provides=provides,
+            )
+            errors, _ = self.validate(gw=gw)
+            self.assertTrue(
+                any("provides" in e for e in errors), (provides, errors)
+            )
+        # The GUI providing the pin itself is the same failure.
+        ui = pkginfo(
+            "omniroute-rust-gui",
+            f"{VERSION}-{PKGREL}",
+            GUI_DEPENDS + [f"omniroute={VERSION}-{PKGREL}"],
+            provides=[f"omniroute={VERSION}-{PKGREL}"],
+        )
+        errors, _ = self.validate(ui=ui)
+        self.assertTrue(any("gui provides" in e for e in errors), errors)
+
     def test_floor_depend_is_not_an_exact_pin(self):
         depends = GUI_DEPENDS + [f"omniroute>={VERSION}-{PKGREL}"]
         errors, _ = self.validate(ui=gui_info(depends=depends))

@@ -68,6 +68,10 @@ runuser -u builder -- bash -c \
 
 pkgfile="$(find "$gui_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
+# Exactly one omniroute depend line and it is the exact pin
+# (a floor/second version beside it defeats the pair contract).
+omniroute_depends="$(bsdtar -xOf "$pkgfile" .PKGINFO | grep -c '^depend = omniroute' || true)"
+[[ "$omniroute_depends" == "1" ]]
 bsdtar -xOf "$pkgfile" .PKGINFO | grep -Fx "depend = omniroute=$pkgver-$pkgrel"
 # namcap exits 0 even when it reports errors; gate on its output.
 namcap_out="$(namcap "$gui_dir/PKGBUILD" "$pkgfile" || true)"

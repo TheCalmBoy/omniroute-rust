@@ -41,6 +41,10 @@ runuser -u builder -- bash -c 'cd "$1" && env HOME=/home/builder OMNIROUTE_BIN_S
 
 pkgfile="$(find "$arch_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
+# Exactly one provides line and it is the exact pin: an extra
+# provided version beside it would let a mismatched GUI install.
+provides_lines="$(bsdtar -xOf "$pkgfile" .PKGINFO | grep -c '^provides = ' || true)"
+[[ "$provides_lines" == "1" ]]
 bsdtar -xOf "$pkgfile" .PKGINFO | grep -Fx "provides = omniroute=$pkgver-$pkgrel"
 # namcap exits 0 even when it reports errors; gate on its output.
 namcap_out="$(namcap "$arch_dir/PKGBUILD" "$pkgfile" || true)"
