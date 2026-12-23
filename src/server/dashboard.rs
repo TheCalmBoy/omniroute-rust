@@ -146,10 +146,7 @@ const ICON_SVG: &str = include_str!("dashboard_assets/icon.svg");
 /// Self-hosted Material Symbols Outlined (parity: `@import "material-symbols/outlined.css"`)
 const MATERIAL_SYMBOLS_CSS: &str = include_str!("dashboard_assets/fonts/outlined.css");
 const MATERIAL_SYMBOLS_WOFF2: &[u8] = include_bytes!("dashboard_assets/fonts/material-symbols-outlined.woff2");
-static LOCALE_PACKS: [(&str, &str); 2] = [
-    ("en", include_str!("dashboard_assets/locales/en.json")),
-    ("zh-CN", include_str!("dashboard_assets/locales/zh-CN.json")),
-];
+static LOCALE_PACKS: [(&str, &str); 1] = [("en", include_str!("dashboard_assets/locales/en.json"))];
 
 const LANGUAGES_JSON: &str = include_str!("dashboard_assets/languages.json");
 /// Upstream provider catalog (id/name/alias/icon/color/category/auth flags),
@@ -474,10 +471,6 @@ pub async fn asset(
         "icon.svg" => ("image/svg+xml", ICON_SVG),
         "languages.json" => ("application/json", LANGUAGES_JSON),
         "providers.json" => ("application/json", PROVIDER_CATALOG),
-        // Bare `zh` (stored by older builds / hand-typed) is Simplified
-        // Chinese, same pack as zh-CN — it used to serve the English pack,
-        // so a zh preference silently rendered English.
-        "locales/zh.json" => ("application/json", LOCALE_PACKS.iter().find(|(c, _)| *c == "zh-CN").map(|(_, p)| *p).unwrap_or("{}")),
         _ if is_asset_path(&path) => {
             return crate::errors::ApiError::not_found_unknown_route(&path).into()
         }

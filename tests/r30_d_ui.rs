@@ -55,3 +55,20 @@ fn b_seam_fields_consumed_defensively() {
     // Unknown context is null: falsy-safe, never invented.
     assert!(COMBOS_JS.contains("sel.contextLength ?"));
 }
+
+#[test]
+fn g30_ui_rows_are_pinned() {
+    let home = include_str!("../src/server/dashboard_assets/pages/home.js");
+    assert!(home.contains("intervalScope === 'provider-model'"), "G4-01 pooled ceiling suppressed");
+    assert!(home.contains("own ceiling unknown"));
+    let obs = include_str!("../src/server/dashboard_assets/pages/observability.js");
+    assert!(obs.contains("max-width: 42vw"), "G4-05 logs model width");
+    let kit = include_str!("../src/server/dashboard_assets/ui/kit.js");
+    assert!(kit.contains("<h1>${title}</h1>"), "G4-06 single h1");
+    let shell = include_str!("../src/server/dashboard_assets/pages/shell.js");
+    assert!(shell.contains("quick-nav"), "G4-04 palette focus fallback");
+    let langs = include_str!("../src/server/dashboard_assets/languages.json");
+    assert!(!langs.contains("zh-CN"), "SUP-ZH-1 languages en only");
+    assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/server/dashboard_assets/locales/zh-CN.json").exists());
+}

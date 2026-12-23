@@ -6,13 +6,5 @@
   "native": "English",
   "english": "English",
   "flag": "🇺🇸"
- },
- {
-  "code": "zh-CN",
-  "label": "ZH-CN",
-  "name": "中文 (简体)",
-  "native": "中文 (简体)",
-  "english": "Chinese (Simplified)",
-  "flag": "🇨🇳"
  }
 ]

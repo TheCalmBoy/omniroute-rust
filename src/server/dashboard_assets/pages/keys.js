@@ -2175,7 +2175,7 @@ label.keys-opt {
           <h1>${esc(ew('title', 'Endpoints'))}</h1>
         </div>
         <div class="ui-phead-actions">
-          <a class="ui-btn primary" id="ep-test" href="/v1/models" target="_blank" rel="noopener">${ICON('play_arrow')}${esc(ew('testEndpoint', 'Test endpoint'))}</a>
+          <a class="ui-btn primary" id="ep-test" href="/v1/models" target="_blank" rel="noopener" aria-label="External link (opens in new tab)">${ICON('play_arrow')}${esc(ew('testEndpoint', 'Test endpoint'))}</a>
         </div>
       </div>
 

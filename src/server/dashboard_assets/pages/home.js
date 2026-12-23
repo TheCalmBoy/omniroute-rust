@@ -104,7 +104,10 @@ const windowDisplay = (w) => {
     tph: 'tok/hour', rpd: 'req/day', tpd: 'tok/day', rpw: 'req/week',
     tpw: 'tok/week', rp_month: 'req/month', tp_month: 'tok/month',
     rps: 'req/sec', tps: 'tok/sec' }[name] || w.kind || name || 'window';
-  const limit = numOr(w.limit), used = numOr(w.used);
+  // G4-01: learned interval is provider-model pooled (intervalScope),
+  // not this account's ceiling — never render it as the account's own.
+  const pooled = w.learned === true && w.intervalScope === 'provider-model';
+  const limit = pooled ? null : numOr(w.limit), used = numOr(w.used);
   const remaining = numOr(w.remaining), floor = numOr(w.limitLower);
   const floorOnly = floor != null && limit == null && numOr(w.limitUpper) == null;
   let pct = floorOnly ? null : numOr(w.remainingPercent);
@@ -122,6 +125,9 @@ const windowDisplay = (w) => {
   if (floorOnly) return { kind: kindLabel, left: null, resets: w.resetsAtMs,
     rank: 2, text: '≥' + fmtN(floor),
     note: 'learned floor · no ceiling known' };
+  if (pooled && used != null) return { kind: kindLabel, left: null,
+    resets: w.resetsAtMs, rank: 1, text: fmtN(used),
+    note: 'used · own ceiling unknown (provider ceiling is shared)' };
   if (remaining != null) return { kind: kindLabel, left: null,
     resets: w.resetsAtMs, rank: 1, text: fmtN(remaining),
     note: (w.unit ? w.unit + ' ' : '') + 'left · no total reported' };
@@ -605,7 +611,7 @@ function Overview() {
           </div>`
         : attentionUnknown
           ? html`<${Empty} icon="help"
-              text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load.'} />`
+              text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load — showing last loaded values where available.'} />`
           : attentionLoading
             ? html`<${Empty} icon="hourglass_top"
                 text="Checking providers, quotas and recent errors…" />`
@@ -614,7 +620,7 @@ function Overview() {
     </${Card}>`;
 
   return html`
-    <div class="ui-page">
+    <div class="ui-page" aria-busy=${parts.some((x) => x.loading) ? 'true' : 'false'}>
       <${PageHeader} title="Overview"
         sub=${[(updatedAt ? `updated ${new Date(updatedAt).toLocaleTimeString()}${failedParts.length ? ' (partial)' : ''} · auto-refresh 30s` : 'auto-refresh 30s'),
           (uptime != null ? `up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m since restart` : null),

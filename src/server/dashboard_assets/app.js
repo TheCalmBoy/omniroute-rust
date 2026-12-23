@@ -1361,7 +1361,7 @@ PAGES.notfound = {
         ? 'Release notes live on GitHub, not in this dashboard.'
         : `No dashboard page at <code>${esc(path)}</code>. The link may be mistyped or from an older version.`}</div>
       <p style="margin:var(--sp-3) 0 0;display:flex;gap:var(--sp-2);flex-wrap:wrap">
-        ${changelog ? '<a class="ui-btn primary" href="https://github.com/TheCalmBoy/omniroute-rust/releases" target="_blank" rel="noopener noreferrer">Open release notes</a>' : ''}
+        ${changelog ? '<a class="ui-btn primary" href="https://github.com/TheCalmBoy/omniroute-rust/releases" target="_blank" rel="noopener noreferrer" aria-label="Open release notes (opens in new tab)">Open release notes</a>' : ''}
         <button type="button" class="ui-btn ghost" data-notfound-back>Back</button>
         <button type="button" class="ui-btn${changelog ? ' ghost' : ' primary'}" data-goto="home">Go to Home</button>
       </p></div></div>`;
@@ -4649,7 +4649,10 @@ PAGES.playground = {
       if (!$('pg-state')) return;
       // Keep the full rows: the capability line reads context/reasoning/
       // vision/modalities off the selected row, not just its id.
-      models = arr(obj(v).data).map(obj).filter((m) => m.id);
+      const mockish0 = (m) => /(^|[-_/])(mock|test|echo|error|400|500)([-_/]|$)/i.test(m.id);
+      const rank0 = (m) => mockish0(m) ? 3 : m.isCombo ? 0 : (m.freeLane || m.free) ? 1 : 2;
+      models = arr(obj(v).data).map(obj).filter((m) => m.id)
+        .sort((a, b) => rank0(a) - rank0(b) || a.id.localeCompare(b.id));
       modelSel.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('')
         || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
       // Default pick: the operator's default combo first, then any combo,
@@ -4662,7 +4665,7 @@ PAGES.playground = {
         const wanted = prefs && prefs.default_combo;
         const mockish = (m) => /(^|[-_/])(mock|test|echo|error|400|500)([-_/]|$)/i.test(m.id);
         const pick = (wanted && models.find((m) => m.id === wanted))
-          || models.find((m) => m.isCombo)
+          || models.find((m) => m.isCombo && !mockish(m))
           || models.find((m) => m.freeLane && !mockish(m))
           || models.find((m) => m.free && !mockish(m))
           || models.find((m) => !mockish(m))

@@ -936,7 +936,9 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     if (qn) qn.setAttribute('aria-expanded', 'false');
     const back = palState.returnFocus;
     palState.returnFocus = null;
-    if (back && back.focus && D.contains(back)) back.focus({ preventScroll: true });
+    const target = (back && back !== D.body && D.contains(back)) ? back
+      : (D.getElementById('quick-nav') || D.querySelector('main h1, main [tabindex="-1"]'));
+    if (target && target.focus) target.focus({ preventScroll: true });
   }
 
   // ── unsaved-changes confirm ─────────────────────────────────────────────

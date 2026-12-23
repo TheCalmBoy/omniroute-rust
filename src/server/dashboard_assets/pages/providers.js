@@ -1489,7 +1489,7 @@
             && html`<dt>Tags</dt><dd>${arr(p.tags)
               .filter((t) => !(hasTosDetail && String(t).indexOf('tos:') === 0))
               .map(tagLabel).join(' · ')}</dd>`}
-          ${signup && html`<dt>Signup</dt><dd><a href=${signup} target="_blank" rel="noreferrer">${signup}</a></dd>`}
+          ${signup && html`<dt>Signup</dt><dd><a href=${signup} target="_blank" rel="noreferrer" aria-label="External link (opens in new tab)">${signup}</a></dd>`}
         </dl>`;
         const models = arr(p.models).slice().sort((a, b) =>
           (a.status === 'discontinued') - (b.status === 'discontinued')
@@ -3020,7 +3020,7 @@
                 : html`<span class="ui-small ui-muted">Not in catalog. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
               <dt>Models</dt><dd>${modelNames.size} known (${models.length} in catalog)${p.seedLabel ? ' · ' + p.seedLabel : ''}</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
-              ${website && html`<dt>Website</dt><dd><a href=${website} target="_blank" rel="noreferrer">${website}</a></dd>`}
+              ${website && html`<dt>Website</dt><dd><a href=${website} target="_blank" rel="noreferrer" aria-label="External link (opens in new tab)">${website}</a></dd>`}
               ${p.freeNote && html`<dt>Free tier</dt><dd>${p.freeNote}</dd>`}
               ${p.risk && html`<dt>Usage caveat</dt><dd>${p.risk}</dd>`}
               ${p.deprecated && html`<dt>Deprecated</dt><dd>Marked deprecated in the catalog.</dd>`}
@@ -3477,7 +3477,7 @@
                   : 'A disabled draft account is created first and only becomes usable once sign-in completes.')}</p>
             ${st.msg && html`<div class=${st.phase === 'error' ? 'ui-error' : 'pv2-verdict'}
               role=${st.phase === 'error' ? 'alert' : 'status'}><span>${st.msg}</span>
-              ${st.url && html`<span>Didn’t open? <a href=${st.url} target="_blank" rel="noreferrer">Open the sign-in page</a></span>`}
+              ${st.url && html`<span>Didn’t open? <a href=${st.url} target="_blank" rel="noreferrer" aria-label="External link (opens in new tab)">Open the sign-in page</a></span>`}
               ${st.redirectUri && html`<span class="ui-small ui-muted">Redirect URI: <span class="ui-mono">${st.redirectUri}</span></span>`}
             </div>`}
             <details class="pv2-adv"><summary>Your own OAuth client (only if this provider needs one)</summary>

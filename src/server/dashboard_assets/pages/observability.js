@@ -150,7 +150,7 @@
 }
 @media (max-width: 760px) {
   .lg-tbl .c-combo, .lg-tbl .c-cache, .lg-tbl .c-in, .lg-tbl .c-out, .lg-tbl .prov, .lg-tbl .c-prov, .lg-tbl .c-key, .lg-tbl .c-acct, .lg-tbl .c-endpoint, .lg-tbl .c-saved { display: none; }
-  .lg-tbl .model { max-width: 128px; }
+  .lg-tbl .model { max-width: 42vw; }
   .lg-tbl { min-width: 0; }
   .lg-tbl td, .lg-tbl th { padding-left: 6px; padding-right: 6px; }
   .lg-table-wrap { max-height: 58vh; }

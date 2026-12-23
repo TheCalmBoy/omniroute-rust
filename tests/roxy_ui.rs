@@ -59,7 +59,7 @@ fn dead_locales_and_electron_are_gone() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
         .collect();
     names.sort();
-    assert_eq!(names, vec!["en.json".to_string(), "zh-CN.json".to_string()]);
+    assert_eq!(names, vec!["en.json".to_string()]);
 }
 
 const SETTINGS_JS: &str = include_str!("../src/server/dashboard_assets/pages/settings.js");

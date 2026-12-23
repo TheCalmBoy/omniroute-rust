@@ -294,7 +294,7 @@
     const o = opts || {};
     return '<div class="ui-phead"><div class="ui-phead-main">' +
       (o.crumbs ? '<nav class="ui-crumbs" aria-label="Breadcrumb">' + o.crumbs + '</nav>' : '') +
-      '<h2>' + escHtml(o.title || '') + '</h2>' +
+      '<h1>' + escHtml(o.title || '') + '</h1>' +
       (o.sub ? '<div class="ui-phead-sub">' + escHtml(o.sub) + '</div>' : '') + '</div>' +
       (o.actions ? '<div class="ui-phead-actions">' + o.actions + '</div>' : '') + '</div>';
   }

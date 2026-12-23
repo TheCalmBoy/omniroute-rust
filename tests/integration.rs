@@ -4459,18 +4459,9 @@ async fn dashboard_shell_served() {
     // the other 64 locale files made the picker offer languages that 404.
     let codes: Vec<&str> = langs.as_array().unwrap().iter()
         .filter_map(|l| l["code"].as_str()).collect();
-    assert_eq!(codes, ["en", "zh-CN"], "advertised locales are the served packs");
+    assert_eq!(codes, ["en"], "advertised locales are the served packs");
     let r = client.get(format!("{gw}/dashboard/locales/zh-CN.json")).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    let zh: serde_json::Value = r.json().await.unwrap();
-    assert!(zh["sidebar"]["providers"].is_string(), "zh-CN sidebar label");
-    assert_eq!(zh["home"]["recentRequests"], "最近请求");
-    assert_eq!(zh["home"]["recentRequestsAccount"], "账户");
-    assert_eq!(zh["home"]["recentRequestsRequester"], "请求者");
-    assert_eq!(zh["analytics"]["comboHealthRequester"], "请求者");
-    assert_eq!(zh["home"]["recentRequestsWhen"], "时间");
-    assert_eq!(zh["endpoints"]["title"], "API 端点");
-    assert_eq!(zh["endpoints"]["public"], "公网");
+    assert_eq!(r.status(), 404, "zh pack removed (English-only)");
 
     let r = client.get(format!("{gw}/dashboard/manifest.webmanifest")).send().await.unwrap();
     let m = r.text().await.unwrap();
