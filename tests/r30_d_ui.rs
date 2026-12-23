@@ -30,3 +30,28 @@ fn usage_enabled_keys_not_period() {
     assert!(OBS_JS.contains("API keys enabled now"));
     assert!(OBS_JS.contains("Current setup"));
 }
+
+const PROVIDERS_JS: &str = include_str!("../src/server/dashboard_assets/pages/providers.js");
+const COMBOS_JS: &str = include_str!("../src/server/dashboard_assets/pages/combos.js");
+
+#[test]
+fn b_seam_fields_consumed_defensively() {
+    // Unique counts are period usage now; enabled is current state.
+    // No cross-fallback inventing one from the other.
+    assert!(OBS_JS.contains("API keys used"));
+    assert!(OBS_JS.contains("Accounts used"));
+    assert!(OBS_JS.contains("unattributedRequests"));
+    assert!(OBS_JS.contains("failedEstimatedPromptTokens"));
+    assert!(!OBS_JS.contains("s.uniqueProviders : s.uniqueAccounts"));
+    assert!(OBS_JS.contains("routableProviders"));
+    assert!(OBS_JS.contains("providerModelPairs"));
+    // Severity disabled/unavailable authoritative; shared balance once.
+    assert!(QUOTA_JS.contains("row.severity === 'unavailable'"));
+    assert!(QUOTA_JS.contains("balanceScope === 'provider'"));
+    assert!(QUOTA_JS.contains("sharedAccountCount"));
+    assert!(QUOTA_JS.contains("cooldownReason"));
+    assert!(PROVIDERS_JS.contains("comboUsage"));
+    assert!(PROVIDERS_JS.contains("coolingAccounts"));
+    // Unknown context is null: falsy-safe, never invented.
+    assert!(COMBOS_JS.contains("sel.contextLength ?"));
+}

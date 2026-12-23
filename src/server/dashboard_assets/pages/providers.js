@@ -626,12 +626,16 @@
           // Cutoff is per account: aggregate eligible accounts (hits and
           // capacity both sum) instead of last-account-wins, which compared
           // one account's cap against provider-wide hits.
-          const quotas = {}; const sevRank = { critical: 0, warning: 1, healthy: 2, unknown: 3 };
+          const quotas = {}; const sevRank = { critical: 0, warning: 1, unavailable: 2, healthy: 3, unknown: 4, disabled: 5 };
           arr(quota && quota.accounts).forEach((a) => {
             if (!a || !a.provider) return;
             const q = quotas[a.provider] || (quotas[a.provider] = { ...a, windowHits: 0,
               cutoff: 0, cutoffAccounts: 0, cutoffPerAccount: 0, severity: 'unknown' });
-            if (a.balance != null && q.balance == null) { q.balance = a.balance; q.currency = a.currency; }
+            if (a.balance != null && q.balance == null) { q.balance = a.balance; q.currency = a.currency;
+              q.balanceScope = a.balanceScope; q.sharedAccountCount = a.sharedAccountCount; }
+            if (a.comboUsage && !q.comboUsage) q.comboUsage = a.comboUsage;
+            if (a.cooldownReason && !q.cooldownReason) q.cooldownReason = a.cooldownReason;
+            if (a.coolingAccounts != null) q.coolingAccounts = Math.max(num(q.coolingAccounts), num(a.coolingAccounts));
             if ((sevRank[a.severity] ?? 3) < (sevRank[q.severity] ?? 3)) q.severity = a.severity;
             const cap = num(a.cutoff);
             if (cap > 0 && a.enabled !== false && a.hasKey !== false) {
@@ -1708,7 +1712,9 @@
               ${kinds.nokey ? html`<span class="bad"><b>${kinds.nokey}</b> no key</span>` : null}
               ${tight ? html`<span class=${num(tight.remainingPercent) <= 10 ? 'bad' : num(tight.remainingPercent) <= 30 ? 'warn' : ''}>
                 tightest quota <b>${Math.round(num(tight.remainingPercent))}% left</b>${tight.kind ? ' (' + tight.kind + ')' : ''}</span>` : null}
-              ${quota.balance != null ? html`<span>balance <b>${quota.balance}${quota.currency ? ' ' + quota.currency : ''}</b></span>` : null}
+              ${quota.balance != null ? html`<span>balance <b>${quota.balance}${quota.currency ? ' ' + quota.currency : ''}</b>${quota.balanceScope === 'provider' ? ' shared, counted once' : ''}</span>` : null}
+              ${quota.comboUsage && num(quota.comboUsage.count) ? html`<span>used by <b>${quota.comboUsage.count} combo${num(quota.comboUsage.count) === 1 ? '' : 's'}</b>${arr(quota.comboUsage.combos).length ? ' (' + arr(quota.comboUsage.combos).slice(0, 3).join(', ') + ')' : ''}</span>` : null}
+              ${num(quota.coolingAccounts) ? html`<span class="warn"><b>${quota.coolingAccounts}</b> cooling${quota.cooldownReason ? ' (' + quota.cooldownReason + ')' : ''}</span>` : null}
               ${g.st.off ? html`<span><b>${g.st.off}</b> disabled</span>` : null}
               ${p.inFlight ? html`<span><b>${p.inFlight}</b> in flight</span>` : null}
               ${egress ? html`<span><b>${egress}</b> via proxy</span>` : null}

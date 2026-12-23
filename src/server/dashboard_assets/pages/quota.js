@@ -156,7 +156,7 @@
   const fmtIntOrDash = (n) => n == null || !Number.isFinite(Number(n))
     ? '—' : Number(n).toLocaleString('en-US');
 
-  const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
+  const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unavailable', 'Unavailable'], ['unknown', 'Unknown']];
   const TIERS = [['free', 'Free'], ['paid', 'Paid'], ['unknown', 'Unknown']]; // edit-form only
   const SEV_CLS = { critical: 'err', warning: 'warn', healthy: 'ok', unknown: '', disabled: '' };
   const icon = (name) => `<span class="material-symbols-outlined" aria-hidden="true">${name}</span>`;
@@ -171,7 +171,7 @@
     return Math.round(d / 86400e3) + 'd ago';
   }
 
-  const SEV_ORDER = { critical: 0, warning: 1, unknown: 2, healthy: 3, disabled: 4 };
+  const SEV_ORDER = { critical: 0, warning: 1, unavailable: 2, unknown: 3, healthy: 4, disabled: 5 };
 
   // ── cells ────────────────────────────────────────────────────────────────
   function sevChip(s) {
@@ -577,9 +577,15 @@
     // they are excluded from severity entirely — no critical/healthy
     // chip from a stale window, no severity-filter match, no worst-%
     // driving the tile. Their own chip says why.
-    if (acctExcluded(row)) {
+    if (acctExcluded(row) || row.severity === 'disabled') {
       row.worst = null;
       row.health = 'disabled';
+      return row.health;
+    }
+    // B seam: unavailable = cannot route now (cooldown/no reading
+    // basis) — backend verdict stands, pct never upgrades it.
+    if (row.severity === 'unavailable') {
+      row.health = 'unavailable';
       return row.health;
     }
     // Learned windows are estimates with possibly no ceiling: they
@@ -659,7 +665,12 @@
         cooldownMs: a.cooldownMs, format: a.format, authKind: a.authKind,
         hasKey: a.hasKey, enabled: a.enabled, note: a.note, providerVerdict: a.verdict || row.providerVerdict,
         overrideBalance: a.balance, currency: a.currency || row.currency, cutoff: Number(a.cutoff) || 0,
-        statedRemaining: Array.isArray(a.statedRemaining) ? a.statedRemaining : row.statedRemaining });
+        statedRemaining: Array.isArray(a.statedRemaining) ? a.statedRemaining : row.statedRemaining,
+        cooldownReason: a.cooldownReason || row.cooldownReason,
+        balanceScope: a.balanceScope || row.balanceScope,
+        sharedAccountCount: a.sharedAccountCount != null ? a.sharedAccountCount : row.sharedAccountCount,
+        comboUsage: a.comboUsage || row.comboUsage,
+        quotaAvailable: a.quotaAvailable != null ? a.quotaAvailable : row.quotaAvailable });
       const g = groupOf(provider);
       g.editable = true;
       // Per-account cutoff: the provider total is the sum over eligible
@@ -1337,7 +1348,7 @@
       r.aliases.length ? 'also ' + r.aliases.join(', ') : null,
       r.otherProviders.length ? 'also under ' + r.otherProviders.join(', ') : null,
       Number(r.concurrent) > 0 ? r.concurrent + ' in flight' : null,
-      Number(r.cooldownMs) > 0 ? 'cooling ' + Math.round(r.cooldownMs / 1000) + 's' : null,
+      Number(r.cooldownMs) > 0 ? 'cooling ' + Math.round(r.cooldownMs / 1000) + 's' + (r.cooldownReason ? ' (' + r.cooldownReason + ')' : '') : (r.cooldownReason ? 'cooling (' + r.cooldownReason + ')' : null),
       (() => {
         const v = r.verdict && r.verdict !== 'allowed' ? r.verdict
           : ['busy', 'learned-cooling', 'cooldown'].includes(r.providerVerdict)
@@ -1356,7 +1367,9 @@
     if (balShown != null && Number.isFinite(Number(balShown))
         && !rowCapCovers(r, String(r.currency || 'USD').toUpperCase())) {
       lines.push({ label: 'Balance',
-        sub: r.balance != null ? 'reporting · no total' : 'shared credential · no total',
+        sub: r.balanceScope === 'provider'
+          ? 'shared across ' + (Number(r.sharedAccountCount) > 1 ? r.sharedAccountCount + ' accounts' : 'accounts') + ' · counted once'
+          : r.balance != null ? 'reporting · no total' : 'shared credential · no total',
         left: fmtMoney(balShown, r.currency), tail: 'left', pct: null, order: 35, bucket: '' });
     }
     const manualVal = r.manualBalance != null ? r.manualBalance : r.overrideBalance;
@@ -1398,11 +1411,11 @@
     const realRows = g.rows.filter((r) => !r.synthetic);
     const countRows = realRows.length ? realRows : g.rows;
     const excluded = countRows.filter(acctExcluded).length;
-    const counts = { critical: 0, warning: 0, healthy: 0, unknown: 0 };
+    const counts = { critical: 0, warning: 0, healthy: 0, unavailable: 0, unknown: 0 };
     for (const r of countRows) {
       if (!acctExcluded(r)) counts[r.health] = (counts[r.health] || 0) + 1;
     }
-    const chips = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => counts[k])
+    const chips = ['critical', 'warning', 'healthy', 'unavailable', 'unknown'].filter((k) => counts[k])
       .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}"><span class="ui-dot ${SEV_CLS[k] || ''}"></span>${counts[k]} ${k}</span>`).join('')
       + (excluded ? `<span class="ui-chip">${excluded} disabled/no credential</span>` : '');
     const freshest = Math.max(0, ...g.rows.map((r) => Number(r.fetchedAtMs) || 0));

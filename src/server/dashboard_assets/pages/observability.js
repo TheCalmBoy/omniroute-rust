@@ -2073,13 +2073,17 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const errs = s.errorCount != null ? N(s.errorCount)
       : s.successfulRequests != null
         ? Math.max(0, reqs - N(s.successfulRequests)) : breakdownErrs;
-    const providersN = s.uniqueProviders != null ? s.uniqueProviders : s.uniqueAccounts;
-    /* Enabled keys are a current-state count, not period usage (the
-       uniqueApiKeys alias is the same enabled count, never keys seen
-       in the window). No byApiKey-length fallback: that is lifetime
-       keys, and labelling it "enabled" would invent the state. */
-    const enabledKeysN = s.enabledApiKeys != null ? s.enabledApiKeys
-      : s.uniqueApiKeys != null ? s.uniqueApiKeys : null;
+    /* B seam (board107): unique* = distinct requesters/accounts with
+       >=1 event in window; enabledApiKeys = enabled + not expired,
+       current state. No cross-fallbacks — each field means one thing,
+       absent (older gateway) renders unknown, never another count. */
+    const providersN = s.uniqueProviders != null ? s.uniqueProviders : null;
+    const enabledKeysN = s.enabledApiKeys != null ? s.enabledApiKeys : null;
+    const usedKeysN = s.uniqueApiKeys != null ? s.uniqueApiKeys : null;
+    const usedAccountsN = s.uniqueAccounts != null ? s.uniqueAccounts : null;
+    const unattributedN = s.unattributedRequests != null ? N(s.unattributedRequests) : null;
+    const failedEstN = s.failedEstimatedPromptTokens != null
+      ? N(s.failedEstimatedPromptTokens) : null;
     const errRate = reqs ? (errs / reqs) * 100 : 0;
     const peak = U.days.reduce((mx, d) => (N(d.requests) > N(mx.requests) ? d : mx), { requests: 0, date: '—' });
     const winLabel = windowLabel();
@@ -2096,7 +2100,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     }
 
     if (sub) {
-      sub.textContent = `${fmtN(reqs)} requests · ${fmtN(toks)} tokens · ${nInt(s.uniqueModels)} model/provider pairs · ${nInt(providersN)} providers · ${winLabel}`;
+      sub.textContent = `${fmtN(reqs)} requests · ${fmtN(toks)} tokens · ${nInt(s.uniqueModels)} model/provider pairs · ${providersN == null ? '—' : nInt(providersN)} providers · ${winLabel}`;
     }
 
     const spark = (k) => U.days.map((d) => N(d[k]));
@@ -2109,7 +2113,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
     const statsBody = `<div class="ua-pad"><div class="ui-stat-grid">
       ${statSection('Used in period', [
-        { icon: 'dns', label: 'Providers', value: nInt(providersN) },
+        { icon: 'dns', label: 'Providers', value: providersN == null ? '—' : nInt(providersN) },
+        { icon: 'key', label: 'API keys used', value: usedKeysN == null ? '—' : nInt(usedKeysN), title: 'distinct API keys with at least one request in this period' },
+        { icon: 'account_circle', label: 'Accounts used', value: usedAccountsN == null ? '—' : nInt(usedAccountsN), title: 'distinct provider accounts that served requests in this period' + (unattributedN ? ' · ' + fmtN(unattributedN) + ' requests could not be attributed to an account' : '') },
         { icon: 'model_training', label: 'Models (per provider)', value: nInt(s.uniqueModels), title: 'distinct provider + model pairs' },
         { icon: 'schedule', label: 'First request in window', value: stampLabel(s.firstRequest), title: s.firstRequest ? String(s.firstRequest) : 'no requests in this window' },
         { icon: 'schedule', label: 'Last request in window', value: stampLabel(s.lastRequest), title: s.lastRequest ? String(s.lastRequest) : 'no requests in this window' },
@@ -2122,6 +2128,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         { icon: 'token', label: 'Avg tokens / request', value: reqs ? fmtN(Math.round(toks / reqs)) : '—' },
         { icon: 'compare_arrows', label: 'Input / output', value: io ? io.toFixed(1) + '×' : '—' },
         { icon: 'error', label: 'Errors', value: fmtN(errs), title: fmtTitle(errs) + ' error responses in this window' },
+        ...(failedEstN ? [{ icon: 'token', label: 'Failed-request est. input', value: fmtN(failedEstN), title: 'estimated prompt tokens on failed requests — not counted in usage totals' + (s.tokenScope ? ' (' + s.tokenScope + ')' : '') }] : []),
       ])}
       ${statSection('Highlights', [
         { icon: 'star', label: 'Top model', value: topModel ? (topModel.provider ? topModel.provider + ' · ' : '') + topModel.model : '—', title: topModel ? fmtTitle(topModel.requests) + ' requests' : '' },
@@ -2172,7 +2179,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       ${cardHtml('By model', winLabel, modelTable())}
       ${cardHtml('By API key', 'Lifetime totals', keyTable())}
       <div class="ui-card"><div class="ui-card-foot ua-foot">
-        <span>${U.stats ? 'Since restart: ' + nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · Now: ' + nInt(U.stats.providers_with_keys) + ' routable providers · ' + nInt(U.stats.models) + ' provider/model pairs' + (U.stats.catalog_models != null ? ' · ' + nInt(U.stats.catalog_models) + ' catalog model ids' : '') : 'Since restart: unavailable'}</span>
+        <span>${U.stats ? 'Since restart: ' + nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · Now: ' + nInt(U.stats.routableProviders ?? U.stats.providers_with_keys) + ' routable providers · ' + nInt(U.stats.providerModelPairs ?? U.stats.models) + ' provider/model pairs' + ((U.stats.catalogModelIds ?? U.stats.catalog_models) != null ? ' · ' + nInt(U.stats.catalogModelIds ?? U.stats.catalog_models) + ' catalog model ids' : '') : 'Since restart: unavailable'}</span>
         <span class="ui-muted">peak ${fmtN(peak.requests)} requests on ${esc(peak.date)}</span>
       </div></div>`;
     paintChart();
