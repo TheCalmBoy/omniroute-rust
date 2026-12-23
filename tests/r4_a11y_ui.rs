@@ -210,5 +210,6 @@ fn logs_search_label_is_distinct_from_nav_search() {
     // Two search boxes share the page; their accessible names must say
     // which is which instead of both reading as a bare "Search".
     assert!(OBSERVABILITY_JS.contains("id=\"lg-q\" label=\"Search requests\""));
-    assert!(INDEX_HTML.contains("id=\"nav-search\" aria-label=\"Search navigation\""));
+    assert!(!INDEX_HTML.contains("id=\"nav-search\""));
+    assert!(APP_JS.contains("inp.setAttribute('aria-label', 'Search navigation')"));
 }

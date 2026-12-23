@@ -59,13 +59,13 @@ fn key_attribution_absence_is_named_not_dashed() {
 #[test]
 fn playground_default_avoids_mock_models() {
     assert!(APP_JS.contains("mockish"));
-    assert!(APP_JS.contains("default: combo"));
+    assert!(APP_JS.contains("'default: ' + pick.id"));
 }
 
 #[test]
 fn security_posture_is_plain_language() {
     assert!(!SETTINGS_JS.contains("'Login required'"));
-    assert!(SETTINGS_JS.contains("anyone who can reach this gateway"));
+    assert!(SETTINGS_JS.contains("Inference is refused: no API key is configured yet"));
     assert!(SETTINGS_JS.contains("Radar · route tracing"));
 }
 

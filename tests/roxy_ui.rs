@@ -80,7 +80,7 @@ fn contract_items_2_to_7_ui() {
     assert!(APP_JS.contains("?redacted=1"));
     assert!(APP_JS.contains("?full=1"));
     // 5 strict-DTO field name kept verbatim beside the message.
-    assert!(APP_JS.contains("[field: ${field}]"));
+    assert!(APP_JS.contains("Check the ${plainField} field and try again."));
     // 6 login lockout 429 disables submit with a countdown.
     assert!(APP_JS.contains("r.status === 429"));
     assert!(APP_JS.contains("loginLockUntil"));

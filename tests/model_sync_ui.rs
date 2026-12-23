@@ -49,9 +49,9 @@ fn key_and_message_tests_are_distinct_and_models_auto_hide_permanent_only() {
     // Key tests never send inference and never pin catalogue models[0]
     // (a retired first model made healthy keys read as broken);
     // message tests let the backend pick the probe model.
-    assert!(PROVIDERS_JS.contains("body: JSON.stringify({ mode:m })"));
-    assert!(PROVIDERS_JS.contains("tc(c, 'message')"));
-    assert!(PROVIDERS_JS.contains("tc(c, 'key')"));
+    assert!(PROVIDERS_JS.contains("const body = { mode:m };"));
+    assert!(PROVIDERS_JS.contains("testConn(c, 'message', m)"));
+    assert!(PROVIDERS_JS.contains("testConn(c, 'key')"));
     assert!(!PROVIDERS_JS.contains("arr(meta(c.provider).models)[0]"));
     // Batch account tests are key tests, and say so.
     assert!(PROVIDERS_JS.contains("body: JSON.stringify({ mode:'key' })"));
