@@ -214,7 +214,10 @@ fn key_info_quota_free_and_cap_show_once() {
         "'Free requests today'",
         // Balance-only providers are reporting/healthy, not unknown.
         "bal <= 0 ? 'critical' : 'healthy'",
-        "r.sharedBalance != null) counts.reporting++",
+        // Reporting count goes through acctHasRemaining, which
+        // includes a shared balance (balance-only = reporting).
+        "|| r.balance != null || r.sharedBalance != null;",
+        "if (acctHasRemaining(r)) counts.reporting++;",
     ] {
         assert!(QUOTA_JS.contains(needle), "quota.js missing {needle}");
     }
