@@ -4,7 +4,7 @@
 
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -853,7 +853,7 @@ pub async fn asset(
                 .unwrap_or("{}"),
         ),
         _ if is_asset_path(&path) => {
-            return crate::errors::ApiError::not_found_unknown_route(&path).into()
+            return crate::errors::ApiError::not_found_unknown_route(&path).into();
         }
         // Client routes: `/dashboard/<section>[/<item>]` are real paths.
         // Serve the shell so the JS can resolve the page, same as Next.js
@@ -1168,7 +1168,7 @@ pub async fn logs(
         {
             Ok(merged) => merged,
             Err(e) => {
-                return crate::errors::ApiError::new(500, format!("logs query failed: {e}")).into()
+                return crate::errors::ApiError::new(500, format!("logs query failed: {e}")).into();
             }
         };
     let total = merged.total;
@@ -1963,7 +1963,9 @@ pub async fn logs_export(
         }
     };
     if format == "csv" {
-        let mut out = String::from("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream,is_fallback\n");
+        let mut out = String::from(
+            "id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream,is_fallback\n",
+        );
         for r in &rows {
             out.push_str(&format!(
                 "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
@@ -2289,9 +2291,10 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                     // ordering judge: account rows aggregate each
                     // identity's lanes to its best lane verdict.
                     let truth = crate::router::combo::candidate_truth(state, cand);
-                    let banned = truth.lanes.iter().any(|lane| {
-                        lane.components.iter().any(|c| c.reason == "model-banned")
-                    });
+                    let banned = truth
+                        .lanes
+                        .iter()
+                        .any(|lane| lane.components.iter().any(|c| c.reason == "model-banned"));
                     let reachable = truth.serviceable();
                     let mut account_rows: Vec<serde_json::Value> = Vec::new();
                     let mut identities: Vec<Option<String>> = Vec::new();
@@ -2305,9 +2308,7 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                             .lanes
                             .iter()
                             .filter(|lane| &lane.lane.connection_id == identity)
-                            .min_by_key(|lane| {
-                                (!lane.serviceable(), lane.freeing_key())
-                            })
+                            .min_by_key(|lane| (!lane.serviceable(), lane.freeing_key()))
                             .expect("identity has a lane")
                             .lane_wait();
                         let lane_reachable = verdict.reason.is_none();
@@ -2719,9 +2720,9 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                     }
                     v["prefix"] =
                         serde_json::json!(state.provider_prefixes.prefix_for_known(id, &known_ids));
-                    v["defaultPrefix"] = serde_json::json!(state
-                        .provider_prefixes
-                        .default_prefix_known(id, &known_ids));
+                    v["defaultPrefix"] = serde_json::json!(
+                        state.provider_prefixes.default_prefix_known(id, &known_ids)
+                    );
                     v["customPrefix"] = serde_json::json!(state.provider_prefixes.is_custom(id));
                     // Capability tags replace serviceKinds: derived from
                     // the catalogue row, known models, and the free
@@ -2750,8 +2751,10 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                                 .as_deref()
                                 .is_some_and(|b| !crate::config::is_usable_base_url(b));
                         v["baseUrl"] = serde_json::json!(if placeholder { None } else { raw_base });
-                        v["exampleBaseUrl"] = serde_json::json!(placeholder
-                            .then(|| { crate::registry::example_base_url(canonical_id) }));
+                        v["exampleBaseUrl"] = serde_json::json!(
+                            placeholder
+                                .then(|| { crate::registry::example_base_url(canonical_id) })
+                        );
                         v["requiresBaseUrl"] =
                             serde_json::json!(reg.as_ref().is_some_and(|e| e.requires_base_url));
                         v["isLocal"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.is_local));
@@ -2786,10 +2789,9 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                     v["comboUsage"] = combo_usage_json(state, id, None);
                     v["inFlight"] = serde_json::json!(live.map(|l| l.in_flight).unwrap_or(0));
                     v["connectionId"] = serde_json::json!(conn.map(|c| c.id.clone()));
-                    v["connectionIds"] = serde_json::json!(matching
-                        .iter()
-                        .map(|c| c.id.clone())
-                        .collect::<Vec<_>>());
+                    v["connectionIds"] = serde_json::json!(
+                        matching.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
+                    );
                     v["enabled"] = serde_json::json!(conn.map(|c| c.enabled).unwrap_or(false));
                     v["models"] = serde_json::json!(models);
                     // Original `getProviderStats` shape for ProviderCard.
@@ -3314,7 +3316,7 @@ pub async fn provider_connections_import(
     let body: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => {
-            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into()
+            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into();
         }
     };
     let list = body
@@ -4616,7 +4618,7 @@ pub async fn combos_patch(
     let mut merged = match serde_json::to_value(&existing) {
         Ok(value) => value,
         Err(e) => {
-            return crate::errors::ApiError::new(500, format!("combo serialise failed: {e}")).into()
+            return crate::errors::ApiError::new(500, format!("combo serialise failed: {e}")).into();
         }
     };
     if let Some(merged_object) = merged.as_object_mut() {
@@ -4637,7 +4639,7 @@ pub async fn combos_patch(
     {
         Ok(combo) => combo,
         Err(e) => {
-            return crate::errors::ApiError::new(400, format!("invalid combo patch: {e}")).into()
+            return crate::errors::ApiError::new(400, format!("invalid combo patch: {e}")).into();
         }
     };
     combo.id = existing.id.clone();
@@ -5256,7 +5258,7 @@ pub async fn provider_quotas_upsert(
             Some(other) => {
                 return Err(format!(
                     "auth_kind must be \"apikey\" or \"oauth\", got \"{other}\""
-                ))
+                ));
             }
         };
         patch_count(&body, "rpm", &mut o.rpm)?;
@@ -5965,7 +5967,7 @@ pub async fn custom_system_prompt_set(
 
 #[cfg(test)]
 mod observability_tests {
-    use super::{audit_page, latency_summary, logs_page, percentile_ms, route_latency, Query};
+    use super::{Query, audit_page, latency_summary, logs_page, percentile_ms, route_latency};
     use crate::state::{AuditEntry, RequestLogEntry};
 
     fn row(ts: u128, provider: &str, status: u16, latency: u64) -> RequestLogEntry {
@@ -6074,9 +6076,11 @@ mod observability_tests {
         // counted, so the UI can offer switching to it.
         let providers = facets["provider"]["values"].as_array().unwrap();
         assert_eq!(providers.len(), 2, "{providers:?}");
-        assert!(providers
-            .iter()
-            .any(|v| v["value"] == "beta" && v["count"] == 3));
+        assert!(
+            providers
+                .iter()
+                .any(|v| v["value"] == "beta" && v["count"] == 3)
+        );
         // Other dimensions respect the provider filter.
         assert_eq!(
             facets["status_class"]["values"],
@@ -6092,9 +6096,11 @@ mod observability_tests {
                 .any(|v| v["value"] == "2xx" && v["count"] == 5),
             "{classes:?}"
         );
-        assert!(classes
-            .iter()
-            .any(|v| v["value"] == "5xx" && v["count"] == 1));
+        assert!(
+            classes
+                .iter()
+                .any(|v| v["value"] == "5xx" && v["count"] == 1)
+        );
         // Provider facet respects errors=1.
         assert_eq!(
             facets["provider"]["values"],

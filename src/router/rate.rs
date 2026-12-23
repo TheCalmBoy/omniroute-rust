@@ -186,11 +186,7 @@ impl RateLimiter {
         // per 60s window, so the last of them frees no sooner than
         // both spacings allow; the new arrival is one spacing later.
         let by_interval = queued.saturating_mul(interval);
-        let by_rpm = if rpm > 0 {
-            (queued / rpm).saturating_mul(60_000)
-        } else {
-            0
-        };
+        let by_rpm = queued.checked_div(rpm).unwrap_or(0).saturating_mul(60_000);
         next.saturating_add(by_interval.max(by_rpm))
     }
 

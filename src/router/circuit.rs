@@ -688,11 +688,7 @@ impl CircuitStore {
             // Identity's first length-prefixed field is the provider.
             let provider = identity
                 .split_once(':')
-                .and_then(|(len, rest)| {
-                    len.parse::<usize>()
-                        .ok()
-                        .and_then(|len| rest.get(..len))
-                })
+                .and_then(|(len, rest)| len.parse::<usize>().ok().and_then(|len| rest.get(..len)))
                 .unwrap_or("");
             if provider == bare {
                 e.probe_claim_until = None;
