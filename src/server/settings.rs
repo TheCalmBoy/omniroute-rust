@@ -825,7 +825,36 @@ pub async fn get_settings(
     (StatusCode::OK, axum::Json(view(&settings))).into_response()
 }
 
-/// `GET /v1/settings/document` — the persisted settings document, in the shape
+/// Apply a settings replace, rechecking a reconfirm proof
+/// atomically when one was required. `Err(resp)` is the stale
+/// proof refusal; nothing was saved.
+fn replace_with_proof(
+    state: &Arc<AppState>,
+    proof: Option<(u64, String)>,
+    next: Settings,
+) -> Result<Result<Settings, String>, Response> {
+    match proof {
+        Some((generation, session)) => state
+            .auth
+            .apply_with_current_proof(&session, generation, || store(state).replace(next))
+            .ok_or_else(|| {
+                state.audit(
+                    "settings.cors_allowed_origins",
+                    "stale session/password proof refused; allowlist unchanged",
+                    false,
+                );
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(serde_json::json!({
+                        "error": "session or password proof is no longer current; log in again and retry",
+                    })),
+                )
+                    .into_response()
+            }),
+        None => Ok(store(state).replace(next)),
+    }
+}
+
 /// Gate for sensitive settings changes (currently: the CORS allowlist).
 /// A management credential alone is not enough — an admin API key must not
 /// widen browser access, and a hijacked session must not either — so the
@@ -835,12 +864,16 @@ fn require_password_reconfirm(
     state: &AppState,
     headers: &HeaderMap,
     current_password: Option<&str>,
-) -> Result<(), Response> {
+) -> Result<Option<(u64, String)>, Response> {
+    // Capture before any proof check; the caller rechecks at
+    // apply time (apply_with_current_proof), so a rotation or
+    // revocation landing after this proof cannot be ridden.
+    let generation = state.auth.record_generation();
     let open_dev = state.config.api_key.is_none()
         && state.api_keys.list().iter().all(|k| !k.enabled)
         && !state.auth.login_enabled;
     if open_dev {
-        return Ok(());
+        return Ok(None);
     }
     let session = if crate::server::auth::ambiguous_credentials(headers)
         || crate::server::auth::explicit_api_key_bearer(headers)
@@ -881,7 +914,7 @@ fn require_password_reconfirm(
     match current_password {
         Some(pw) if state.auth.verify(pw) => {
             state.auth.record_successful_reconfirm();
-            Ok(())
+            Ok(session.map(|t| (generation, t)))
         }
         _ => {
             // A missing password is the normal first step of the confirm
@@ -1395,14 +1428,14 @@ pub async fn patch_settings(
     if let Err(e) = apply_patch(&mut next, &patch) {
         return bad_request(e);
     }
+    let mut cors_proof = None;
     if next.security.cors_allowed_origins != stored_origins {
-        if let Err(resp) =
-            require_password_reconfirm(&state, &headers, patch.current_password.as_deref())
-        {
-            return resp;
+        match require_password_reconfirm(&state, &headers, patch.current_password.as_deref()) {
+            Ok(proof) => cors_proof = proof,
+            Err(resp) => return resp,
         }
-        state.audit("settings.cors_allowed_origins", "allowlist updated", true);
     }
+    let cors_changed = next.security.cors_allowed_origins != stored_origins;
     if next.security.show_full_api_keys && !stored_show_full {
         if let Err(e) =
             crate::server::auth::require_operator(&state, &headers, "showing full API keys")
@@ -1485,9 +1518,16 @@ pub async fn patch_settings(
     if let Some(response) = settings_routing_gate(&state, &headers, &stored, &next) {
         return response;
     }
-    match store(&state).replace(next) {
+    let replaced = match replace_with_proof(&state, cors_proof, next) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match replaced {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
+            if cors_changed {
+                state.audit("settings.cors_allowed_origins", "allowlist updated", true);
+            }
             state.audit("settings.patch", "settings document patched", true);
             // Answer with the same seeded view a GET would give, not
             // the restored stored legacy values.
@@ -1594,14 +1634,14 @@ pub async fn replace_settings(
     if !errors.is_empty() {
         return bad_request(errors.join("; "));
     }
+    let mut cors_proof = None;
     if incoming.security.cors_allowed_origins != stored.security.cors_allowed_origins {
-        if let Err(resp) =
-            require_password_reconfirm(&state, &headers, current_password.as_deref())
-        {
-            return resp;
+        match require_password_reconfirm(&state, &headers, current_password.as_deref()) {
+            Ok(proof) => cors_proof = proof,
+            Err(resp) => return resp,
         }
-        state.audit("settings.cors_allowed_origins", "allowlist updated", true);
     }
+    let cors_changed = incoming.security.cors_allowed_origins != stored.security.cors_allowed_origins;
     if incoming.security.show_full_api_keys && !stored.security.show_full_api_keys {
         if let Err(e) =
             crate::server::auth::require_operator(&state, &headers, "showing full API keys")
@@ -1661,9 +1701,16 @@ pub async fn replace_settings(
     if let Some(response) = settings_routing_gate(&state, &headers, &stored, &incoming) {
         return response;
     }
-    match store(&state).replace(incoming) {
+    let replaced = match replace_with_proof(&state, cors_proof, incoming) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match replaced {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
+            if cors_changed {
+                state.audit("settings.cors_allowed_origins", "allowlist updated", true);
+            }
             state.audit("settings.replace", "settings document replaced", true);
             (StatusCode::OK, axum::Json(view(&saved))).into_response()
         }

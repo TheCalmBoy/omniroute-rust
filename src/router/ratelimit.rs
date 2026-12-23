@@ -1604,6 +1604,28 @@ impl SmartRateLimiter {
         }
     }
 
+    /// Live provider-stated remaining fractions for one account, for
+    /// dashboard exposure: (model, dimension, fraction, expiry_ms),
+    /// expired entries omitted, tightest first.
+    pub fn stated_remaining_snapshot(
+        &self,
+        provider: &str,
+        account: &str,
+        now_ms: u64,
+    ) -> Vec<(String, Dimension, f64, u64)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<_> = inner
+            .stated_remaining
+            .iter()
+            .filter(|((p, _, a, _), (_, expiry))| p == provider && a == account && *expiry > now_ms)
+            .map(|((_, model, _, dim), (fraction, expiry))| {
+                (model.clone(), *dim, *fraction, *expiry)
+            })
+            .collect();
+        out.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
     /// Pacing verdict for dispatching on this key+model now.
     /// `user_limit` resolves operator-configured caps per dimension;
     /// estimates never raise them. Returns `Some(retry_after_ms)` when
@@ -2496,6 +2518,12 @@ mod tests {
         assert_eq!(limiter.provider_model_headroom("pb", "m", now + 100), 1.0);
         // After reset the stated fraction expires.
         assert!(limiter.headroom("pa", "m", "a", |_| None, now + 61_000) > 0.5);
+        let snap = limiter.stated_remaining_snapshot("pa", "a", now + 100);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, "m");
+        assert!((snap[0].2 - 0.01).abs() < f64::EPSILON);
+        assert!(limiter.stated_remaining_snapshot("pa", "other", now + 100).is_empty());
+        assert!(limiter.stated_remaining_snapshot("pa", "a", now + 61_000).is_empty());
     }
 
     #[test]
