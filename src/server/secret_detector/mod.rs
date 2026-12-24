@@ -1,5 +1,5 @@
-//! Secret detector core, slices S1a+S1b: candidate extraction +
-//! span emission + int8 pair model/F2 shell. UNWIRED — nothing in the request path calls this yet
+//! Secret detector core, slice S1a: candidate extraction + span
+//! emission. UNWIRED — nothing in the request path calls this yet
 //! (S1b model/decide, S1c arms/locator, S2 wiring are separate
 //! slices; see integration-prep PLAN). Fail-open by construction:
 //! extraction never rejects text, it only proposes candidates.
@@ -13,9 +13,14 @@
 //! exact / recovered (veto-only) / unlocated (abstain).
 //!
 //! Bounds: first 32768 chars scanned, at most 64 candidates,
-//! optional deadline. Deadline/cap expiry returns the partial
+//! optional deadline. `Budget` values above those ceilings are
+//! clamped down; a zero candidate budget yields no candidates
+//! (not even the dummy). Deadline/cap expiry returns the partial
 //! result with `incomplete = true`; the caller proceeds with what
-//! it has (never rejects). No unsafe, no new dependencies,
+//! it has (never rejects). The build_union dummy candidate is
+//! always `SpanKind::Unlocated` (abstain), never exact/support.
+//! `Debug` on candidate/extraction/occurrence types is redacted
+//! (lengths only, no plaintext). No unsafe, no new dependencies,
 //! hand-rolled scanners (no regex crate).
 //!
 //! Deliberate deviations from the Python harness, all counted in
@@ -25,6 +30,9 @@
 //! - Span offsets are byte offsets (Python: char offsets).
 //! - Occurrences per candidate cap at `spans::MAX_OCCURRENCES`
 //!   with `truncated` marking (Python: unbounded).
+//! - The dummy candidate's span is forced unlocated (Python
+//!   `spans7.py` locates its token exactly); span parity differs
+//!   on dummy rows by design, candidate tuples do not.
 
 #[allow(dead_code, clippy::all)]
 mod base;
@@ -34,11 +42,13 @@ mod extractor;
 mod extractor2;
 #[allow(dead_code)]
 pub mod model;
+#[allow(dead_code)]
 pub mod spans;
 #[allow(dead_code)]
 mod union;
 
 use std::collections::HashSet;
+use std::fmt;
 use std::time::Instant;
 
 pub use spans::{Occurrence, SpanKind, SpanRecord, SpanTrust};
@@ -63,7 +73,20 @@ impl Default for Budget {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl Budget {
+    /// Hard caps are not caller-negotiable: a budget asking for
+    /// more than the scan/candidate ceilings is clamped down to
+    /// them (never up). Zero is honoured as zero.
+    fn clamped(self) -> Budget {
+        Budget {
+            max_chars: self.max_chars.min(MAX_SCAN_CHARS),
+            max_candidates: self.max_candidates.min(MAX_CANDIDATES),
+            deadline: self.deadline,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Candidate {
     pub value: String,
     pub before: String,
@@ -73,14 +96,42 @@ pub struct Candidate {
     pub span: SpanRecord,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Redacted: candidate values and context windows are potential
+/// plaintext secrets and must never reach logs via `Debug`.
+/// Lengths (chars) only; `SpanRecord`/`Occurrence` redact too.
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Candidate")
+            .field("value_len", &self.value.chars().count())
+            .field("before_len", &self.before.chars().count())
+            .field("after_len", &self.after.chars().count())
+            .field("prio", &self.prio)
+            .field("source", &self.source)
+            .field("span", &self.span)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Extraction {
     pub candidates: Vec<Candidate>,
     /// Deadline or a cap was hit; result may be partial.
     pub incomplete: bool,
     /// True when the only candidate is the build_union dummy
-    /// (no extractor found anything).
+    /// (no extractor found anything). The dummy's span is always
+    /// `SpanKind::Unlocated` (abstain), never exact/support.
     pub dummy: bool,
+}
+
+/// Redacted: see `Candidate`'s `Debug`.
+impl fmt::Debug for Extraction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Extraction")
+            .field("candidates", &self.candidates)
+            .field("incomplete", &self.incomplete)
+            .field("dummy", &self.dummy)
+            .finish()
+    }
 }
 
 type Raw = extractor::RawCand;
@@ -90,17 +141,45 @@ type Raw = extractor::RawCand;
 /// then v2 base, dedup first-wins by value, cap, suppress,
 /// ctx_scope. Span records are attached against the bounded text.
 pub fn extract_v3(text: &str, budget: Budget) -> Extraction {
-    let bounded: String = text.chars().take(budget.max_chars).collect();
+    let budget = budget.clamped();
+    if budget.max_candidates == 0 {
+        // Zero budget: no candidates, no dummy, cap-hit honesty.
+        return Extraction {
+            candidates: Vec::new(),
+            incomplete: true,
+            dummy: false,
+        };
+    }
+    let (bounded, truncated) = bounded_text(text, budget);
     let (raw, incomplete) = extract_v3_raw(&bounded, budget);
-    finish(raw, &bounded, budget, incomplete, false)
+    finish(raw, &bounded, budget, incomplete || truncated, false)
+}
+
+/// First `budget.max_chars` chars, plus whether anything was cut
+/// (a cut scan window is a partial result: `incomplete`).
+fn bounded_text(text: &str, budget: Budget) -> (String, bool) {
+    let mut chars = text.chars();
+    let bounded: String = chars.by_ref().take(budget.max_chars).collect();
+    let truncated = chars.next().is_some();
+    (bounded, truncated)
 }
 
 /// Full S1a surface: v3 + union extras (prose2, vf, sql,
 /// fallback), dedup by (value, before, after) for extras as in
 /// `build_union.py`, dummy candidate when nothing was found.
 pub fn extract_union(text: &str, budget: Budget) -> Extraction {
-    let bounded: String = text.chars().take(budget.max_chars).collect();
+    let budget = budget.clamped();
+    if budget.max_candidates == 0 {
+        // Zero budget: no candidates, no dummy, cap-hit honesty.
+        return Extraction {
+            candidates: Vec::new(),
+            incomplete: true,
+            dummy: false,
+        };
+    }
+    let (bounded, truncated) = bounded_text(text, budget);
     let (mut raw, mut incomplete) = extract_v3_raw(&bounded, budget);
+    incomplete |= truncated;
     let mut scan = extractor::Scan::new(&bounded, budget.deadline);
     let mut seen: HashSet<(String, String, String)> = raw
         .iter()
@@ -126,6 +205,8 @@ pub fn extract_union(text: &str, budget: Budget) -> Extraction {
     }
     let mut dummy = false;
     if raw.is_empty() {
+        // max_candidates >= 1 here (zero returned early above),
+        // so the dummy fits the budget.
         dummy = true;
         raw.push(dummy_candidate(&bounded));
     }
@@ -205,7 +286,18 @@ fn finish(
 ) -> Extraction {
     let mut candidates = Vec::with_capacity(raw.len());
     for (value, before, after, prio, source) in raw {
-        let span = if budget.deadline.is_some_and(|d| Instant::now() >= d) {
+        // The dummy is a placeholder for "nothing found", not a
+        // located secret: even though its token occurs verbatim
+        // in the text, it must stay Unlocated/abstain so no
+        // downstream arm can treat it as exact support/masking.
+        let span = if dummy {
+            SpanRecord {
+                kind: SpanKind::Unlocated,
+                occurrences: Vec::new(),
+                glue: false,
+                truncated: false,
+            }
+        } else if budget.deadline.is_some_and(|d| Instant::now() >= d) {
             incomplete = true;
             SpanRecord {
                 kind: SpanKind::Unlocated,
@@ -500,6 +592,182 @@ mod tests {
             Budget::default(),
         );
         assert!(ex.dummy);
+    }
+
+    // ---- Eli BLOCK #345 regressions ----
+
+    #[test]
+    fn b1_exponential_decode_span_terminates() {
+        // decode_once used to recurse down BOTH the label= and
+        // prefix: branches with no budget: this span hung past a
+        // 50ms deadline indefinitely.
+        let text = "YWE9YmI6".repeat(30) + "JQ==";
+        let start = Instant::now();
+        let ex = extract_union(
+            &text,
+            Budget {
+                deadline: Some(Instant::now() + std::time::Duration::from_millis(50)),
+                ..Budget::default()
+            },
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "decode span must terminate, took {:?}",
+            start.elapsed()
+        );
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+        // And without a deadline it still completes (memoised).
+        let ex = extract_union(&text, Budget::default());
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn b2_byte_cap_mid_char_does_not_panic() {
+        // Base extractor's 32KiB byte cap used to cut the 2-byte
+        // 'é' in half; slicing the variant at that offset panicked.
+        let text = "a".repeat(32_767) + "é";
+        let ex = extract_union(&text, Budget::default());
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+        let ex = extract_v3(&text, Budget::default());
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+        // Same shape with a label so the long token is a value.
+        let text = format!("password: {}é tail", "a".repeat(32_750));
+        let ex = extract_union(&text, Budget::default());
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+        // Multi-byte chars straddling the cap at other widths.
+        for ch in ["é", "€", "🔐"] {
+            let text = "a".repeat(32_766) + ch + &"b".repeat(100);
+            let _ = extract_union(&text, Budget::default());
+        }
+    }
+
+    #[test]
+    fn dummy_span_is_unlocated_abstain() {
+        let ex = extract_union("hello world this is plain prose", Budget::default());
+        assert!(ex.dummy);
+        let c = &ex.candidates[0];
+        assert_eq!(c.span.kind, SpanKind::Unlocated);
+        assert_eq!(c.span.kind.trust(), SpanTrust::Abstain);
+        assert!(c.span.occurrences.is_empty());
+    }
+
+    #[test]
+    fn debug_output_is_redacted() {
+        let ex = extract_union("password is Alpha12345 ok", Budget::default());
+        let dbg = format!("{ex:?}");
+        assert!(
+            !dbg.contains("Alpha12345"),
+            "extraction debug leaked: {dbg}"
+        );
+        let c = find(&ex, "Alpha12345").expect("candidate");
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("Alpha12345"), "candidate debug leaked: {dbg}");
+        assert!(dbg.contains("value_len"), "candidate debug: {dbg}");
+        assert!(!c.span.occurrences.is_empty());
+        let dbg = format!("{:?}", c.span.occurrences[0]);
+        assert!(
+            !dbg.contains("Alpha12345"),
+            "occurrence debug leaked: {dbg}"
+        );
+        assert!(dbg.contains("value_len"), "occurrence debug: {dbg}");
+        // Context windows must not leak either.
+        assert!(!format!("{c:?}").contains("password is"));
+    }
+
+    #[test]
+    fn budget_is_clamped_to_hard_caps() {
+        // max_chars above the ceiling does not widen the scan.
+        let mut big = "a ".repeat(20_000);
+        big.push_str("password is LatePass12345");
+        let ex = extract_union(
+            &big,
+            Budget {
+                max_chars: usize::MAX,
+                max_candidates: usize::MAX,
+                deadline: None,
+            },
+        );
+        assert!(!ex.candidates.iter().any(|c| c.value == "LatePass12345"));
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+        assert!(ex.incomplete, "cut scan window must mark incomplete");
+        // max_candidates above the ceiling does not widen the cap.
+        let mut text = String::new();
+        for i in 0..500 {
+            text.push_str(&format!("password{i}: Value{i:05}x "));
+        }
+        let ex = extract_union(
+            &text,
+            Budget {
+                max_candidates: usize::MAX,
+                ..Budget::default()
+            },
+        );
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn zero_candidate_budget_yields_nothing_not_dummy() {
+        for text in ["hello world plain prose", "password is Alpha12345"] {
+            let budget = Budget {
+                max_candidates: 0,
+                ..Budget::default()
+            };
+            let ex = extract_union(text, budget);
+            assert!(ex.candidates.is_empty(), "union zero budget: {text:?}");
+            assert!(!ex.dummy);
+            assert!(ex.incomplete);
+            let ex = extract_v3(text, budget);
+            assert!(ex.candidates.is_empty(), "v3 zero budget: {text:?}");
+            assert!(!ex.dummy);
+            assert!(ex.incomplete);
+        }
+    }
+
+    #[test]
+    fn contexts_clamp_mid_char_and_out_of_range_offsets() {
+        let text = "café password is Alpha12345 ok";
+        let e_start = text.find('é').unwrap();
+        let rec = SpanRecord {
+            kind: SpanKind::Exact,
+            occurrences: vec![
+                // start/end inside the 2-byte 'é'
+                Occurrence {
+                    start: e_start + 1,
+                    end: e_start + 1,
+                    value: "x".to_string(),
+                },
+                // past the end of the string
+                Occurrence {
+                    start: text.len() + 100,
+                    end: text.len() + 200,
+                    value: "y".to_string(),
+                },
+            ],
+            glue: false,
+            truncated: false,
+        };
+        let ctx = spans::contexts(&rec, text, 160, 80);
+        assert_eq!(ctx.len(), 2);
+        assert!(ctx[0].0.ends_with("caf"), "before clamped: {:?}", ctx[0].0);
+        assert!(
+            ctx[0].2.starts_with(" password"),
+            "after clamped: {:?}",
+            ctx[0].2
+        );
+        assert_eq!(ctx[1].0, text);
+        assert_eq!(ctx[1].2, "");
+    }
+
+    #[test]
+    fn expired_deadline_span_record_is_truncated_unlocated() {
+        let past = Some(Instant::now() - std::time::Duration::from_millis(1));
+        // Recovered path (candidate not verbatim in text).
+        let rec = spans::span_record("password Hunter2x", "password: Hunter2x ok", past);
+        assert_eq!(rec.kind, SpanKind::Unlocated);
+        assert!(rec.truncated, "recovered deadline must mark truncated");
+        // Exact path with an expired deadline.
+        let rec = spans::span_record("Alpha12345", "password is Alpha12345", past);
+        assert!(rec.truncated, "exact deadline must mark truncated");
     }
 
     /// Parity dump harness (not a gate): reads JSONL texts from

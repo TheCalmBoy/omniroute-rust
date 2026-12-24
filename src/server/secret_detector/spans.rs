@@ -19,6 +19,7 @@
 //! even if another occurrence is negated (rotated-password case).
 
 use std::collections::HashSet;
+use std::fmt;
 use std::time::Instant;
 
 /// Hard cap on occurrences kept per candidate. Beyond this the
@@ -87,7 +88,7 @@ impl SpanKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Occurrence {
     /// Byte offset into the original text.
     pub start: usize,
@@ -98,6 +99,18 @@ pub struct Occurrence {
     /// occurrences it is the non-glue run found in the original,
     /// which may differ from the candidate string.
     pub value: String,
+}
+
+/// Redacted: occurrence values are potential plaintext secrets
+/// and must never reach logs via `Debug`. Offsets + length only.
+impl fmt::Debug for Occurrence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Occurrence")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("value_len", &self.value.chars().count())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,7 +157,16 @@ pub fn span_record(candidate: &str, original: &str, deadline: Option<Instant>) -
     let mut occ: Vec<Occurrence> = Vec::new();
     let mut truncated = false;
     let mut from = 0usize;
-    while let Some(rel) = original[from..].find(v) {
+    let mut hits = 0usize;
+    while from <= original.len() {
+        if hits.is_multiple_of(64) && expired(deadline) {
+            truncated = true;
+            break;
+        }
+        let Some(rel) = original[from..].find(v) else {
+            break;
+        };
+        hits += 1;
         let i = from + rel;
         if occ.len() >= MAX_OCCURRENCES {
             truncated = true;
@@ -155,10 +177,6 @@ pub fn span_record(candidate: &str, original: &str, deadline: Option<Instant>) -
             end: i + v.len(),
             value: v.to_string(),
         });
-        if expired(deadline) {
-            truncated = true;
-            break;
-        }
         from = i + original[i..].chars().next().map_or(1, char::len_utf8);
         if from > original.len() {
             break;
@@ -184,6 +202,11 @@ fn expired(deadline: Option<Instant>) -> bool {
 /// then take the contiguous non-glue token run inside the aligned
 /// span as the occurrence value.
 fn recovered(v: &str, original: &str, deadline: Option<Instant>) -> SpanRecord {
+    if expired(deadline) {
+        let mut r = SpanRecord::unlocated();
+        r.truncated = true;
+        return r;
+    }
     let nv: String = v
         .chars()
         .filter(|c| c.is_alphanumeric())
@@ -195,7 +218,12 @@ fn recovered(v: &str, original: &str, deadline: Option<Instant>) -> SpanRecord {
     // norm stream + map norm char pos -> (byte start, byte end) in original.
     let mut norm = String::new();
     let mut idx: Vec<(usize, usize)> = Vec::new();
-    for (b, ch) in original.char_indices() {
+    for (n, (b, ch)) in original.char_indices().enumerate() {
+        if n % 4096 == 4095 && expired(deadline) {
+            let mut r = SpanRecord::unlocated();
+            r.truncated = true;
+            return r;
+        }
         if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
                 norm.push(lc);
@@ -218,7 +246,13 @@ fn recovered(v: &str, original: &str, deadline: Option<Instant>) -> SpanRecord {
     let mut glue_any = false;
     let mut truncated = false;
     let mut from = 0usize;
+    let mut iters = 0usize;
     while from <= norm.len() {
+        iters += 1;
+        if iters % 64 == 1 && expired(deadline) {
+            truncated = true;
+            break;
+        }
         let Some(rel) = norm[from..].find(&nv) else {
             break;
         };
@@ -266,10 +300,6 @@ fn recovered(v: &str, original: &str, deadline: Option<Instant>) -> SpanRecord {
                 end: ve,
                 value: val.to_string(),
             });
-        }
-        if expired(deadline) {
-            truncated = true;
-            break;
         }
     }
     if occ.is_empty() {
@@ -343,7 +373,12 @@ pub fn contexts(
     rec.occurrences
         .iter()
         .map(|o| {
-            let before: String = original[..o.start]
+            // Occurrence offsets are public fields: a caller-built
+            // record may point mid-char or past the end. Clamp to
+            // char boundaries instead of panicking on the slice.
+            let start = floor_boundary(original, o.start);
+            let end = ceil_boundary(original, o.end);
+            let before: String = original[..start]
                 .chars()
                 .rev()
                 .take(before_n)
@@ -351,8 +386,26 @@ pub fn contexts(
                 .into_iter()
                 .rev()
                 .collect();
-            let after: String = original[o.end..].chars().take(after_n).collect();
+            let after: String = original[end..].chars().take(after_n).collect();
             (before, o.value.clone(), after)
         })
         .collect()
+}
+
+/// Largest char boundary `<= i` (clamped to the string length).
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Smallest char boundary `>= i` (clamped to the string length).
+fn ceil_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
 }

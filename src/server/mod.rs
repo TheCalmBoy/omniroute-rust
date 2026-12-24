@@ -21,6 +21,7 @@ pub mod free_catalog_onboarding;
 pub mod free_catalog_sync_admin;
 pub mod quota_admin;
 pub mod resilience_admin;
+#[allow(dead_code)]
 pub mod secret_detector;
 pub mod secret_redaction;
 pub mod security;
