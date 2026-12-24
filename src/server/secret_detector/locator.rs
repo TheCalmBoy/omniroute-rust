@@ -6,10 +6,12 @@
 //! (decoded/joined forms are masking-only, never support).
 //! Given text and an accepted candidate value, find byte ranges to mask
 //! even when the value is joined/escaped/encoded in the source.
-//! Complete mode runs exact-all+sep, unescape, encoded, rot13 and
-//! reverse tiers for every value (multi-form repeats), with the
-//! coverage-gated fragment cluster only as fallback. Bounded by scan
-//! window, occurrence/span caps and a deadline; truncation is reported
+//! Slimmed mode (Pedro call 2026-12-24) runs exact-all+sep,
+//! contiguous unescape, and encoded (base64/hex/percent) tiers
+//! for every value (multi-form repeats). Reversed, ROT13,
+//! fragment-cluster, spaced-escape and base32 forms are not
+//! located, by design. Bounded by scan window,
+//! occurrence/span caps and a deadline; truncation is reported
 //! via `incomplete`, never silently. Candidate values are secret-shaped:
 //! never log them.
 use std::time::Instant;
@@ -23,7 +25,6 @@ pub const MAX_SCAN_BYTES: usize = 256 * 1024;
 pub const MAX_VALUE_CHARS: usize = 1024;
 const MAX_RANGES: usize = 4096;
 const MAX_ENCODED_SPANS: usize = 64;
-const MAX_FRAGMENT_OCC: usize = 8192;
 
 #[derive(Clone, Debug, Default)]
 pub struct LocateResult {
@@ -469,30 +470,6 @@ fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn b32_decode(s: &[u8]) -> Option<Vec<u8>> {
-    let core: Vec<u8> = s.iter().copied().filter(|&c| c != b'=').collect();
-    if core.len() < 16 {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut nbits = 0u32;
-    for &c in &core {
-        let v = match c.to_ascii_uppercase() {
-            b'A'..=b'Z' => c.to_ascii_uppercase() - b'A',
-            b'2'..=b'7' => c - b'2' + 26,
-            _ => return None,
-        };
-        acc = (acc << 5) | v as u32;
-        nbits += 5;
-        if nbits >= 8 {
-            nbits -= 8;
-            out.push((acc >> nbits) as u8);
-        }
-    }
-    Some(out)
-}
-
 fn hex_decode(s: &[u8]) -> Option<Vec<u8>> {
     if s.len() < 16 || !s.len().is_multiple_of(2) || !s.iter().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -551,7 +528,6 @@ fn decode_once(span: &str, depth: usize, out: &mut Vec<String>) {
     for raw in [
         hex_decode(core.as_bytes()),
         b64_decode(core.as_bytes()),
-        b32_decode(core.as_bytes()),
     ] {
         if let Some(Ok(dec)) = raw.map(String::from_utf8) {
             if dec.chars().count() >= 4
@@ -697,134 +673,6 @@ fn encoded_all(
     out
 }
 
-fn rot13(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            'A'..='Z' => {
-                char::from_u32((c as u32 - b'A' as u32 + 13) % 26 + b'A' as u32).unwrap_or(c)
-            }
-            'a'..='z' => {
-                char::from_u32((c as u32 - b'a' as u32 + 13) % 26 + b'a' as u32).unwrap_or(c)
-            }
-            _ => c,
-        })
-        .collect()
-}
-
-fn fragment_cluster(
-    text: &str,
-    value: &str,
-    incomplete: &mut bool,
-    deadline: Option<Instant>,
-    timed_out: &mut bool,
-) -> Vec<(usize, usize)> {
-    let vc: Vec<char> = value.chars().collect();
-    let frag = 8usize;
-    // Bounded-work deviation: fragment fallback is O(len x text);
-    // long values (PEM headers etc.) locate via exact/sep tiers.
-    if vc.len() < frag || vc.len() > 128 {
-        return Vec::new();
-    }
-    let mut occ: Vec<(usize, usize)> = Vec::new(); // (byte_start, value_pos)
-    for i in 0..=(vc.len() - frag) {
-        if expired(deadline) {
-            *timed_out = true;
-            *incomplete = true;
-            return Vec::new();
-        }
-        let piece: String = vc[i..i + frag].iter().collect();
-        let mut cap = false;
-        for (s, _) in exact_all(text, &piece, &mut cap, deadline, timed_out) {
-            occ.push((s, i));
-            if occ.len() >= MAX_FRAGMENT_OCC {
-                *incomplete = true;
-                break;
-            }
-        }
-        if *timed_out {
-            *incomplete = true;
-            return Vec::new();
-        }
-        if occ.len() >= MAX_FRAGMENT_OCC {
-            break;
-        }
-    }
-    if occ.is_empty() {
-        return Vec::new();
-    }
-    occ.sort_unstable();
-    let need = (0.6 * vc.len() as f64).ceil() as usize;
-    let window = 2 * value.len();
-    // Sliding window over occurrences sorted by start: for
-    // each left occurrence, the first right occurrence whose
-    // fragments cover `need` value chars gives that left's
-    // hull; the right pointer only moves forward as left
-    // advances (removing the left fragment cannot lower the
-    // right needed), so this is O(occ x frag), not O(occ^2)
-    // with a fresh coverage vec per left.
-    let mut best: Option<(usize, usize)> = None;
-    let mut cover = vec![0usize; vc.len()];
-    let mut covered = 0usize;
-    let mut right: Option<usize> = None; // last included index
-    for a in 0..occ.len() {
-        if a.is_multiple_of(1024) && expired(deadline) {
-            *timed_out = true;
-            *incomplete = true;
-            break;
-        }
-        // Extend right until covered or window exhausted.
-        loop {
-            if covered >= need {
-                break;
-            }
-            let next = right.map_or(a, |r| r + 1);
-            if next >= occ.len() || occ[next].0 - occ[a].0 > window {
-                break;
-            }
-            let i = occ[next].1;
-            for slot in &mut cover[i..i + frag] {
-                if *slot == 0 {
-                    covered += 1;
-                }
-                *slot += 1;
-            }
-            right = Some(next);
-        }
-        if covered >= need {
-            if let Some(r) = right {
-                let i = occ[r].1;
-                let hull = (
-                    occ[a].0,
-                    occ[r].0 + vc[i..i + frag].iter().map(|c| c.len_utf8()).sum::<usize>(),
-                );
-                if best.is_none_or(|b| hull.1 - hull.0 < b.1 - b.0) {
-                    best = Some(hull);
-                }
-            }
-        }
-        // Slide left past occ[a] before the next iteration.
-        match right {
-            Some(r) if r >= a => {
-                let i = occ[a].1;
-                for slot in &mut cover[i..i + frag] {
-                    *slot -= 1;
-                    if *slot == 0 {
-                        covered -= 1;
-                    }
-                }
-            }
-            _ => {
-                // Nothing included for this left (window empty
-                // or right fell behind); reset for the next.
-                right = None;
-                covered = 0;
-                cover.iter_mut().for_each(|c| *c = 0);
-            }
-        }
-    }
-    best.into_iter().collect()
-}
-
 /// Shared-index locator for one text; locate many values.
 pub struct Locator<'a> {
     text: &'a str,
@@ -832,7 +680,6 @@ pub struct Locator<'a> {
     truncated: bool,
     mapped: Option<Mapped>,
     unescape: Option<Vec<Mapped>>,
-    rot: Option<String>,
 }
 
 impl<'a> Locator<'a> {
@@ -847,7 +694,6 @@ impl<'a> Locator<'a> {
             truncated: end < text.len(),
             mapped: None,
             unescape: None,
-            rot: None,
         }
     }
 
@@ -855,7 +701,8 @@ impl<'a> Locator<'a> {
         self.window_end
     }
 
-    /// Complete-mode locate: all tiers, fragment fallback only.
+    /// Slimmed locate: exact, separator, contiguous unescape,
+    /// encoded base64/hex/percent only.
     /// The value cap and the deadline are enforced here, inside
     /// every tier's scan loop, so no caller can trigger an
     /// unbounded or deadline-blind search: expiry returns the
@@ -919,11 +766,9 @@ impl<'a> Locator<'a> {
             (None, None) => &[],
         };
         for seg in segs {
+            // Contiguous only: no separator search on the
+            // unescaped form, so spaced escapes do not locate.
             ranges.extend(mapped_exact(seg, value, &mut cap, deadline, &mut timed_out));
-            if timed_out {
-                break;
-            }
-            ranges.extend(sep_search(seg, value, &mut cap, deadline, &mut timed_out));
             if timed_out {
                 break;
             }
@@ -943,49 +788,10 @@ impl<'a> Locator<'a> {
                 timed_out: true,
             };
         }
-        if self.rot.is_none() {
-            self.rot = Some(rot13(self.text));
-        }
-        if let Some(rot) = &self.rot {
-            if rot != self.text {
-                ranges.extend(exact_all(rot, value, &mut cap, deadline, &mut timed_out));
-                if !timed_out {
-                    let rm = mapped_of(rot);
-                    ranges.extend(sep_search(&rm, value, &mut cap, deadline, &mut timed_out));
-                }
-            }
-        }
-        if timed_out || expired(deadline) {
-            return LocateResult {
-                ranges: merge_ranges(ranges, &mut incomplete),
-                incomplete: true,
-                timed_out: true,
-            };
-        }
-        let rev: String = value.chars().rev().collect();
-        if rev != value {
-            ranges.extend(exact_all(
-                self.text,
-                &rev,
-                &mut cap,
-                deadline,
-                &mut timed_out,
-            ));
-            if !timed_out {
-                if let Some(m) = &self.mapped {
-                    ranges.extend(sep_search(m, &rev, &mut cap, deadline, &mut timed_out));
-                }
-            }
-        }
         if cap {
             incomplete = true;
         }
-        let mut merged = merge_ranges(ranges, &mut incomplete);
-        if merged.is_empty() && !timed_out && !expired(deadline) {
-            let frag =
-                fragment_cluster(self.text, value, &mut incomplete, deadline, &mut timed_out);
-            merged = merge_ranges(frag, &mut incomplete);
-        }
+        let merged = merge_ranges(ranges, &mut incomplete);
         if timed_out || expired(deadline) {
             timed_out = true;
             incomplete = true;
@@ -1034,6 +840,42 @@ mod tests {
         let text = r#"{"k": "Alpha\u00312345Beta67890"}"#;
         let r = ranges(text, "Alpha12345Beta67890");
         assert_eq!(r.len(), 1, "{r:?}");
+        // contiguous escapes, hex-encoded and percent-encoded
+        // forms still locate (kept tiers)
+        for text in [
+            r"blob \x41\x6c\x70\x68\x61\x31\x32\x33\x34\x35\x42\x65\x74\x61\x36\x37\x38\x39\x30 end",
+            "blob 416c7068613132333435426574613637383930 end",
+            "blob %41%6C%70%68%61%31%32%33%34%35%42%65%74%61%36%37%38%39%30 end",
+        ] {
+            let r = ranges(text, "Alpha12345Beta67890");
+            assert_eq!(r.len(), 1, "{text} -> {r:?}");
+        }
+    }
+
+    #[test]
+    fn dropped_shapes_not_located_by_design() {
+        // Pedro slimming call 2026-12-24: reversed, ROT13,
+        // fragment-cluster, spaced-escape and base32 forms of
+        // an accepted value are not located. Kept shapes are
+        // covered by exact_and_joined_and_encoded above.
+        let value = "Alpha12345Beta67890";
+        for text in [
+            // reversed
+            "blob 09876ateB54321ahplA end",
+            // ROT13
+            "blob Nycun12345Orgn67890 end",
+            // fragment cluster: two 8-char fragments covering
+            // most of the value, split by unrelated filler
+            "Alpha123 zzzzzzzzzz Beta6789",
+            // spaced escapes (contiguous form still locates)
+            r"blob \x41 \x6c \x70 \x68 \x61 \x31 \x32 \x33 \x34 \x35 \x42 \x65 \x74 \x61 \x36 \x37 \x38 \x39 \x30 end",
+            // base32-encoded
+            "blob IFWHA2DBGEZDGNBVIJSXIYJWG44DSMA= end",
+        ] {
+            let res = locate_tiered(text, value, None);
+            assert!(res.ranges.is_empty(), "{text} -> {res:?}");
+            assert!(!res.incomplete, "{text} -> {res:?}");
+        }
     }
 
     #[test]
