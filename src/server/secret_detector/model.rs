@@ -103,6 +103,9 @@ impl Dims {
 // ---------------------------------------------------------------------
 
 fn fnv(parts: &[&[u8]], buckets: usize) -> u32 {
+    if buckets == 0 {
+        return 0;
+    }
     let mut h: u64 = 0xcbf29ce484222325;
     for p in parts {
         for &b in *p {
@@ -169,7 +172,7 @@ pub fn cand_ids(cand: &str, buckets: usize, out: &mut Vec<u32>) {
         .nth(6)
         .map(|(i, _)| i)
         .unwrap_or(low.len());
-    out.push(fnv(&[b"PRE", low[..pre_end].as_bytes()], buckets));
+    out.push(fnv(&[b"PRE", &low.as_bytes()[..pre_end]], buckets));
     let len_bucket = cand.len().min(80) / 4;
     let len_s = len_bucket.to_string();
     out.push(fnv(&[b"LEN", len_s.as_bytes()], buckets));
@@ -232,9 +235,9 @@ pub fn ctx_ids(before: &str, after: &str, buckets: usize, out: &mut Vec<u32>) {
             }
             for start in 0..=(tb.len() + 2 - n) {
                 let mut w = [0u8; 4];
-                for k in 0..n {
+                for (k, wk) in w.iter_mut().enumerate().take(n) {
                     let pos = start + k;
-                    w[k] = if pos == 0 {
+                    *wk = if pos == 0 {
                         b'^'
                     } else if pos == tb.len() + 1 {
                         b'$'
@@ -553,16 +556,12 @@ fn window<'a>(cand: &'a str, before: &'a str, after: &'a str) -> (&'a str, &'a s
         Some((i, _)) => &cand[..i],
         None => cand,
     };
-    let bcount = before.chars().count();
-    let before = if bcount > CONTEXT_BEFORE_CHARS {
-        let i = before
-            .char_indices()
-            .nth(bcount - CONTEXT_BEFORE_CHARS)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        &before[i..]
-    } else {
-        before
+    // Last CONTEXT_BEFORE_CHARS chars, scanned from the tail only:
+    // rev().nth() decodes at most that many chars, never the whole
+    // (possibly huge) before string.
+    let before = match before.char_indices().rev().nth(CONTEXT_BEFORE_CHARS - 1) {
+        Some((i, _)) => &before[i..],
+        None => before,
     };
     let after = match after.char_indices().nth(CONTEXT_AFTER_CHARS) {
         Some((i, _)) => &after[..i],
@@ -602,6 +601,14 @@ const MAGIC: &[u8; 8] = b"OTTER\0\x02\0";
 /// Hard cap: largest sane payload (65536+32768)*128 emb + scales + MLP
 /// is ~13 MB; reject anything above 16 MiB before allocating/checking.
 pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+/// Scale magnitude cap: a scale is max|w|/127, so 1.0 already
+/// allows |w| up to 127 (shipped pair max is ~0.034). Anything
+/// larger is a corrupt/hostile blob, not a trained model.
+pub const MAX_SCALE: f32 = 1.0;
+
+fn scale_ok(s: f32) -> bool {
+    s.is_finite() && (0.0..=MAX_SCALE).contains(&s)
+}
 
 fn payload_len(dims: Dims, emb: EmbScale, mlp: MlpMode) -> usize {
     let scales = |rows: usize| match emb {
@@ -717,15 +724,13 @@ impl<'a> Int8Model<'a> {
             match emb_scale {
                 EmbScale::PerRow => {
                     for r in 0..rows {
-                        let s = m.row_scale(off, r);
-                        if !s.is_finite() || s < 0.0 {
+                        if !scale_ok(m.row_scale(off, r)) {
                             return None;
                         }
                     }
                 }
                 EmbScale::PerTensor => {
-                    let s = rd_f32(payload, off);
-                    if !s.is_finite() || s < 0.0 {
+                    if !scale_ok(rd_f32(payload, off)) {
                         return None;
                     }
                 }
@@ -744,8 +749,7 @@ impl<'a> Int8Model<'a> {
             MlpMode::Int8 => {
                 let w1s = m.mlp_off + dims.inp() * dims.hid;
                 for j in 0..dims.hid {
-                    let s = rd_f32(payload, w1s + j * 4);
-                    if !s.is_finite() || s < 0.0 {
+                    if !scale_ok(rd_f32(payload, w1s + j * 4)) {
                         return None;
                     }
                 }
@@ -757,7 +761,7 @@ impl<'a> Int8Model<'a> {
                 }
                 let tail = b1 + dims.hid * 4 + dims.hid;
                 let s2 = rd_f32(payload, tail);
-                if !s2.is_finite() || s2 < 0.0 || !rd_f32(payload, tail + 4).is_finite() {
+                if !scale_ok(s2) || !rd_f32(payload, tail + 4).is_finite() {
                     return None;
                 }
             }
@@ -793,19 +797,50 @@ impl Int8Model<'_> {
         sigmoid(self.logit_candidate(cand, before, after, &mut Scratch::default()))
     }
     pub fn logit_candidate(&self, cand: &str, before: &str, after: &str, sc: &mut Scratch) -> f32 {
+        self.logit_candidate_deadline(cand, before, after, sc, None)
+            .expect("no deadline cannot expire")
+    }
+    /// Deadline checked between scoring stages (window/feature
+    /// extraction, each bag, numeric, MLP). Every stage is itself
+    /// bounded by the scored windows, so expiry latency is one
+    /// stage, never the whole candidate. `None` = expired.
+    pub fn logit_candidate_deadline(
+        &self,
+        cand: &str,
+        before: &str,
+        after: &str,
+        sc: &mut Scratch,
+        deadline: Option<Instant>,
+    ) -> Option<f32> {
+        let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+        if expired() {
+            return None;
+        }
         let (cand, before, after) = window(cand, before, after);
         let d = self.dims;
         sc.x.clear();
         sc.x.resize(d.inp(), 0.0);
         // candidate bag
         cand_ids(cand, d.cand_buckets, &mut sc.ids);
+        if expired() {
+            return None;
+        }
         self.bag(true, sc);
         // context bag
         ctx_ids(before, after, d.ctx_buckets, &mut sc.ids);
+        if expired() {
+            return None;
+        }
         self.bag(false, sc);
+        if expired() {
+            return None;
+        }
         let num = numeric(cand, before, after);
         sc.x[d.dim * 2..].copy_from_slice(&num);
-        self.mlp(sc)
+        if expired() {
+            return None;
+        }
+        Some(self.mlp(sc))
     }
     fn bag(&self, is_cand: bool, sc: &mut Scratch) {
         let d = self.dims;
@@ -875,8 +910,8 @@ impl Int8Model<'_> {
                     let w1_off = m.mlp_off;
                     let b1_off = w1_off + d.inp() * d.hid * 4;
                     let w2_off = b1_off + d.hid * 4;
-                    for j in 0..d.hid {
-                        sc.h[j] = rd_f32(m.payload, b1_off + j * 4);
+                    for (j, hj) in sc.h.iter_mut().enumerate() {
+                        *hj = rd_f32(m.payload, b1_off + j * 4);
                     }
                     for i in 0..d.inp() {
                         let xi = sc.x[i];
@@ -884,14 +919,14 @@ impl Int8Model<'_> {
                             continue;
                         }
                         let base = w1_off + i * d.hid * 4;
-                        for j in 0..d.hid {
-                            sc.h[j] += xi * rd_f32(m.payload, base + j * 4);
+                        for (j, hj) in sc.h.iter_mut().enumerate() {
+                            *hj += xi * rd_f32(m.payload, base + j * 4);
                         }
                     }
                     let mut logit = rd_f32(m.payload, w2_off + d.hid * 4);
-                    for j in 0..d.hid {
-                        if sc.h[j] > 0.0 {
-                            logit += sc.h[j] * rd_f32(m.payload, w2_off + j * 4);
+                    for (j, &hj) in sc.h.iter().enumerate() {
+                        if hj > 0.0 {
+                            logit += hj * rd_f32(m.payload, w2_off + j * 4);
                         }
                     }
                     logit
@@ -939,16 +974,84 @@ pub fn sigmoid(logit: f32) -> f32 {
 static EMBEDDED_DIM96: &[u8] = include_bytes!("weights/dim96_full_s2-int8.bin");
 static EMBEDDED_NUMX3: &[u8] = include_bytes!("weights/numx3_full_s2-int8.bin");
 
-/// Embedded pair (dim96, numx3), each validated (incl. payload
-/// sha256) once. `None` if either blob is invalid: the pair is
-/// all-or-nothing, never silently a single model. First call hashes
-/// ~3.8 MB; callers should warm it off the request path.
+/// Provenance pin for one embedded blob: exact dims, modes,
+/// threshold, byte length, and whole-file sha256 (header included,
+/// so a header edit that keeps the payload hash valid still
+/// disables the pair). Values from `weights/PROVENANCE.md`; a
+/// retrain/repack must update blob, provenance table, and pin
+/// together.
+struct ExpectedBlob {
+    dims: Dims,
+    emb_scale: EmbScale,
+    mlp_mode: MlpMode,
+    threshold: f32,
+    len: usize,
+    sha256: [u8; 32],
+}
+
+const EXPECTED_DIM96: ExpectedBlob = ExpectedBlob {
+    dims: Dims {
+        cand_buckets: 12288,
+        ctx_buckets: 6144,
+        dim: 96,
+        hid: 256,
+    },
+    emb_scale: EmbScale::PerRow,
+    mlp_mode: MlpMode::Int8,
+    threshold: F2_THRESHOLD,
+    len: 1_867_112,
+    // 8980885f13785b135ec8a3910763eb44b714d1c102e87db9219fdce769f3da72
+    sha256: [
+        0x89, 0x80, 0x88, 0x5f, 0x13, 0x78, 0x5b, 0x13, 0x5e, 0xc8, 0xa3, 0x91, 0x07, 0x63, 0xeb,
+        0x44, 0xb7, 0x14, 0xd1, 0xc1, 0x02, 0xe8, 0x7d, 0xb9, 0x21, 0x9f, 0xdc, 0xe7, 0x69, 0xf3,
+        0xda, 0x72,
+    ],
+};
+const EXPECTED_NUMX3: ExpectedBlob = ExpectedBlob {
+    dims: Dims {
+        cand_buckets: 20480,
+        ctx_buckets: 8192,
+        dim: 64,
+        hid: 192,
+    },
+    emb_scale: EmbScale::PerRow,
+    mlp_mode: MlpMode::Int8,
+    threshold: F2_THRESHOLD,
+    len: 1_925_672,
+    // 0534b0f924af62a38674bb934d4b53b83a8128ba54efa5fd64e31fa0baab34c4
+    sha256: [
+        0x05, 0x34, 0xb0, 0xf9, 0x24, 0xaf, 0x62, 0xa3, 0x86, 0x74, 0xbb, 0x93, 0x4d, 0x4b, 0x53,
+        0xb8, 0x3a, 0x81, 0x28, 0xba, 0x54, 0xef, 0xa5, 0xfd, 0x64, 0xe3, 0x1f, 0xa0, 0xba, 0xab,
+        0x34, 0xc4,
+    ],
+};
+
+/// A blob is the pinned model only if length and whole-file
+/// sha256 match the pin *and* the parsed header agrees on dims,
+/// modes, and threshold. Any mismatch -> `None` -> pair disabled.
+fn pinned_model<'a>(blob: &'a [u8], expected: &ExpectedBlob) -> Option<Int8Model<'a>> {
+    if blob.len() != expected.len || sha256(blob) != expected.sha256 {
+        return None;
+    }
+    let m = Int8Model::from_blob(blob)?;
+    (m.dims == expected.dims
+        && m.emb_scale == expected.emb_scale
+        && m.mlp_mode == expected.mlp_mode
+        && m.threshold == expected.threshold)
+        .then_some(m)
+}
+
+/// Embedded pair (dim96, numx3), each provenance-pinned and
+/// validated once. `None` if either blob mismatches its pin: the
+/// pair is all-or-nothing, never silently a single model or a
+/// swapped/edited blob. First call hashes ~3.8 MB; callers should
+/// warm it off the request path.
 pub fn embedded_pair() -> Option<[&'static Int8Model<'static>; 2]> {
     static CELL: OnceLock<Option<[Int8Model<'static>; 2]>> = OnceLock::new();
     let cell = CELL.get_or_init(|| {
         match (
-            Int8Model::from_blob(EMBEDDED_DIM96),
-            Int8Model::from_blob(EMBEDDED_NUMX3),
+            pinned_model(EMBEDDED_DIM96, &EXPECTED_DIM96),
+            pinned_model(EMBEDDED_NUMX3, &EXPECTED_NUMX3),
         ) {
             (Some(a), Some(b)) => Some([a, b]),
             _ => None,
@@ -968,12 +1071,27 @@ pub fn pair_prob_with(
     after: &str,
     sc: &mut Scratch,
 ) -> Option<f32> {
+    pair_prob_with_deadline(models, cand, before, after, sc, None)
+}
+
+/// [`pair_prob_with`] with a deadline checked before each member
+/// and between scoring stages inside each member. Expiry is
+/// fail-open `None`, same as a corrupt pair.
+pub fn pair_prob_with_deadline(
+    models: &[&Int8Model<'_>],
+    cand: &str,
+    before: &str,
+    after: &str,
+    sc: &mut Scratch,
+    deadline: Option<Instant>,
+) -> Option<f32> {
     if models.is_empty() {
         return None;
     }
     let mut sum = 0f64;
     for m in models {
-        let p = sigmoid(m.logit_candidate(cand, before, after, sc));
+        let logit = m.logit_candidate_deadline(cand, before, after, sc, deadline)?;
+        let p = sigmoid(logit);
         if !p.is_finite() || !(0.0..=1.0).contains(&p) {
             return None;
         }
@@ -991,8 +1109,9 @@ pub fn pair_prob(cand: &str, before: &str, after: &str, sc: &mut Scratch) -> Opt
 
 /// Score a bounded batch: at most [`MAX_CANDIDATES`] entries are
 /// scored (extra entries yield `None`), the deadline is checked
-/// between candidates, and a corrupt pair yields all `None`
-/// (fail-open empty). Result length always equals input length.
+/// between candidates and inside each candidate's scoring, and a
+/// corrupt pair yields all `None` (fail-open empty). Result
+/// length always equals input length.
 pub fn pair_prob_batch(
     cands: &[(&str, &str, &str)],
     deadline: Option<Instant>,
@@ -1006,7 +1125,7 @@ pub fn pair_prob_batch(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        out[i] = pair_prob_with(&pair, cand, before, after, &mut sc);
+        out[i] = pair_prob_with_deadline(&pair, cand, before, after, &mut sc, deadline);
     }
     out
 }
@@ -1045,6 +1164,7 @@ fn id_family(reason: Option<&str>) -> bool {
 /// - p >= 0.95 accepted; p >= 0.50 accepted with support or
 ///   extended support (len >= 32 chars and entropy >= 3.5, or a
 ///   URL-credential context).
+///
 /// Non-finite p / entropy never accepts.
 pub fn f2_accept(
     p: f32,
@@ -1080,10 +1200,22 @@ pub fn f2_accept(
     None
 }
 
+/// Only this tail of `before` is searched for `://`: the
+/// authority token after it cannot contain `/`, whitespace, or
+/// `@`, so a scheme further back than this cannot be the
+/// candidate's URL context in any evaluated input (extractor
+/// `before` is <= 64 chars). Bounds the `rfind` on huge inputs.
+pub const URL_CRED_TAIL_CHARS: usize = 1024;
+
 /// URL-credential context predicate (candidate is the password in
 /// `scheme://user:pass`, or the user in `scheme://user@...`).
 pub fn url_cred(before: &str, after: &str) -> bool {
-    if let Some(idx) = before.rfind("://") {
+    let tail = match before.char_indices().rev().nth(URL_CRED_TAIL_CHARS - 1) {
+        Some((i, _)) => &before[i..],
+        None => before,
+    };
+    if let Some(idx) = tail.rfind("://") {
+        let before = tail;
         let rest = &before[idx + 3..];
         if !rest.is_empty()
             && !rest
@@ -1137,10 +1269,27 @@ pub struct F2Signals<'a> {
     pub support: bool,
 }
 
-/// One candidate's F2 outcome. `p: None` = fail open (corrupt pair,
-/// non-finite member, or deadline); never a reject.
+/// How an F2 decision was reached. Distinguishes the three
+/// `accepted_by: None` meanings that `p: None` alone conflated:
+/// a hard veto (never accepted, scoring skipped or ignored),
+/// fail-open (no usable probability; caller proceeds as if the
+/// detector abstained, never a reject), and a scored candidate
+/// the shell did not accept. ID-family vetoes are `Scored`, not
+/// `Vetoed`: they are rescue-eligible at p >= 0.90.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F2Outcome {
+    Vetoed,
+    FailOpen,
+    Scored,
+}
+
+/// One candidate's F2 decision. `p` is the pair probability when
+/// one was computed (kept even under a hard veto in
+/// [`decide_f2_at`], where `outcome` carries the veto); `None`
+/// when scoring was skipped or failed open.
 #[derive(Clone, Copy, Debug)]
 pub struct F2Decision {
+    pub outcome: F2Outcome,
     pub p: Option<f32>,
     pub band: f32,
     pub accepted_by: Option<&'static str>,
@@ -1150,8 +1299,17 @@ impl F2Decision {
     pub fn accepted(&self) -> bool {
         self.accepted_by.is_some()
     }
+    fn vetoed(p: Option<f32>) -> Self {
+        Self {
+            outcome: F2Outcome::Vetoed,
+            p,
+            band: 0.0,
+            accepted_by: None,
+        }
+    }
     fn fail_open() -> Self {
         Self {
+            outcome: F2Outcome::FailOpen,
             p: None,
             band: 0.0,
             accepted_by: None,
@@ -1159,7 +1317,16 @@ impl F2Decision {
     }
 }
 
-/// F2 decision from an already-computed pair probability.
+/// Hard veto = veto outside the rescue-eligible ID family.
+fn hard_veto(signals: F2Signals<'_>) -> bool {
+    signals.veto_reason.is_some() && !id_family(signals.veto_reason)
+}
+
+/// F2 decision from an already-computed pair probability. A hard
+/// veto is respected regardless of `p` (even p = 0.99, even
+/// `p: None`): outcome `Vetoed`, band 0, never accepted, and no
+/// entropy/url-cred work is done. Missing/non-finite/out-of-range
+/// `p` without a hard veto is `FailOpen`.
 pub fn decide_f2_at(
     p: Option<f32>,
     cand: &str,
@@ -1167,11 +1334,16 @@ pub fn decide_f2_at(
     after: &str,
     signals: F2Signals<'_>,
 ) -> F2Decision {
-    let Some(p) = p.filter(|p| p.is_finite() && (0.0..=1.0).contains(p)) else {
+    let p = p.filter(|p| p.is_finite() && (0.0..=1.0).contains(p));
+    if hard_veto(signals) {
+        return F2Decision::vetoed(p);
+    }
+    let Some(p) = p else {
         return F2Decision::fail_open();
     };
     let cand_len = cand.chars().take(MAX_SCORED_CAND_CHARS + 1).count();
     F2Decision {
+        outcome: F2Outcome::Scored,
         p: Some(p),
         band: band_score(p, signals.veto_reason.is_some(), signals.support),
         accepted_by: f2_accept(
@@ -1187,23 +1359,22 @@ pub fn decide_f2_at(
 }
 
 /// Score one candidate with the embedded pair and apply F2.
-/// Vetoed candidates outside the ID family are not scored (band 0,
-/// never accepted) — same short-circuit as the evaluated shell.
+/// Hard-vetoed candidates are not scored (outcome `Vetoed`, band
+/// 0, never accepted) — same short-circuit as the evaluated
+/// shell. Deadline expiry inside scoring is `FailOpen`.
 pub fn decide_f2(
     cand: &str,
     before: &str,
     after: &str,
     signals: F2Signals<'_>,
     sc: &mut Scratch,
+    deadline: Option<Instant>,
 ) -> F2Decision {
-    if signals.veto_reason.is_some() && !id_family(signals.veto_reason) {
-        return F2Decision {
-            p: None,
-            band: 0.0,
-            accepted_by: None,
-        };
+    if hard_veto(signals) {
+        return F2Decision::vetoed(None);
     }
-    let p = pair_prob(cand, before, after, sc);
+    let p = embedded_pair()
+        .and_then(|pair| pair_prob_with_deadline(&pair, cand, before, after, sc, deadline));
     decide_f2_at(p, cand, before, after, signals)
 }
 
@@ -1258,6 +1429,7 @@ mod tests {
         assert_eq!(pair_prob_with(&[], "x", "api_key=", "", &mut sc), None);
         let d = decide_f2_at(None, "x", "api_key=", "", F2Signals::default());
         assert!(!d.accepted() && d.p.is_none() && d.band == 0.0);
+        assert_eq!(d.outcome, F2Outcome::FailOpen);
     }
 
     #[test]
@@ -1341,8 +1513,156 @@ mod tests {
                 ..Default::default()
             },
             &mut sc,
+            None,
         );
         assert!(!d.accepted() && d.p.is_none());
+        assert_eq!(d.outcome, F2Outcome::Vetoed);
+    }
+
+    #[test]
+    fn provenance_pin_rejects_swap_and_header_edit() {
+        // Correct pins accept (also proves whole-file hashes).
+        assert!(pinned_model(EMBEDDED_DIM96, &EXPECTED_DIM96).is_some());
+        assert!(pinned_model(EMBEDDED_NUMX3, &EXPECTED_NUMX3).is_some());
+        // Swapped members: each blob is a valid model alone, but
+        // not the pinned one for its slot.
+        assert!(pinned_model(EMBEDDED_NUMX3, &EXPECTED_DIM96).is_none());
+        assert!(pinned_model(EMBEDDED_DIM96, &EXPECTED_NUMX3).is_none());
+        // Header edit (threshold bytes) keeps the payload sha256
+        // valid and parses fine, but the whole-file pin catches it.
+        let mut hdr = EMBEDDED_DIM96.to_vec();
+        hdr[52..56].copy_from_slice(&0.25f32.to_le_bytes());
+        assert!(Int8Model::from_blob(&hdr).is_some());
+        assert!(pinned_model(&hdr, &EXPECTED_DIM96).is_none());
+        // Truncation / extension break the length pin.
+        assert!(
+            pinned_model(&EMBEDDED_DIM96[..EMBEDDED_DIM96.len() - 1], &EXPECTED_DIM96).is_none()
+        );
+        let mut ext = EMBEDDED_NUMX3.to_vec();
+        ext.push(0);
+        assert!(pinned_model(&ext, &EXPECTED_NUMX3).is_none());
+    }
+
+    #[test]
+    fn window_before_truncates_from_tail() {
+        // Huge before: only the last 64 chars survive, unicode-safe.
+        let huge = format!("{}api_key = ", "🔐x".repeat(100_000));
+        let (_, before, _) = window("cand", &huge, "");
+        assert_eq!(before.chars().count(), CONTEXT_BEFORE_CHARS);
+        assert!(before.ends_with("api_key = "));
+        assert!(huge.ends_with(before));
+        // Exactly at / under the cap: identity.
+        let exact = "a".repeat(CONTEXT_BEFORE_CHARS);
+        assert_eq!(window("c", &exact, "").1, exact);
+        assert_eq!(window("c", "short", "").1, "short");
+        let over = format!("z{}", "b".repeat(CONTEXT_BEFORE_CHARS));
+        assert_eq!(window("c", &over, "").1, "b".repeat(CONTEXT_BEFORE_CHARS));
+    }
+
+    #[test]
+    fn url_cred_bounded_tail() {
+        assert!(url_cred("https://svc:", "@db.internal"));
+        assert!(url_cred("postgres://user", "@db.internal"));
+        assert!(!url_cred("https://db.internal/app?k=", ""));
+        assert!(!url_cred("api_key = ", ""));
+        // Scheme at the end of a huge before is still found.
+        let huge = format!("{}https://svc:", "x ".repeat(100_000));
+        assert!(url_cred(&huge, "@db"));
+        // Scheme beyond the bounded tail is not searched (the
+        // authority token would be >1024 chars, never evaluated).
+        let stale = format!("https://svc:{}", "y".repeat(URL_CRED_TAIL_CHARS + 100));
+        assert!(!url_cred(&stale, "@db"));
+    }
+
+    #[test]
+    fn deadline_inside_candidate_scoring_fails_open() {
+        let pair = embedded_pair().expect("pair");
+        let mut sc = Scratch::default();
+        let expired = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            pair_prob_with_deadline(&pair, "abc123", "api_key=", "", &mut sc, expired),
+            None
+        );
+        assert!(pair[0]
+            .logit_candidate_deadline("abc123", "api_key=", "", &mut sc, expired)
+            .is_none());
+        // Generous deadline scores normally, same value as no deadline.
+        let soon = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(
+            pair_prob_with_deadline(&pair, "abc123", "api_key=", "", &mut sc, soon),
+            pair_prob_with(&pair, "abc123", "api_key=", "", &mut sc)
+        );
+        let d = decide_f2(
+            "abc123",
+            "api_key=",
+            "",
+            F2Signals::default(),
+            &mut sc,
+            expired,
+        );
+        assert_eq!(d.outcome, F2Outcome::FailOpen);
+        assert!(!d.accepted() && d.p.is_none());
+    }
+
+    #[test]
+    fn f2_outcome_distinguishes_veto_failopen_scored() {
+        let hard = F2Signals {
+            veto_reason: Some("veto:placeholder"),
+            ..Default::default()
+        };
+        // decide_f2_at respects a hard veto even at p=0.99.
+        let d = decide_f2_at(Some(0.99), "whatever123", "x = ", "", hard);
+        assert_eq!(d.outcome, F2Outcome::Vetoed);
+        assert!(!d.accepted() && d.band == 0.0 && d.p == Some(0.99));
+        // Hard veto with no probability is Vetoed, not FailOpen.
+        let d = decide_f2_at(None, "whatever123", "x = ", "", hard);
+        assert_eq!(d.outcome, F2Outcome::Vetoed);
+        // No veto + no/invalid probability is FailOpen.
+        for p in [None, Some(f32::NAN), Some(1.5), Some(-0.1)] {
+            let d = decide_f2_at(p, "whatever123", "x = ", "", F2Signals::default());
+            assert_eq!(d.outcome, F2Outcome::FailOpen, "p={p:?}");
+            assert!(!d.accepted() && d.p.is_none());
+        }
+        // ID-family veto is Scored (rescue-eligible), accepted or not.
+        let id = F2Signals {
+            veto_reason: Some("veto:public/hash/id-label"),
+            ..Default::default()
+        };
+        let d = decide_f2_at(Some(0.95), "whatever123", "x = ", "", id);
+        assert_eq!(d.outcome, F2Outcome::Scored);
+        assert_eq!(d.accepted_by, Some("f2:id-family-rescue"));
+        let d = decide_f2_at(Some(0.50), "whatever123", "x = ", "", id);
+        assert_eq!(d.outcome, F2Outcome::Scored);
+        assert!(!d.accepted());
+        // Plain scored, accepted and not.
+        let d = decide_f2_at(Some(0.99), "whatever123", "x = ", "", F2Signals::default());
+        assert_eq!(d.outcome, F2Outcome::Scored);
+        assert!(d.accepted());
+        let d = decide_f2_at(Some(0.10), "whatever123", "x = ", "", F2Signals::default());
+        assert_eq!(d.outcome, F2Outcome::Scored);
+        assert!(!d.accepted());
+    }
+
+    #[test]
+    fn scale_cap_and_zero_buckets_guard() {
+        assert!(scale_ok(0.0) && scale_ok(MAX_SCALE));
+        assert!(!scale_ok(MAX_SCALE * 2.0) && !scale_ok(-0.1) && !scale_ok(f32::NAN));
+        // A blob whose first embedding row scale exceeds the cap
+        // is rejected even with a recomputed payload sha256.
+        let mut bad = EMBEDDED_DIM96.to_vec();
+        let dims = EXPECTED_DIM96.dims;
+        let scale_off = HEADER_LEN + dims.cand_buckets * dims.dim;
+        // f16 2.0 = 0x4000
+        bad[scale_off..scale_off + 2].copy_from_slice(&0x4000u16.to_le_bytes());
+        let payload_sha = sha256(&bad[HEADER_LEN..]);
+        bad[64..96].copy_from_slice(&payload_sha);
+        assert!(Int8Model::from_blob(&bad).is_none());
+        // buckets=0 must not panic (modulo by zero).
+        let mut ids = Vec::new();
+        cand_ids("abc123", 0, &mut ids);
+        assert!(!ids.is_empty() && ids.iter().all(|&i| i == 0));
+        ctx_ids("api key", "rest", 0, &mut ids);
+        assert!(!ids.is_empty() && ids.iter().all(|&i| i == 0));
     }
 
     // Parity vs Python stored scores. Run explicitly:

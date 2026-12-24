@@ -15,6 +15,8 @@ into the MLP numeric rows before int8 packing
 Pair total 3,792,784 bytes. Source: `secret-nn-swarm/otter9-combine/weights/`
 (hashes match its `pack.json`); packed per-row int8 embeddings +
 int8 MLP by otter-rust2 `pack`. Each blob also carries an internal
-payload sha256 validated at load; any mismatch disables the pair
+payload sha256 validated at load, and `model.rs` pins each slot's
+dims, modes, threshold, byte length, and whole-file sha256 (header
+included) from this table; any mismatch disables the pair
 (fail open). Do not edit blobs in place: retrain/repack upstream
-and replace both files + this table together.
+and replace both files + this table + the `model.rs` pins together.
