@@ -525,10 +525,7 @@ fn decode_once(span: &str, depth: usize, out: &mut Vec<String>) {
         }
     }
     let core = s.trim_end_matches('=');
-    for raw in [
-        hex_decode(core.as_bytes()),
-        b64_decode(core.as_bytes()),
-    ] {
+    for raw in [hex_decode(core.as_bytes()), b64_decode(core.as_bytes())] {
         if let Some(Ok(dec)) = raw.map(String::from_utf8) {
             if dec.chars().count() >= 4
                 && dec.chars().filter(|c| !c.is_control()).count() as f64

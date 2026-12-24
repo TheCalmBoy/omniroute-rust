@@ -2602,7 +2602,6 @@ mod tests {
         assert!(incomplete, "known-prefix deadline must be honest");
     }
 
-
     #[test]
     fn dropped_exotic_shapes_produce_no_joined_candidate() {
         // Slimming (Pedro-approved): each input below used to yield
@@ -2640,7 +2639,10 @@ mod tests {
         }
         // Named entities beyond the basic set no longer decode.
         assert_eq!(html_unescape("&copy;&sol;&colon;"), "&copy;&sol;&colon;");
-        assert_eq!(html_unescape("&amp;&lt;&gt;&quot;&apos;&nbsp;&#65;&#x42;"), "&<>\"'\u{a0}AB");
+        assert_eq!(
+            html_unescape("&amp;&lt;&gt;&quot;&apos;&nbsp;&#65;&#x42;"),
+            "&<>\"'\u{a0}AB"
+        );
     }
 
     #[test]
