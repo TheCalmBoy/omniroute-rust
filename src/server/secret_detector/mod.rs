@@ -1,8 +1,9 @@
-//! Secret detector core, slice S1a: candidate extraction + span
-//! emission. UNWIRED — nothing in the request path calls this yet
-//! (S1b model/decide, S1c arms/locator, S2 wiring are separate
-//! slices; see integration-prep PLAN). Fail-open by construction:
-//! extraction never rejects text, it only proposes candidates.
+//! Secret detector core, slices S1a+S1b+S1c: candidate extraction +
+//! span emission + int8 pair model/F2 shell + arms/decide7 +
+//! tiered locator. UNWIRED — nothing in the request path calls
+//! this yet (S2 wiring is a separate slice; see integration-prep
+//! PLAN). Fail-open by construction: detection never rejects
+//! text, it only proposes accepted/protected spans.
 //!
 //! Pipeline (mirrors the confirmed harness7 candidate generation):
 //! extractor v3 (`extractor3.py` on extractor v2, vendored Rust
@@ -34,6 +35,7 @@
 //!   `spans7.py` locates its token exactly); span parity differs
 //!   on dummy rows by design, candidate tuples do not.
 
+pub mod arms;
 #[allow(dead_code, clippy::all)]
 mod base;
 #[allow(dead_code)]
@@ -41,7 +43,11 @@ mod extractor;
 #[allow(dead_code, clippy::all)]
 mod extractor2;
 #[allow(dead_code)]
+pub mod locator;
+#[allow(dead_code)]
 pub mod model;
+#[allow(dead_code)]
+pub mod shell;
 #[allow(dead_code)]
 pub mod spans;
 #[allow(dead_code)]
@@ -325,6 +331,187 @@ fn finish(
         incomplete,
         dummy,
     }
+}
+
+// ------------------------------------------------------------------
+// S1c: decide7 over union candidates + tiered locator recheck.
+// ------------------------------------------------------------------
+
+/// One accepted masking span. `secret` is the canonical candidate
+/// value (locator decoded/joined forms map back to it); byte span
+/// into the original text.
+#[derive(Clone, PartialEq)]
+pub struct AcceptedSpan {
+    pub start: usize,
+    pub end: usize,
+    pub secret: String,
+    pub kind: &'static str,
+    pub accepted_by: &'static str,
+}
+
+/// Per-candidate decision record (observability / parity; carries
+/// no candidate text beyond what the caller already holds).
+#[derive(Clone)]
+pub struct CandidateDecision {
+    pub value: String,
+    pub source: &'static str,
+    pub nn: Option<f32>,
+    pub accepted: bool,
+    pub accepted_by: Option<&'static str>,
+    pub hard_protect: Option<&'static str>,
+    /// Composed outcome class: a hard veto stays distinct from
+    /// fail-open (no usable score) and from not-flagged, so wiring
+    /// never has to infer it from `accepted_by`/`nn` alone.
+    pub outcome: arms::ArmOutcome,
+}
+
+#[derive(Clone, Default)]
+pub struct DetectorOutcome {
+    pub accepted: Vec<AcceptedSpan>,
+    /// V hard-protect byte spans; wiring must not mask these.
+    pub protected: Vec<(usize, usize)>,
+    pub decisions: Vec<CandidateDecision>,
+    /// Deadline/cap hit somewhere; outcome may be partial.
+    /// Wiring proceeds with what it has (fail-open, never reject).
+    pub incomplete: bool,
+}
+
+// Debug never prints secret/candidate values (lengths only).
+impl std::fmt::Debug for AcceptedSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcceptedSpan")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("secret_len", &self.secret.len())
+            .field("kind", &self.kind)
+            .field("accepted_by", &self.accepted_by)
+            .finish()
+    }
+}
+impl std::fmt::Debug for CandidateDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CandidateDecision")
+            .field("value_len", &self.value.len())
+            .field("source", &self.source)
+            .field("nn", &self.nn)
+            .field("accepted", &self.accepted)
+            .field("accepted_by", &self.accepted_by)
+            .field("hard_protect", &self.hard_protect)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
+}
+impl std::fmt::Debug for DetectorOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DetectorOutcome")
+            .field("accepted", &self.accepted)
+            .field("protected", &self.protected)
+            .field("decisions", &self.decisions)
+            .field("incomplete", &self.incomplete)
+            .finish()
+    }
+}
+
+/// Full detector: extract union candidates, score with the int8
+/// pair, decide7, then locate accepted values with the tiered
+/// locator (rechecked on union candidates: ranges overlapping
+/// V-protected spans are dropped; an accepted candidate with no
+/// surviving locator range contributes no masking span — recovered
+/// spans are veto-only and unlocated candidates abstain, so
+/// masking never rests on them alone). Corrupt model / deadline
+/// expiry yields an empty/partial outcome, never an error.
+pub fn detect_spans(text: &str, budget: Budget) -> DetectorOutcome {
+    // Same hard caps as extraction: an over-ceiling budget must
+    // not widen the scan window (or the allocation) here either.
+    let budget = budget.clamped();
+    let (bounded, truncated) = bounded_text(text, budget);
+    let ex = extract_union(&bounded, budget);
+    let mut outcome = DetectorOutcome {
+        incomplete: ex.incomplete || truncated,
+        ..Default::default()
+    };
+    if ex.dummy {
+        // Nothing found: the dummy candidate is Unlocated/abstain
+        // by construction and is never scored, decided, or masked.
+        return outcome;
+    }
+    let cands: Vec<(&str, &str, &str)> = ex
+        .candidates
+        .iter()
+        .map(|c| (c.value.as_str(), c.before.as_str(), c.after.as_str()))
+        .collect();
+    let scores = model::pair_prob_batch(&cands, budget.deadline);
+    let mut accepted_cands: Vec<(&Candidate, &'static str)> = Vec::new();
+    for (cand, nn) in ex.candidates.iter().zip(scores.iter()) {
+        if budget.deadline.is_some_and(|d| Instant::now() >= d) {
+            outcome.incomplete = true;
+        }
+        let decision = arms::decide7_at(cand, *nn, &bounded);
+        if decision.hard_protect.is_some() {
+            // Protected spans: exact occurrences only (identity is
+            // (span, value)); recovered/unlocated contribute none.
+            if cand.span.kind == SpanKind::Exact {
+                for occ in &cand.span.occurrences {
+                    outcome.protected.push((occ.start, occ.end));
+                }
+            }
+            if cand.span.truncated {
+                outcome.incomplete = true;
+            }
+        }
+        if decision.accepted {
+            if let Some(by) = decision.accepted_by {
+                accepted_cands.push((cand, by));
+            }
+        }
+        outcome.decisions.push(CandidateDecision {
+            value: cand.value.clone(),
+            source: cand.source,
+            nn: *nn,
+            accepted: decision.accepted,
+            accepted_by: decision.accepted_by,
+            hard_protect: decision.hard_protect,
+            outcome: decision.outcome(*nn),
+        });
+    }
+    outcome.protected.sort_unstable();
+    outcome.protected.dedup();
+    // Locator recheck on accepted union candidates, shared index.
+    let mut locator = locator::Locator::new(&bounded);
+    for (cand, by) in accepted_cands {
+        if budget.deadline.is_some_and(|d| Instant::now() >= d) {
+            outcome.incomplete = true;
+            break;
+        }
+        let canonical = arms::strip(&cand.value);
+        if canonical.is_empty() || canonical.chars().count() > 1024 {
+            outcome.incomplete = true;
+            continue;
+        }
+        let located = locator.locate(canonical, budget.deadline);
+        outcome.incomplete |= located.incomplete;
+        for (start, end) in located.ranges {
+            if outcome
+                .protected
+                .iter()
+                .any(|&(ps, pe)| start < pe && ps < end)
+            {
+                continue;
+            }
+            outcome.accepted.push(AcceptedSpan {
+                start,
+                end,
+                secret: canonical.to_string(),
+                kind: "detector",
+                accepted_by: by,
+            });
+        }
+    }
+    outcome
+        .accepted
+        .sort_by(|a, b| (a.start, a.end, &a.secret).cmp(&(b.start, b.end, &b.secret)));
+    outcome.accepted.dedup();
+    outcome
 }
 
 #[cfg(test)]
@@ -807,5 +994,216 @@ mod tests {
             out.push('\n');
         }
         std::fs::write(&output, out).expect("write output");
+    }
+    #[test]
+    fn detect_spans_synthetic_golden() {
+        // (text, secret that must be masked, substring at span)
+        for (text, secret) in [
+            ("the wifi password is Tr0picThunder9 ok", "Tr0picThunder9"),
+            (
+                "api_key = \"sk_live_EXAMPLEONLYNOTREAL\"",
+                "sk_live_EXAMPLEONLYNOTREAL",
+            ),
+            ("use \"BlueMango77x\" as the password", "BlueMango77x"),
+            ("IDENTIFIED BY 'SqlPassw0rd9x'", "SqlPassw0rd9x"),
+        ] {
+            let out = detect_spans(text, Budget::default());
+            assert!(
+                out.accepted
+                    .iter()
+                    .any(|a| a.secret == secret && &text[a.start..a.end] == secret),
+                "{text:?} should mask {secret:?}: {out:?}"
+            );
+        }
+        // Protected placeholder never masked, span reported.
+        let text = "api_key = your_api_key_here and password is RealPass123x";
+        let out = detect_spans(text, Budget::default());
+        assert!(
+            !out.accepted.iter().any(|a| a.secret.contains("your_api")),
+            "{out:?}"
+        );
+        assert!(
+            out.protected
+                .iter()
+                .any(|&(s, e)| &text[s..e] == "your_api_key_here"),
+            "protected span: {out:?}"
+        );
+        // Negated-only value not masked.
+        let out = detect_spans("the password is not OldPass123x anymore", Budget::default());
+        assert!(
+            !out.accepted.iter().any(|a| a.secret == "OldPass123x"),
+            "{out:?}"
+        );
+        // Plain prose: dummy candidate (Unlocated/abstain) is
+        // never scored or decided — no spans, no decisions.
+        let out = detect_spans("hello world this is plain prose", Budget::default());
+        assert!(out.accepted.is_empty(), "{out:?}");
+        assert!(out.protected.is_empty(), "{out:?}");
+        assert!(out.decisions.is_empty(), "{out:?}");
+        assert!(!out.incomplete, "{out:?}");
+        // Over-ceiling budget is clamped in detect_spans too, and
+        // a zero candidate budget yields an incomplete empty
+        // outcome (not the dummy, never a reject).
+        let out = detect_spans(
+            &"a ".repeat(20_000),
+            Budget {
+                max_chars: usize::MAX,
+                max_candidates: usize::MAX,
+                deadline: None,
+            },
+        );
+        assert!(out.incomplete, "clamped scan window: {out:?}");
+        let out = detect_spans(
+            "password is Alpha12345x",
+            Budget {
+                max_candidates: 0,
+                ..Budget::default()
+            },
+        );
+        assert!(
+            out.accepted.is_empty() && out.decisions.is_empty(),
+            "{out:?}"
+        );
+        assert!(out.incomplete, "{out:?}");
+        // Deadline fail-open: partial/empty, incomplete, no panic.
+        let budget = Budget {
+            deadline: Some(Instant::now() - std::time::Duration::from_millis(1)),
+            ..Budget::default()
+        };
+        let out = detect_spans(&"password is Alpha12345x ".repeat(500), budget);
+        assert!(out.incomplete);
+    }
+
+    /// Decide7 parity dump (not a gate): reads JSONL rows
+    /// {text, cands:[[value,before,after,prio,source]..], scores:[..]}
+    /// from SD_PARITY_IN, writes per-candidate decisions to
+    /// SD_PARITY_OUT. Scores are supplied (Python pair average) so
+    /// this isolates arms parity from int8 score flips.
+    #[test]
+    #[ignore]
+    fn parity_dump_decide7() {
+        let input = std::env::var("SD_PARITY_IN").expect("SD_PARITY_IN");
+        let output = std::env::var("SD_PARITY_OUT").expect("SD_PARITY_OUT");
+        let data = std::fs::read_to_string(&input).expect("read input");
+        let mut out = String::new();
+        for line in data.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).expect("jsonl");
+            let text = row["text"].as_str().unwrap_or("");
+            let bounded: String = text.chars().take(MAX_SCAN_CHARS).collect();
+            let mut decisions = Vec::new();
+            let cands = row["cands"].as_array().cloned().unwrap_or_default();
+            let scores = row["scores"].as_array().cloned().unwrap_or_default();
+            for (i, c) in cands.iter().enumerate() {
+                let value = c[0].as_str().unwrap_or("").to_string();
+                // Dummy rows keep extraction semantics: span forced
+                // Unlocated/abstain, never exact support (span
+                // parity differs on dummy rows by design).
+                let span = if c[4].as_str() == Some("dummy") {
+                    SpanRecord {
+                        kind: SpanKind::Unlocated,
+                        occurrences: Vec::new(),
+                        glue: false,
+                        truncated: false,
+                    }
+                } else {
+                    spans::span_record(&value, &bounded, None)
+                };
+                let cand = Candidate {
+                    span,
+                    value,
+                    before: c[1].as_str().unwrap_or("").to_string(),
+                    after: c[2].as_str().unwrap_or("").to_string(),
+                    prio: c[3].as_i64().unwrap_or(0),
+                    source: match c[4].as_str().unwrap_or("") {
+                        "vf5" => "vf5",
+                        "prose2" => "prose2",
+                        "sql" => "sql",
+                        "dummy" => "dummy",
+                        _ => "other",
+                    },
+                };
+                let nn = scores.get(i).and_then(|s| s.as_f64()).map(|s| s as f32);
+                let d = arms::decide7_at(&cand, nn, &bounded);
+                decisions.push(serde_json::json!({
+                    "accepted": d.accepted,
+                    "by": d.accepted_by,
+                    "protect": d.hard_protect,
+                    "veto": d.shell.veto_reason,
+                    "support": d.shell.support,
+                    "f2_outcome": d.f2_outcome.map(|o| format!("{o:?}")),
+                    "outcome": format!("{:?}", d.outcome(nn)),
+                }));
+            }
+            out.push_str(&serde_json::json!({"decisions": decisions}).to_string());
+            out.push('\n');
+        }
+        std::fs::write(&output, out).expect("write output");
+    }
+    /// Perf harness (not a gate): SD_PERF=1 cargo test -- --ignored
+    /// perf_detect_spans --nocapture. Prints p50/p99/max ms.
+    #[test]
+    #[ignore]
+    fn perf_detect_spans() {
+        let cases: Vec<(&str, String)> = vec![
+            ("prose-2k", "the quick brown fox jumps over the lazy dog. ".repeat(45)),
+            ("secret-mix", "api_key = \"sk_live_EXAMPLEONLYNOTREAL\" and the wifi password is Tr0picThunder9 ok ".repeat(20)),
+            ("label-heavy", "password: Value12345x token: Abcdef12345 secret: Xyz98765abc ".repeat(200)),
+            ("scan-cap-32k", "a ".repeat(16_384)),
+            ("huge-token", "x".repeat(200_000)),
+            ("quote-spam", "\"".repeat(50_000)),
+        ];
+        for (name, text) in &cases {
+            let _ = detect_spans(text, Budget::default());
+            let mut ts: Vec<f64> = Vec::new();
+            for _ in 0..20 {
+                let t0 = Instant::now();
+                let out = detect_spans(text, Budget::default());
+                std::hint::black_box(&out);
+                ts.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            eprintln!(
+                "perf {name}: p50={:.3}ms p99={:.3}ms max={:.3}ms",
+                ts[ts.len() / 2],
+                ts[(ts.len() as f64 * 0.99) as usize - 1],
+                ts[ts.len() - 1]
+            );
+        }
+        // Phase breakdown on secret-mix (debug build; relative only).
+        let text = &cases[1].1;
+        let t0 = Instant::now();
+        let ex = extract_union(text, Budget::default());
+        eprintln!(
+            "phase extract: {:.3}ms cands={}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            ex.candidates.len()
+        );
+        let cands: Vec<(&str, &str, &str)> = ex
+            .candidates
+            .iter()
+            .map(|c| (c.value.as_str(), c.before.as_str(), c.after.as_str()))
+            .collect();
+        let t0 = Instant::now();
+        let scores = model::pair_prob_batch(&cands, None);
+        eprintln!("phase score: {:.3}ms", t0.elapsed().as_secs_f64() * 1000.0);
+        let t0 = Instant::now();
+        let mut acc = Vec::new();
+        for (c, nn) in ex.candidates.iter().zip(scores.iter()) {
+            let d = arms::decide7_at(c, *nn, text);
+            if d.accepted {
+                acc.push(c.value.clone());
+            }
+        }
+        eprintln!(
+            "phase decide: {:.3}ms accepted={}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            acc.len()
+        );
+        let t0 = Instant::now();
+        let mut loc = locator::Locator::new(text);
+        for v in &acc {
+            std::hint::black_box(loc.locate(v, None));
+        }
+        eprintln!("phase locate: {:.3}ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
 }
