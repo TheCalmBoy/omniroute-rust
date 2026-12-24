@@ -361,13 +361,13 @@ fn parse_escape(chars: &[char], i: usize) -> Option<(Option<char>, usize)> {
     None
 }
 
-/// Unescape into segments (main text, then each byte/decimal array run).
-/// Segments are searched independently: no cross-boundary matches.
-/// Returns `(segments, timed_out)`; on deadline expiry the
-/// segments are partial and the caller must not cache them as
-/// complete. All scans are linear: a long array run is consumed
-/// (or split into good sub-runs) in one pass, never rescanned
-/// from each element.
+/// Unescape the main text into one segment. Byte/decimal
+/// number-list forms (65, 66, ... / 0x41, 0x42, ...) are
+/// deliberately not located: Pedro call 2026-12-24, redundant
+/// exotic shape, three BLOCK rounds for a form real traffic
+/// does not produce. Returns `(segments, timed_out)`; on
+/// deadline expiry the segment is partial and the caller must
+/// not cache it as complete.
 fn unescape_segments(text: &str, deadline: Option<Instant>) -> (Vec<Mapped>, bool) {
     let base = mapped_of(text);
     let mut main = Mapped {
@@ -402,184 +402,7 @@ fn unescape_segments(text: &str, deadline: Option<Instant>) -> (Vec<Mapped>, boo
         main.src.push(base.src[i]);
         i += 1;
     }
-    let mut segs = vec![main];
-    // byte / decimal arrays: (0xNN[, ]+){7,}0xNN and (\d{2,3}[, ]+){7,}\d{2,3}
-    for hex_mode in [true, false] {
-        // parse one element at p: (value, char length)
-        let elem = |p: usize| -> Option<(u32, usize)> {
-            if hex_mode {
-                if base.chars.get(p) == Some(&'0')
-                    && matches!(base.chars.get(p + 1), Some('x') | Some('X'))
-                {
-                    let mut v = 0u32;
-                    let mut n = 0;
-                    while n < 2 {
-                        match base.chars.get(p + 2 + n).and_then(|c| hex_val(*c)) {
-                            Some(d) => {
-                                v = v * 16 + d;
-                                n += 1;
-                            }
-                            None => break,
-                        }
-                    }
-                    if n >= 1 {
-                        return Some((v, 2 + n));
-                    }
-                }
-                None
-            } else {
-                let mut v = 0u32;
-                let mut n = 0;
-                while n < 3 {
-                    match base.chars.get(p + n).and_then(|c| c.to_digit(10)) {
-                        Some(d) => {
-                            v = v * 10 + d;
-                            n += 1;
-                        }
-                        None => break,
-                    }
-                }
-                if (2..=3).contains(&n) {
-                    Some((v, n))
-                } else {
-                    None
-                }
-            }
-        };
-        let mut idx = 0usize;
-        while idx < base.chars.len() {
-            if idx.is_multiple_of(8192) && expired(deadline) {
-                return (segs, true);
-            }
-            let Some((v0, l0)) = elem(idx) else {
-                idx += 1;
-                continue;
-            };
-            // One maximal run: elem ([,\s]+ elem)*
-            let mut elems = vec![(v0, idx, idx + l0)];
-            let mut p = idx + l0;
-            loop {
-                let mut q = p;
-                let mut saw_sep = false;
-                while q < base.chars.len()
-                    && (base.chars[q].is_whitespace() || base.chars[q] == ',')
-                {
-                    saw_sep = true;
-                    q += 1;
-                }
-                if !saw_sep {
-                    break;
-                }
-                match elem(q) {
-                    Some((v, l)) => {
-                        elems.push((v, q, q + l));
-                        p = q + l;
-                        if elems.len().is_multiple_of(8192) && expired(deadline) {
-                            return (segs, true);
-                        }
-                    }
-                    None => break,
-                }
-            }
-            if elems.len() < 8 {
-                // Short run: an overlapping start inside it may
-                // still form a run (e.g. "1234, 65, ..."), and
-                // rescanning is bounded by the short run length.
-                idx += 1;
-                continue;
-            }
-            // Long run: emit each maximal sub-run of >= 8
-            // printable values as a segment, then jump past the
-            // whole run. (The old code rescanned the run from
-            // every element when any value was unprintable —
-            // "99, ".repeat(N) + "10" was O(N^2) — and emitted
-            // only a suffix after the last bad value. Good
-            // sub-runs alone are NOT a superset of that rescan:
-            // a decimal run can also start inside a 3-digit
-            // element, e.g. "165, 66, ..." contains the array
-            // "65, 66, ..." starting one char in. The suffix
-            // segments below cover those overlapping starts;
-            // together they cover every start the rescan could
-            // reach, and each segment is a genuine byte-array
-            // occurrence, so this stays masking-only.)
-            let mut run_start = 0usize;
-            for k in 0..=elems.len() {
-                let good = k < elems.len() && (32..127).contains(&elems[k].0);
-                if !good {
-                    if k - run_start >= 8 {
-                        let mut seg = Mapped {
-                            chars: Vec::new(),
-                            src: Vec::new(),
-                        };
-                        for (v, s0, e0) in &elems[run_start..k] {
-                            if let Some(c) = char::from_u32(*v) {
-                                seg.chars.push(c);
-                                seg.src.push((
-                                    base.src[*s0].0,
-                                    base.src[e0 - 1].1,
-                                    base.src[*s0].2,
-                                ));
-                            }
-                        }
-                        segs.push(seg);
-                    }
-                    run_start = k + 1;
-                }
-            }
-            if !hex_mode {
-                // Overlapping decimal starts: a 3-digit element
-                // that is itself unprintable (> 126) may still
-                // hide a printable 2-digit suffix ("165" -> 65
-                // = 'A'); a rescan starting one char into the
-                // element parses that suffix followed by the
-                // next elements. Emit suffix + the following
-                // good sub-run as its own segment when the
-                // total reaches 8, sourced from elem_start + 1.
-                // Linear: each scan stops at the next bad
-                // element, so the good runs scanned (and copied)
-                // for distinct bad elements are disjoint — only
-                // the bad element immediately before a good run
-                // scans it, consecutive bad elements scan none.
-                for k in 0..elems.len() {
-                    let (v, s0, e0) = elems[k];
-                    if e0 - s0 != 3 || v <= 126 {
-                        continue;
-                    }
-                    let suffix = v % 100;
-                    if !(32..127).contains(&suffix) {
-                        continue;
-                    }
-                    let mut end = k + 1;
-                    while end < elems.len() && (32..127).contains(&elems[end].0) {
-                        end += 1;
-                    }
-                    // Total = 1 suffix + (end - k - 1) following.
-                    if end - k < 8 {
-                        continue;
-                    }
-                    let mut seg = Mapped {
-                        chars: Vec::new(),
-                        src: Vec::new(),
-                    };
-                    if let Some(c) = char::from_u32(suffix) {
-                        seg.chars.push(c);
-                        seg.src
-                            .push((base.src[s0 + 1].0, base.src[e0 - 1].1, base.src[s0 + 1].2));
-                    }
-                    for (v, s0, e0) in &elems[k + 1..end] {
-                        if let Some(c) = char::from_u32(*v) {
-                            seg.chars.push(c);
-                            seg.src
-                                .push((base.src[*s0].0, base.src[e0 - 1].1, base.src[*s0].2));
-                        }
-                    }
-                    segs.push(seg);
-                }
-            }
-            idx = p;
-        }
-    }
-    (segs, false)
+    (vec![main], false)
 }
 
 fn mapped_exact(
@@ -1214,67 +1037,30 @@ mod tests {
     }
 
     #[test]
-    fn array_run_rescan_is_linear_timed() {
-        // Eli BLOCK #347 HIGH2: "99, ".repeat(N) + "10" made
-        // unescape_segments rescan the whole decimal run from
-        // every element (one unprintable value at the end
-        // failed the all-printable check): O(N^2). Hex form
-        // likewise. Both must now complete in one pass.
+    fn number_list_forms_not_located() {
+        // Pedro call 2026-12-24: byte/decimal number lists are
+        // a redundant exotic shape; the locator must not mask
+        // them (and must stay fast on long runs).
         for text in [
             "99, ".repeat(20_000) + "10",
             "0x63, ".repeat(20_000) + "0x0a",
-            "99, ".repeat(20_000) + "98",
         ] {
             let start = Instant::now();
             let res = locate_tiered(&text, "Alpha12345Beta", None);
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
-                "array run scan took {:?}",
-                start.elapsed()
-            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
             assert!(res.ranges.is_empty(), "{res:?}");
         }
-        // A genuine decimal byte array still locates, and a
-        // good sub-run after a bad value is found too.
         let codes: Vec<String> = "Alpha12345Beta".bytes().map(|b| b.to_string()).collect();
         let text = format!("arr = [{}]", codes.join(", "));
-        let r = ranges(&text, "Alpha12345Beta");
-        assert_eq!(r.len(), 1, "{r:?}");
-        assert!(text[r[0].0..r[0].1].starts_with("65"));
-        let text = format!("10, {}", codes.join(", "));
-        let r = ranges(&text, "Alpha12345Beta");
-        assert_eq!(r.len(), 1, "sub-run after bad value: {r:?}");
-        // Hex byte array form.
+        assert!(ranges(&text, "Alpha12345Beta").is_empty());
         let hex: Vec<String> = "Alpha12345Beta"
             .bytes()
             .map(|b| format!("0x{b:02x}"))
             .collect();
         let text = format!("arr = [{}]", hex.join(", "));
-        let r = ranges(&text, "Alpha12345Beta");
-        assert_eq!(r.len(), 1, "hex array: {r:?}");
-    }
-
-    #[test]
-    fn decimal_array_overlapping_start_not_lost() {
-        // Eli BLOCK #347 round 2: the maximal run starting at
-        // "165" is unprintable at its head and its good sub-run
-        // (66..=72) is only 7 long, but the overlapping start
-        // one char in parses "65, 66, ..., 72" = "ABCDEFGH".
-        // It must be masked, sourced from the suffix, and not
-        // reported incomplete.
-        let text = "165, 66, 67, 68, 69, 70, 71, 72";
-        let res = locate_tiered(text, "ABCDEFGH", None);
-        assert_eq!(res.ranges, vec![(1, text.len())], "{res:?}");
-        assert!(!res.incomplete, "{res:?}");
-        assert_eq!(&text[res.ranges[0].0..res.ranges[0].1], &text[1..]);
-        // Longer form: the good sub-run alone (66..=73) reaches
-        // 8 and would mask only "BCDEFGHI"; the overlapping
-        // segment must restore the leading 'A' (65) so the
-        // whole "ABCDEFGHI" occurrence is covered.
-        let text = "165, 66, 67, 68, 69, 70, 71, 72, 73";
-        let res = locate_tiered(text, "ABCDEFGHI", None);
-        assert_eq!(res.ranges, vec![(1, text.len())], "{res:?}");
-        assert!(!res.incomplete, "{res:?}");
+        assert!(ranges(&text, "Alpha12345Beta").is_empty());
+        // Eli round-3 repros: also not located, by design now.
+        assert!(ranges("165, 66, 67, 68, 69, 70, 71, 72", "ABCDEFGH").is_empty());
     }
 
     #[test]
