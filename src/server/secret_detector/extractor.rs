@@ -376,7 +376,7 @@ fn has_digit_or_symbol(v: &str) -> bool {
 /// `pos`; scanning advances past the match either way.
 fn finditer<F>(scan: &mut Scan, out: &mut Vec<RawCand>, mut try_at: F)
 where
-    F: FnMut(&Scan, usize) -> Option<(usize, Option<RawCand>)>,
+    F: FnMut(&mut Scan, usize) -> Option<(usize, Option<RawCand>)>,
 {
     let mut pos = 0;
     while pos < scan.len() {
@@ -392,6 +392,16 @@ where
             }
             _ => pos += 1,
         }
+    }
+}
+
+/// Per-extractor candidate cap: dropping collected candidates
+/// is a partial result, so it marks the scan `incomplete`
+/// (exactly-at-cap drops nothing and stays complete).
+fn truncate_honest(scan: &mut Scan, out: &mut Vec<RawCand>, cap: usize) {
+    if out.len() > cap {
+        scan.incomplete = true;
+        out.truncate(cap);
     }
 }
 
@@ -586,7 +596,7 @@ pub(super) fn prose_pw(scan: &mut Scan) -> Vec<RawCand> {
         }
         None
     });
-    out.truncate(8);
+    truncate_honest(scan, &mut out, 8);
     out
 }
 
@@ -852,15 +862,28 @@ pub(super) fn labels(scan: &mut Scan) -> Vec<RawCand> {
                 return None;
             }
             let p = scan.skip_blank(p + 1);
-            // name: [^=\s;]* containing session|auth|token|sid, then =
+            // name: [^=\s;]* containing session|auth|token|sid,
+            // then =. The name scan is capped: an uncapped scan
+            // (plus lower-casing the name) at every "cookie:"
+            // occurrence is quadratic in the scan window. A
+            // name past the cap is dropped, honestly.
+            const MAX_COOKIE_NAME: usize = 128;
             let mut nend = p;
-            while scan
-                .get(nend)
-                .is_some_and(|c| c != '=' && c != ';' && !c.is_whitespace())
+            while nend - p < MAX_COOKIE_NAME
+                && scan
+                    .get(nend)
+                    .is_some_and(|c| c != '=' && c != ';' && !c.is_whitespace())
             {
                 nend += 1;
             }
             if scan.get(nend) != Some('=') {
+                if nend - p >= MAX_COOKIE_NAME
+                    && scan
+                        .get(nend)
+                        .is_some_and(|c| c != '=' && c != ';' && !c.is_whitespace())
+                {
+                    scan.incomplete = true;
+                }
                 return None;
             }
             let name = scan.lower_slice(p, nend);
@@ -921,7 +944,7 @@ pub(super) fn labels(scan: &mut Scan) -> Vec<RawCand> {
             None
         });
     }
-    out.truncate(16);
+    truncate_honest(scan, &mut out, 16);
     out
 }
 
@@ -985,9 +1008,12 @@ pub(super) fn query_params(scan: &mut Scan, out: &mut Vec<RawCand>) {
 }
 
 fn backup_codes(scan: &mut Scan, out: &mut Vec<RawCand>) {
+    // At most 4 lists are collected; scanning continues past
+    // the cap only to learn whether a 5th list exists, so the
+    // cap is honest (`incomplete`) exactly when it drops one.
     let mut matches = 0usize;
     let mut pos = 0;
-    while pos < scan.len() && matches < 4 {
+    while pos < scan.len() {
         if scan.expired(pos) {
             return;
         }
@@ -1031,6 +1057,10 @@ fn backup_codes(scan: &mut Scan, out: &mut Vec<RawCand>) {
         })();
         match found {
             Some((toks, end)) => {
+                if matches >= 4 {
+                    scan.incomplete = true;
+                    return;
+                }
                 matches += 1;
                 for tok in toks.into_iter().take(8) {
                     if !STOPVAL.contains(&tok.to_lowercase().as_str())
@@ -1147,7 +1177,12 @@ pub(super) fn span_ext(scan: &mut Scan, cands: &[RawCand]) -> Vec<RawCand> {
             break;
         }
         if let Some(bend) = scan.eq_ci(pos, "begin ") {
-            // [A-Z ]*PRIVATE KEY: middle all caps/spaces
+            // [A-Z ]*PRIVATE KEY: middle all caps/spaces. The
+            // caps run [bend, p) is scanned once: the greedy
+            // middle takes the LAST "private key" starting in
+            // [bend, p] (starting at p covers a mixed-case key
+            // right after the caps middle), and every such
+            // start automatically has a caps/space middle.
             let mut p = bend;
             while scan
                 .get(p)
@@ -1155,18 +1190,11 @@ pub(super) fn span_ext(scan: &mut Scan, cands: &[RawCand]) -> Vec<RawCand> {
             {
                 p += 1;
             }
-            // backtrack: find PRIVATE KEY within the caps run
             let mut found = None;
             let mut q = bend;
             while q <= p {
                 if let Some(e) = scan.eq_ci(q, "private key") {
-                    if scan
-                        .slice(bend, q)
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c == ' ')
-                    {
-                        found = Some(e);
-                    }
+                    found = Some(e);
                 }
                 q += 1;
             }
@@ -1194,6 +1222,15 @@ pub(super) fn span_ext(scan: &mut Scan, cands: &[RawCand]) -> Vec<RawCand> {
                 pos = end;
                 continue;
             }
+            // No key in this caps run. A later BEGIN starting
+            // before p - 5 ends its "begin " inside the same
+            // run, so its key search is a subset of the one
+            // just done and cannot succeed either; only a
+            // BEGIN straddling the run end (starting at or
+            // after p - 5, mixed case) can. Jump there instead
+            // of re-scanning the run per BEGIN (quadratic).
+            pos = (pos + 1).max(p.saturating_sub(5));
+            continue;
         }
         pos += 1;
     }
@@ -1205,7 +1242,14 @@ pub(super) fn span_ext(scan: &mut Scan, cands: &[RawCand]) -> Vec<RawCand> {
     {
         b64_blocks(scan, &mut out);
     }
-    // extend password-context candidates truncated at a symbol
+    // Extend password-context candidates truncated at a
+    // symbol. Each candidate costs a linear search of the
+    // window, so the pass is capped (the composed caller
+    // passes at most 64 base + 24 extra candidates) and
+    // deadline-checked per candidate; either bound dropping
+    // candidates is honest.
+    const MAX_EXTENSION_CANDS: usize = 128;
+    let mut extended = 0usize;
     for (cand, before, after, prio, _src) in cands {
         let bl = before.to_lowercase();
         if !["password", "passwd", "pwd", "passcode", "passphrase"]
@@ -1214,6 +1258,11 @@ pub(super) fn span_ext(scan: &mut Scan, cands: &[RawCand]) -> Vec<RawCand> {
         {
             continue;
         }
+        if extended >= MAX_EXTENSION_CANDS || scan.deadline.is_some_and(|d| Instant::now() >= d) {
+            scan.incomplete = true;
+            break;
+        }
+        extended += 1;
         let cand_chars: Vec<char> = cand.chars().collect();
         let Some(i) = find_subslice(&scan.chars, &cand_chars) else {
             continue;
@@ -1240,15 +1289,41 @@ pub(super) fn span_ext(scan: &mut Scan, cands: &[RawCand]) -> Vec<RawCand> {
             }
         }
     }
-    out.truncate(8);
+    truncate_honest(scan, &mut out, 8);
     out
 }
 
+/// First occurrence of `needle` in `hay`, Knuth-Morris-Pratt:
+/// O(hay + needle) even for near-miss needles over a repetitive
+/// window, where a windows search is quadratic per candidate.
 fn find_subslice(hay: &[char], needle: &[char]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
     }
-    hay.windows(needle.len()).position(|w| w == needle)
+    let mut lps = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    for i in 1..needle.len() {
+        while len > 0 && needle[i] != needle[len] {
+            len = lps[len - 1];
+        }
+        if needle[i] == needle[len] {
+            len += 1;
+        }
+        lps[i] = len;
+    }
+    let mut j = 0usize;
+    for (i, &c) in hay.iter().enumerate() {
+        while j > 0 && c != needle[j] {
+            j = lps[j - 1];
+        }
+        if c == needle[j] {
+            j += 1;
+            if j == needle.len() {
+                return Some(i + 1 - needle.len());
+            }
+        }
+    }
+    None
 }
 
 fn b64_blocks(scan: &mut Scan, out: &mut Vec<RawCand>) {
@@ -1389,4 +1464,237 @@ pub(super) fn ctx_scope(cands: Vec<RawCand>) -> Vec<RawCand> {
             (cand, before, after, prio, src)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pem_repeated_begin_in_caps_run_is_bounded() {
+        // Every "BEGIN " sits inside one caps/space run filling
+        // the whole 32_768-char scan window. Re-scanning the run
+        // per BEGIN is quadratic in the window (seconds in a
+        // debug build, no deadline set by default); the scan
+        // must be linear in the window instead.
+        let text = "BEGIN ".repeat(5_461);
+        let mut scan = Scan::new(&text, None);
+        let start = Instant::now();
+        let out = span_ext(&mut scan, &[]);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "pem caps run must be bounded, took {:?}",
+            start.elapsed()
+        );
+        assert!(out.is_empty(), "no PRIVATE KEY, no candidate: {out:?}");
+        assert!(!scan.incomplete, "linear scan completes the window");
+    }
+
+    #[test]
+    fn pem_long_caps_run_still_exact() {
+        // Linearising the scan must not cap the header middle:
+        // a long caps run still yields the whole header, and the
+        // greedy middle still picks the LAST private key.
+        let text = format!("-----BEGIN {}PRIVATE KEY-----", "A ".repeat(2_000));
+        let mut scan = Scan::new(&text, None);
+        let start = Instant::now();
+        let out = span_ext(&mut scan, &[]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].0, text);
+        let text = "-----BEGIN RSA PRIVATE KEY PRIVATE KEY-----";
+        let mut scan = Scan::new(text, None);
+        let out = span_ext(&mut scan, &[]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].0, text, "greedy middle takes last PRIVATE KEY");
+        // Mixed-case key after a caps middle still matches.
+        let text = "BEGIN RSA private key";
+        let mut scan = Scan::new(text, None);
+        let out = span_ext(&mut scan, &[]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].0, text);
+        // A BEGIN straddling the end of a failed caps run
+        // ("BEgin" starts inside the run, ends past it) must
+        // not be skipped by the linearising jump.
+        let text = "-----BEGIN ABEgin RSA PRIVATE KEY-----";
+        let mut scan = Scan::new(text, None);
+        let out = span_ext(&mut scan, &[]);
+        assert!(
+            out.iter().any(|c| c.0 == "BEgin RSA PRIVATE KEY-----"),
+            "straddling BEGIN: {out:?}"
+        );
+        // A failed caps run does not hide a later real header.
+        let text = "BEGIN ABC xyz -----BEGIN RSA PRIVATE KEY-----";
+        let mut scan = Scan::new(text, None);
+        let out = span_ext(&mut scan, &[]);
+        assert!(
+            out.iter().any(|c| c.0 == "-----BEGIN RSA PRIVATE KEY-----"),
+            "later header: {out:?}"
+        );
+    }
+
+    #[test]
+    fn cookie_overlong_name_is_capped_and_incomplete() {
+        // Repeated "cookie:" with the '=' at the very end: the
+        // name scan used to run to the end (allocating the lower
+        // -cased name) at every occurrence: quadratic.
+        let text = format!("{}=Value12345", "cookie:".repeat(4_000));
+        let mut scan = Scan::new(&text, None);
+        let start = Instant::now();
+        let _ = labels(&mut scan);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cookie name scan must be bounded, took {:?}",
+            start.elapsed()
+        );
+        assert!(scan.incomplete, "over-cap cookie name must be honest");
+        // Normal session cookie still proposed, complete.
+        let mut scan = Scan::new("Cookie: sessionid=sessvalue12345; Path=/", None);
+        let out = labels(&mut scan);
+        assert!(
+            out.iter().any(|c| c.0 == "sessvalue12345"),
+            "session cookie: {out:?}"
+        );
+        assert!(!scan.incomplete);
+        // Name exactly at the cap still proposed, complete;
+        // one char over is dropped and honest.
+        let text = format!("Cookie: {}session=Value12345", "a".repeat(121));
+        let mut scan = Scan::new(&text, None);
+        let out = labels(&mut scan);
+        assert!(
+            out.iter().any(|c| c.0 == "Value12345"),
+            "at-cap cookie name: {out:?}"
+        );
+        assert!(!scan.incomplete, "at-cap name is complete");
+        let text = format!("Cookie: {}session=Value12345", "a".repeat(122));
+        let mut scan = Scan::new(&text, None);
+        let out = labels(&mut scan);
+        assert!(
+            !out.iter().any(|c| c.0 == "Value12345"),
+            "over-cap cookie name dropped: {out:?}"
+        );
+        assert!(scan.incomplete, "over-cap name must be honest");
+    }
+
+    #[test]
+    fn truncate_caps_mark_incomplete() {
+        // Candidates dropped at the per-extractor cap are a
+        // partial result; incomplete must say so.
+        let mut text = String::new();
+        for i in 0..20 {
+            text.push_str(&format!("password is Value{i:05}x "));
+        }
+        let mut scan = Scan::new(&text, None);
+        let out = prose_pw(&mut scan);
+        assert_eq!(out.len(), 8);
+        assert!(scan.incomplete, "prose_pw truncate must be honest");
+
+        let mut text = String::new();
+        for i in 0..20 {
+            text.push_str(&format!("api_key: Value{i:05}x "));
+        }
+        let mut scan = Scan::new(&text, None);
+        let out = labels(&mut scan);
+        assert_eq!(out.len(), 16);
+        assert!(scan.incomplete, "labels truncate must be honest");
+
+        let text = "-----BEGIN RSA PRIVATE KEY----- ".repeat(20);
+        let mut scan = Scan::new(&text, None);
+        let out = span_ext(&mut scan, &[]);
+        assert_eq!(out.len(), 8);
+        assert!(scan.incomplete, "span_ext truncate must be honest");
+
+        // Exactly at the cap drops nothing: complete.
+        let text = "-----BEGIN RSA PRIVATE KEY----- ".repeat(8);
+        let mut scan = Scan::new(&text, None);
+        let out = span_ext(&mut scan, &[]);
+        assert_eq!(out.len(), 8);
+        assert!(!scan.incomplete, "at-cap is complete");
+    }
+
+    #[test]
+    fn backup_code_match_cap_is_honest() {
+        // Only the first 4 backup-code lists are collected; a
+        // 5th list in the window is a partial result.
+        let text = "backup codes: Abcd1234; ".repeat(5);
+        let mut scan = Scan::new(&text, None);
+        let _ = labels(&mut scan);
+        assert!(scan.incomplete, "5th backup list must be honest");
+        let text = "backup codes: Abcd1234; ".repeat(4);
+        let mut scan = Scan::new(&text, None);
+        let _ = labels(&mut scan);
+        assert!(!scan.incomplete, "4 lists fit the cap exactly");
+    }
+
+    #[test]
+    fn span_ext_extension_first_occurrence_preserved() {
+        let text = "password is Alpha12345!Tail999 and Alpha12345!Other777";
+        let mut scan = Scan::new(text, None);
+        let cands = vec![(
+            "Alpha12345".to_string(),
+            "password is ".to_string(),
+            String::new(),
+            0,
+            "prose-pw",
+        )];
+        let out = span_ext(&mut scan, &cands);
+        assert!(
+            out.iter().any(|c| c.0 == "Alpha12345!Tail999"),
+            "extension: {out:?}"
+        );
+    }
+
+    #[test]
+    fn span_ext_extension_search_is_bounded() {
+        // Near-miss needles ("a"*k + "b") over an all-"a"
+        // window: a naive windows search compares ~k chars at
+        // every position per candidate (quadratic per
+        // candidate); the search must be linear per candidate.
+        let text = "a".repeat(32_768);
+        let cands: Vec<RawCand> = (64..128)
+            .map(|k| {
+                (
+                    format!("{}b", "a".repeat(k)),
+                    "password is ".to_string(),
+                    String::new(),
+                    0,
+                    "prose-pw",
+                )
+            })
+            .collect();
+        let mut scan = Scan::new(&text, None);
+        let start = Instant::now();
+        let out = span_ext(&mut scan, &cands);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "extension search must be bounded, took {:?}",
+            start.elapsed()
+        );
+        assert!(out.is_empty(), "needles absent: {out:?}");
+        assert!(!scan.incomplete);
+    }
+
+    #[test]
+    fn span_ext_extension_candidate_cap_is_honest() {
+        // More password-context candidates than the extension
+        // pass will process: the rest are a partial result.
+        // (The composed caller passes at most 64 base + 24
+        // extra candidates, so this never fires in practice.)
+        let cands: Vec<RawCand> = (0..129)
+            .map(|i| {
+                (
+                    format!("Value{i:05}x"),
+                    "password is ".to_string(),
+                    String::new(),
+                    0,
+                    "prose-pw",
+                )
+            })
+            .collect();
+        let mut scan = Scan::new("plain prose here", None);
+        let out = span_ext(&mut scan, &cands);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(scan.incomplete, "extension cap must be honest");
+    }
 }
