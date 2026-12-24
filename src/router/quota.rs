@@ -998,6 +998,11 @@ impl PersistedWindow {
 // Tracker
 // ---------------------------------------------------------------------------
 
+/// Lock order wherever several of these are held at once:
+/// `limits` -> `provider_cutoffs` -> `state` -> `persist`.
+/// Admission holds the first three across verdict + charge so a
+/// limits/cutoff install cannot return while a queued admission
+/// still acts on the previous configuration.
 struct TrackerInner {
     limits: RwLock<QuotaLimits>,
     /// Serializes limits read-modify-write cycles (pool CRUD, limits
@@ -1146,13 +1151,21 @@ impl QuotaTracker {
 
     pub fn reload(&self, data_dir: &Path) {
         let fresh = Self::load(data_dir);
-        *self.inner.limits.write().unwrap_or_else(|e| e.into_inner()) = fresh
+        let fresh_limits = fresh
             .inner
             .limits
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        *self.lock_state() = std::mem::take(&mut *fresh.lock_state());
+        let fresh_state = std::mem::take(&mut *fresh.lock_state());
+        // Hold the limits write guard across the counter/persist
+        // swap: admission takes `limits` first, so it either runs
+        // entirely on the old limits+counters or waits and runs
+        // entirely on the restored pair — never new limits judged
+        // against stale counters with its charge then wiped.
+        let mut limits = self.inner.limits.write().unwrap_or_else(|e| e.into_inner());
+        *limits = fresh_limits;
+        *self.lock_state() = fresh_state;
         let mut persist = self.inner.persist.lock().unwrap_or_else(|e| e.into_inner());
         persist.path = Some(data_dir.join(USAGE_FILE_NAME));
         persist.dirty = false;
@@ -1312,6 +1325,13 @@ impl QuotaTracker {
     /// one mechanism — no second margin. Per the per-window policy a
     /// minute window paces smoothly; hour-and-longer windows are
     /// untouched here and squeeze to their own limits/429s.
+    ///
+    /// Install is immediate: admission holds a cutoffs read guard
+    /// from budget-set resolution through verdict + charge, so this
+    /// write either lands before an admission reads its sets (the
+    /// admission judges under the new cap) or waits until every
+    /// already-queued admission has drained. Once this returns, no
+    /// admission can still charge under the previous map.
     pub fn set_provider_cutoffs(&self, cutoffs: HashMap<String, u64>) {
         *self
             .inner
@@ -1336,8 +1356,21 @@ impl QuotaTracker {
     /// admission enforces.
     pub fn effective_limit_set(&self, provider: &str, account_key: &str) -> Option<LimitSet> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
+        let cutoffs = self.lock_cutoffs();
+        Self::effective_set(&limits, &cutoffs, provider, account_key)
+    }
+
+    /// [`Self::effective_limit_set`] from already-held guards, for
+    /// callers that must keep limits+cutoffs pinned across a later
+    /// `state` acquisition (admission, `used`).
+    fn effective_set(
+        limits: &QuotaLimits,
+        cutoffs: &HashMap<String, u64>,
+        provider: &str,
+        account_key: &str,
+    ) -> Option<LimitSet> {
         let mut set = limits.resolve(provider, account_key).cloned();
-        if let Some(cap) = self.provider_cutoff(provider) {
+        if let Some(cap) = cutoffs.get(provider).copied() {
             let set = set.get_or_insert_with(LimitSet::default);
             set.rpm = Some(set.rpm.map_or(cap, |rpm| rpm.min(cap)));
         }
@@ -1357,9 +1390,16 @@ impl QuotaTracker {
     /// containing it. An empty account override disables only its own
     /// set — a pool is a shared ceiling its members cannot override
     /// away; remove the member or disable the pool instead.
+    ///
+    /// Callers pass the cutoffs map under a read guard they keep
+    /// holding through verdict + charge (see
+    /// [`Self::set_provider_cutoffs`]); reading the cutoff through a
+    /// momentary guard here would let an install return while this
+    /// admission is still queued on `state` with the old cap.
     fn budget_sets(
         &self,
         limits: &QuotaLimits,
+        cutoffs: &HashMap<String, u64>,
         provider: &str,
         account_key: &str,
     ) -> Vec<(String, Vec<Limiter>)> {
@@ -1367,11 +1407,7 @@ impl QuotaTracker {
         // The operator cutoff folds into the account's own set (never a
         // separate set: pruning to a lone rpm limiter would wipe the
         // account's other counters).
-        let mut own = limits.resolve(provider, account_key).cloned();
-        if let Some(cap) = self.provider_cutoff(provider) {
-            let set = own.get_or_insert_with(LimitSet::default);
-            set.rpm = Some(set.rpm.map_or(cap, |rpm| rpm.min(cap)));
-        }
+        let own = Self::effective_set(limits, cutoffs, provider, account_key);
         if let Some(set) = &own {
             let limiters = limiters_of(set);
             if !limiters.is_empty() {
@@ -1418,7 +1454,11 @@ impl QuotaTracker {
         reserve: TokenReserve,
     ) -> Verdict {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let sets = self.budget_sets(&limits, provider, account_key);
+        // Held through the verdict (lock order limits -> cutoffs
+        // -> state): a cutoff install cannot return while this
+        // check is queued on `state` judging under the old cap.
+        let cutoffs = self.lock_cutoffs();
+        let sets = self.budget_sets(&limits, &cutoffs, provider, account_key);
         if sets.is_empty() {
             return Verdict::Allowed;
         }
@@ -1472,7 +1512,10 @@ impl QuotaTracker {
         reserve: TokenReserve,
     ) -> Arc<Permit> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let sets = self.budget_sets(&limits, provider, account_key);
+        // Held through the charge (lock order limits -> cutoffs
+        // -> state), same linearization as try_acquire.
+        let cutoffs = self.lock_cutoffs();
+        let sets = self.budget_sets(&limits, &cutoffs, provider, account_key);
         if sets.is_empty() {
             return Permit::untracked(self.clone());
         }
@@ -1497,8 +1540,12 @@ impl QuotaTracker {
     /// returns the refusal instead of a permit. Account and pool sets are
     /// decided and charged together: a pool refusal charges nothing.
     ///
-    /// Lock order is unchanged (`limits` read, then `state`), and no guard
-    /// escapes: the returned [`Permit`] owns a tracker clone, not a lock.
+    /// Lock order is `limits` read -> `provider_cutoffs` read ->
+    /// `state`, all held through verdict + charge so a limits or
+    /// cutoff install linearizes against queued admissions instead
+    /// of returning while they still act on the old configuration.
+    /// No guard escapes: the returned [`Permit`] owns a tracker
+    /// clone, not a lock.
     pub fn try_acquire(
         &self,
         provider: &str,
@@ -1547,7 +1594,12 @@ impl QuotaTracker {
         reserve: TokenReserve,
     ) -> Result<Arc<Permit>, Verdict> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let sets = self.budget_sets(&limits, provider, account_key);
+        // Held through verdict + charge: see the lock-order note
+        // on try_acquire. Dropping this guard after budget_sets
+        // would let set_provider_cutoffs return while this
+        // admission is queued on `state` under the old cap.
+        let cutoffs = self.lock_cutoffs();
+        let sets = self.budget_sets(&limits, &cutoffs, provider, account_key);
         if sets.is_empty() {
             return Ok(Permit::untracked(self.clone()));
         }
@@ -1793,7 +1845,13 @@ impl QuotaTracker {
         limit_name: &'static str,
         now_ms: u64,
     ) -> Option<u64> {
-        let set = self.effective_limit_set(provider, account_key)?;
+        // Guards held through `state`: this reader prunes counters
+        // to the snapshot's limiters, so a cutoff/limits install
+        // landing between snapshot and state lock could have its
+        // fresh counter pruned away by the stale snapshot.
+        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
+        let cutoffs = self.lock_cutoffs();
+        let set = Self::effective_set(&limits, &cutoffs, provider, account_key)?;
         let limiters = limiters_of(&set);
         let limiter = limiters.iter().find(|l| l.name == limit_name)?;
         let mut state = self.lock_state();
@@ -1806,6 +1864,13 @@ impl QuotaTracker {
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, HashMap<String, AccountState>> {
         self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_cutoffs(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, u64>> {
+        self.inner
+            .provider_cutoffs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -4068,6 +4133,143 @@ mod tests {
             Some(1)
         );
     }
+    /// A cutoff install must linearize against admissions already
+    /// queued on the state lock: either the queued verdict/charge
+    /// completes first (and the install waits), or the install
+    /// completes first and the queued call must then judge/charge
+    /// under the new cap. The forbidden outcome is the install
+    /// returning while a queued call still acts on the old cap —
+    /// the operator was told the cutoff is live, yet admission
+    /// charges over it. Holding `state` queues the admission
+    /// deterministically between reading its budget sets and
+    /// taking the state lock.
+    #[test]
+    fn cutoff_install_linearizes_against_queued_admission_and_check() {
+        for check_only in [false, true] {
+            let tracker = tracker_for(LimitSet {
+                rpm: Some(100),
+                ..Default::default()
+            });
+            let now = ts(2026, 12, 19, 12, 0, 0);
+            // One request already spent: a cutoff of 1 leaves no room.
+            tracker
+                .try_acquire(P, "conn-a", now)
+                .unwrap()
+                .release_at(now, 0, 0);
+            let state_guard = tracker.lock_state();
+            let queued = {
+                let tracker = tracker.clone();
+                std::thread::spawn(move || {
+                    if check_only {
+                        tracker.check(P, "conn-a", now) == Verdict::Allowed
+                    } else {
+                        tracker.try_acquire(P, "conn-a", now).is_ok()
+                    }
+                })
+            };
+            // Wait until the queued call holds the limits read guard
+            // (it is inside check/try_acquire), then let its trivial
+            // budget-set read finish so it is parked on `state`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tracker.inner.limits.try_write().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "queued call never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let setter = {
+                let tracker = tracker.clone();
+                std::thread::spawn(move || {
+                    tracker.set_provider_cutoffs(HashMap::from([(P.to_string(), 1)]));
+                    let _ = done_tx.send(());
+                })
+            };
+            let installed_before_release = done_rx
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_ok();
+            drop(state_guard);
+            let admitted = queued.join().unwrap();
+            if !installed_before_release {
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("cutoff install completes once admission drains");
+            }
+            setter.join().unwrap();
+            assert!(
+                !installed_before_release || !admitted,
+                "check_only={check_only}: cutoff install returned before the \
+                 queued call drained, yet it still acted on the old cap"
+            );
+            // Either linearization leaves the cutoff in force now.
+            assert!(matches!(
+                tracker.check(P, "conn-a", now),
+                Verdict::Exhausted { limit: "rpm", .. }
+            ));
+            let expected_used = if admitted && !check_only { 2 } else { 1 };
+            assert_eq!(tracker.used(P, "conn-a", "rpm", now), Some(expected_used));
+        }
+    }
+
+    /// Reload swaps limits and counters as one step for admission:
+    /// while the state lock is held by someone else, the new limits
+    /// must not become visible over the old counters (an admission
+    /// in that window would judge new limits against stale usage,
+    /// then have its charge wiped by the counter swap).
+    #[test]
+    fn reload_swaps_limits_and_counters_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut restored = QuotaLimits::default();
+        restored.provider_defaults.insert(
+            P.to_string(),
+            LimitSet {
+                rpm: Some(1),
+                ..Default::default()
+            },
+        );
+        restored.save(dir.path()).unwrap();
+        let tracker = tracker_for(LimitSet {
+            rpm: Some(100),
+            ..Default::default()
+        });
+        let now = ts(2026, 12, 19, 12, 0, 0);
+        tracker
+            .try_acquire(P, "conn-a", now)
+            .unwrap()
+            .release_at(now, 0, 0);
+        let state_guard = tracker.lock_state();
+        let reloader = {
+            let tracker = tracker.clone();
+            let data_dir = dir.path().to_path_buf();
+            std::thread::spawn(move || tracker.reload(&data_dir))
+        };
+        // Poll for the forbidden observation: new limits readable
+        // while the old counters are still installed (state held).
+        // The fixed reload holds the limits write guard across the
+        // counter swap, so reads block (try_read errs) instead.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            if let Ok(limits) = tracker.inner.limits.try_read() {
+                assert_ne!(
+                    limits.provider_defaults[P].rpm,
+                    Some(1),
+                    "reload exposed new limits over old counters"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(state_guard);
+        reloader.join().unwrap();
+        assert_eq!(tracker.limits().provider_defaults[P].rpm, Some(1));
+        // Counters came with the limits: the pre-reload charge is
+        // gone, so exactly one request fits the restored cap.
+        assert_eq!(tracker.used(P, "conn-a", "rpm", now), Some(0));
+        assert!(tracker.try_acquire(P, "conn-a", now).is_ok());
+        assert!(tracker.try_acquire(P, "conn-a", now).is_err());
+    }
+
     #[test]
     fn one_bad_field_salvages_valid_limits_and_anchors_validate() {
         let dir = tempfile::tempdir().unwrap();
