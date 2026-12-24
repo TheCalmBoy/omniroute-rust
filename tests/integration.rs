@@ -3547,7 +3547,7 @@ async fn expired_api_keys_are_refused_everywhere() {
         .send().await.unwrap();
     assert_eq!(r.status(), 400, "a string expiry must not silently clear");
     assert_eq!(
-        state.api_keys.by_key(&born_key).unwrap().expires_at_ms,
+        state.api_keys.by_id(&born_id).unwrap().expires_at_ms,
         Some(past_ms as u128),
         "the refused PATCH left the expiry in place"
     );

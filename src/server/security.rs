@@ -3097,12 +3097,7 @@ impl ApiKeyStore {
     }
 
     pub fn matches_enabled(&self, key: &str) -> bool {
-        let now = now_ms();
-        self.keys
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|x| x.is_active_at(now) && crate::constant_time_eq(&x.key, key))
+        self.by_key(key).is_some()
     }
 
     /// Does this key admit a request for `model` (a bare id or
@@ -3312,12 +3307,18 @@ impl ApiKeyStore {
         })
     }
 
+    /// Resolve a presented credential to its entry. Active only:
+    /// expired, disabled and placeholder entries resolve nowhere,
+    /// so no caller can admit/scope/attribute from a dead key by
+    /// forgetting an `is_active_at` re-check. Raw rows stay
+    /// reachable via `by_id`/`list` for management/diagnostics.
     pub fn by_key(&self, key: &str) -> Option<ApiKeyEntry> {
+        let now = now_ms();
         self.keys
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|x| crate::constant_time_eq(&x.key, key))
+            .find(|x| x.is_active_at(now) && crate::constant_time_eq(&x.key, key))
             .cloned()
     }
 }
@@ -4513,6 +4514,55 @@ mod auth_tests {
         assert_eq!(zeroed.expires_at_ms, None);
     }
 
+    #[test]
+    fn by_key_resolves_only_active_keys_and_agrees_with_matches_enabled() {
+        // `by_key` is the credential-resolution choke point: callers
+        // scope, attribute and admit from the entry it returns, so an
+        // expired/disabled/placeholder entry resolving there is a
+        // bypass waiting for the first caller that forgets to
+        // re-check `is_active_at` (secret-redaction owner identity
+        // already did). It must agree with `matches_enabled` on
+        // every shape.
+        let dir = tempdir().unwrap();
+        let past = now_ms() - 1_000;
+        let future = now_ms() + 60_000;
+        std::fs::write(
+            dir.path().join("api-keys.json"),
+            format!(
+                r#"[
+                  {{"id":"expired","name":"e","key":"sk-expired","role":"admin","enabled":true,"expires_at_ms":{past}}},
+                  {{"id":"disabled","name":"d","key":"sk-disabled","role":"admin","enabled":false}},
+                  {{"id":"placeholder","name":"p","key":"sk****","role":"admin","enabled":true}},
+                  {{"id":"bullet","name":"b","key":"sk••","role":"admin","enabled":true}},
+                  {{"id":"dupe-expired","name":"x","key":"sk-dupe","role":"admin","enabled":true,"expires_at_ms":{past}}},
+                  {{"id":"dupe-live","name":"y","key":"sk-dupe","role":"default","enabled":true}},
+                  {{"id":"future","name":"f","key":"sk-future","role":"default","enabled":true,"expires_at_ms":{future}}},
+                  {{"id":"never","name":"n","key":"sk-never","role":"default","enabled":true}}
+                ]"#
+            ),
+        )
+        .unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        for inactive in ["sk-expired", "sk-disabled", "sk****", "sk••", "sk-dupe"] {
+            assert!(
+                store.by_key(inactive).is_none(),
+                "inactive key {inactive} must not resolve"
+            );
+            assert!(
+                !store.matches_enabled(inactive),
+                "inactive key {inactive} must not match"
+            );
+        }
+        for active in ["sk-future", "sk-never"] {
+            assert!(store.by_key(active).is_some(), "active key {active} resolves");
+            assert!(store.matches_enabled(active), "active key {active} matches");
+        }
+        assert!(store.by_key("sk-absent").is_none());
+        assert!(!store.matches_enabled("sk-absent"));
+        // Raw rows stay reachable by id for management/diagnostics.
+        assert!(store.by_id("expired").is_some());
+        assert!(store.by_id("disabled").is_some());
+    }
 
     #[test]
     fn concurrent_creates_and_touches_lose_no_keys() {
