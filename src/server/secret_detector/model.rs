@@ -1234,13 +1234,8 @@ mod tests {
             }
         );
         let mut sc = Scratch::default();
-        let p = pair_prob(
-            "sk_live_EXAMPLEONLYNOTREAL",
-            "api_key = ",
-            "",
-            &mut sc,
-        )
-        .expect("finite pair prob");
+        let p = pair_prob("sk_live_EXAMPLEONLYNOTREAL", "api_key = ", "", &mut sc)
+            .expect("finite pair prob");
         assert!((0.0..=1.0).contains(&p), "p={p}");
     }
 
