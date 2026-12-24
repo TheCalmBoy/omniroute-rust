@@ -2612,10 +2612,9 @@ fn same_proxy_identity(a: &str, b: &str) -> bool {
 /// must not spend: designated rows' direct pins and the dial of
 /// every record serving a designated row (account pin, provider
 /// assignment, global chain), plus the operator's settings egress
-/// fallback, enabled pool roster entries, and configured
-/// free-lane pool exits — those last three unconditionally, since
-/// their credentials are the operator's whether or not a
-/// designated row currently exists.
+/// fallback and configured free-lane pool exits — those last two
+/// unconditionally, since their credentials are the operator's
+/// whether or not a designated row currently exists.
 fn protected_proxy_identities(state: &Arc<crate::state::AppState>) -> Vec<String> {
     let conns = state.provider_connections.all_unmasked();
     let designated: Vec<_> = conns.iter().filter(|conn| conn.free_lane_account).collect();
@@ -2647,14 +2646,6 @@ fn protected_proxy_identities(state: &Arc<crate::state::AppState>) -> Vec<String
     if let Some(egress) = state.settings().effective_egress_proxy_url() {
         identities.push(egress.to_string());
     }
-    if let Ok(pool) = state.proxy_pool.read() {
-        identities.extend(
-            pool.entries()
-                .iter()
-                .filter(|entry| entry.enabled)
-                .map(|entry| entry.url.clone()),
-        );
-    }
     identities.extend(state.config.opencode_free_proxy_pool.iter().cloned());
     identities.retain(|identity| !identity.trim().is_empty());
     identities
@@ -2673,8 +2664,8 @@ fn proxy_dial_is_protected(state: &Arc<crate::state::AppState>, dial: &str) -> b
 /// Whether testing this proxy dials an egress identity serving a
 /// designated free-lane account: the record itself (account pin,
 /// provider assignment, global chain), a designated row's direct
-/// `proxy_url` pin, the settings egress fallback, an enabled pool
-/// roster entry, or a configured free-lane pool exit spelling the
+/// `proxy_url` pin, the settings egress fallback, or a configured
+/// free-lane pool exit spelling the
 /// same normalized dial as this record — or the chain hop the
 /// probe composes underneath it, judged the same way. Testing
 /// dials stored proxy credentials to a caller-chosen URL and

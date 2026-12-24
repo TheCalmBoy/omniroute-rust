@@ -1864,9 +1864,9 @@ pub(crate) fn internal_opted_in(state: &AppState, conn: &ProviderConnection) -> 
 /// Whether the egress this connection's traffic would leave through
 /// dials an internal endpoint: account pin, provider assignment, or
 /// global chain (either hop, tunnel or relay), else the settings
-/// egress fallback, else a pool-roster entry rotation could pick.
-/// An unresolvable plan fails closed (internal): a dangling pin
-/// must not read as public. Mirrors `exit_for_egress` precedence.
+/// egress fallback. An unresolvable plan fails closed (internal): a
+/// dangling pin must not read as public. Mirrors `exit_for_egress`
+/// precedence.
 pub(crate) fn egress_is_internal(
     state: &AppState,
     provider: &str,
@@ -1882,7 +1882,7 @@ pub(crate) fn egress_is_internal(
     ) {
         Ok(plan) if !plan.is_direct() => plan.dial_urls().into_iter().any(internal),
         Ok(_) => {
-            if required_proxy_url.is_none()
+            required_proxy_url.is_none()
                 && state.proxies.proxies_enabled()
                 && state.settings_group_live("proxy_defaults")
                 && state
@@ -1891,18 +1891,6 @@ pub(crate) fn egress_is_internal(
                     .egress_proxy_url
                     .as_deref()
                     .is_some_and(internal)
-            {
-                return true;
-            }
-            state
-                .proxy_pool
-                .read()
-                .map(|pool| {
-                    pool.entries()
-                        .iter()
-                        .any(|e| e.enabled && internal(&e.url))
-                })
-                .unwrap_or(true)
         }
         Err(_) => true,
     }

@@ -2,23 +2,21 @@
 //!
 //! Two layers live here. The descriptive one parses, classifies and masks
 //! proxy URLs, and nothing in it dials a socket. The pool layer ([`ProxyPool`])
-//! turns a *set* of proxy entries plus a per-scope rotation strategy into a
-//! concrete exit for one request (parity with upstream OmniRoute's
-//! `proxy_registry` / `proxy_assignments` / `proxy_scope_rotation` tables).
+//! holds adopted account pins and their cached clients; the dashboard proxy
+//! store, Distribute and provider/account assignment live elsewhere and
+//! compose into an `EgressPlan`.
 //!
 //! The vocabulary is:
 //! * [`Egress`] — the resolved exit for one connection (`direct`, `http_connect`,
 //!   `socks5`, `socks5h`).
-//! * [`ProxyPool`] — the pool: entries, health, per-(provider, connection)
-//!   rotation cursors and the five strategies.
-//! * [`RotationStrategy`] — `round-robin | random | sticky | latency | session`.
+//! * [`ProxyPool`] — adopted pins, their health, and one cached client per pin.
 //! * [`validate_proxy_url`] — accept/reject a proxy URL before it is stored.
 //! * [`mask_proxy_url`] / [`mask_egress_label`] — display forms that never leak
 //!   the userinfo, since a proxy URL carries `user:pass`.
 //!
 //! Fail-closed rule (upstream `opencodeRequiredProxy.ts`): a connection that
-//! declares a required proxy, or is pinned to a pool, never falls back to a
-//! direct dial from the real IP. See [`ProxyPool::resolve`].
+//! declares a required proxy never falls back to a direct dial from the real
+//! IP. See [`ProxyPool::resolve`].
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -271,66 +269,8 @@ pub const EGRESS_ERROR_CODE: &str = "free_lane_egress";
 /// `opencodeRequiredProxy.ts` → `{code:'proxy_unavailable'}`).
 pub const PROXY_UNAVAILABLE_CODE: &str = "proxy_unavailable";
 
-/// Default sticky window, matching upstream `proxy_scope_rotation`
-/// (`stickyWindowMinutes ?? 30`): long enough to keep provider prompt-cache
-/// hits across one working session, short enough to spread load within an hour.
-pub const DEFAULT_STICKY_WINDOW_MINUTES: u64 = 30;
-
-/// How many consecutive errors mark an entry [`Health::Failing`], and how long
-/// that verdict is trusted before the entry is probed again.
+/// How many consecutive errors mark an entry [`Health::Failing`].
 pub const FAILING_AFTER_ERRORS: u32 = 3;
-pub const FAILING_COOLDOWN_MS: u64 = 60_000;
-
-/// Rotation strategy for a scope's pool (parity: `ProxyRotationStrategy`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RotationStrategy {
-    /// Monotonic persisted cursor; never random. The default.
-    RoundRobin,
-    /// Uniform pick over the healthy members.
-    Random,
-    /// Hold one member for a window (default 30 min) to preserve prompt-cache
-    /// hits, then advance.
-    Sticky,
-    /// Lowest rolling-average latency among healthy members.
-    Latency,
-    /// Pin one conversation (correlation id) to one member via rendezvous hash.
-    Session,
-}
-
-impl Default for RotationStrategy {
-    fn default() -> Self {
-        Self::RoundRobin
-    }
-}
-
-impl RotationStrategy {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "round-robin" | "round_robin" | "roundrobin" | "rr" => Some(Self::RoundRobin),
-            "random" => Some(Self::Random),
-            "sticky" => Some(Self::Sticky),
-            "latency" => Some(Self::Latency),
-            "session" => Some(Self::Session),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RoundRobin => "round-robin",
-            Self::Random => "random",
-            Self::Sticky => "sticky",
-            Self::Latency => "latency",
-            Self::Session => "session",
-        }
-    }
-}
-
-impl std::fmt::Display for RotationStrategy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Proxy endpoint kind. `CfWorker` is *not* a CONNECT tunnel: it is an HTTP
 /// relay that receives the real target in a header, so it takes a separate
@@ -366,8 +306,7 @@ pub enum Health {
     Unknown,
     /// Last dispatch succeeded.
     Ok,
-    /// `FAILING_AFTER_ERRORS` consecutive failures; skipped while a healthy
-    /// sibling exists, retried once its cooldown lapses.
+    /// `FAILING_AFTER_ERRORS` consecutive failures.
     Failing { count: u32 },
 }
 
@@ -377,11 +316,10 @@ impl Health {
     }
 }
 
-/// One member of the pool (parity: a `proxy_registry` row).
+/// One adopted pin entry.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProxyEntry {
-    /// Stable id (`proxy-…`). Survives pool reordering, so the `session`
-    /// strategy never remaps a conversation after an operator reorders.
+    /// Stable id, derived without embedding the URL or its credentials.
     pub id: String,
     pub kind: ProxyKind,
     /// Tunnel URL for `Http`/`Socks5` (`http://user:pass@host:port`,
@@ -434,17 +372,6 @@ impl ProxyEntry {
         )
     }
 
-    /// True when this entry may be tried now: enabled, and either not failing
-    /// or past its failing cooldown.
-    fn eligible(&self, now_ms: u64) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        match self.health {
-            Health::Unknown | Health::Ok => true,
-            Health::Failing { .. } => now_ms.saturating_sub(self.last_used_ms) >= FAILING_COOLDOWN_MS,
-        }
-    }
 }
 
 /// A resolved exit for one dispatch, produced by [`ProxyPool::resolve`].
@@ -467,33 +394,7 @@ impl ResolvedEgress {
     }
 }
 
-/// Per-scope rotation state (parity: one `proxy_scope_rotation` row).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopeRotation {
-    pub strategy: RotationStrategy,
-    /// Monotonic cursor. Only ever incremented; never random.
-    pub cursor: u64,
-    pub sticky_window_minutes: u64,
-    /// Epoch ms the sticky hold started. Meaningful only when `sticky_armed`
-    /// is true — `0` is a real timestamp, so it cannot double as "not held".
-    pub sticky_since_ms: u64,
-    /// True once a sticky hold has been started for this scope.
-    pub sticky_armed: bool,
-}
-
-impl Default for ScopeRotation {
-    fn default() -> Self {
-        Self {
-            strategy: RotationStrategy::default(),
-            cursor: 0,
-            sticky_window_minutes: DEFAULT_STICKY_WINDOW_MINUTES,
-            sticky_since_ms: 0,
-            sticky_armed: false,
-        }
-    }
-}
-
-/// The pool: entries plus per-scope rotation state and per-entry clients.
+/// The pool: adopted account pins plus per-pin clients.
 ///
 /// `clients` is the "one reqwest `Client` per proxy entry" cache. reqwest has
 /// **no** per-request proxy: the proxy is baked into the `Client` at build
@@ -505,17 +406,10 @@ const MAX_PINS: usize = 256;
 const MAX_CLIENTS: usize = 256;
 
 pub struct ProxyPool {
-    entries: Vec<ProxyEntry>,
-    /// Account pins adopted from `proxy_url`. Kept **separate** from the
-    /// roster: a pin belongs to one connection and must never become a
-    /// candidate for unrelated scopes through the general pool.
+    /// Account pins adopted from `proxy_url`: a pin belongs to one
+    /// connection and must never become a candidate for unrelated scopes.
     pins: Vec<ProxyEntry>,
     pin_seq: u64,
-    /// Entries registered for each `(provider, connection)` scope. An entry can
-    /// serve several scopes, so this is a scope -> ids map (the pool is a
-    /// per-scope view over the shared roster, not a partition of it).
-    membership: HashMap<String, Vec<String>>,
-    rotations: HashMap<String, ScopeRotation>,
     clients: HashMap<String, Client>,
     connect_timeout_ms: u64,
     request_timeout_ms: u64,
@@ -632,80 +526,27 @@ impl EgressThrottles {
 impl std::fmt::Debug for ProxyPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyPool")
-            .field("entries", &self.entries.len())
-            .field("rotations", &self.rotations.len())
+            .field("pins", &self.pins.len())
             .field("clients", &self.clients.len())
             .finish_non_exhaustive()
     }
 }
 
-/// Key for a scope's rotation row: `(provider, connection_id)`. An empty
-/// connection id means "the provider's ambient pool".
-fn scope_key(provider: &str, connection_id: &str) -> String {
-    format!("{provider}\u{0}{connection_id}")
-}
-
 impl ProxyPool {
     pub fn new(connect_timeout_ms: u64, request_timeout_ms: u64) -> Self {
         Self {
-            entries: Vec::new(),
             pins: Vec::new(),
             pin_seq: 0,
-            membership: HashMap::new(),
-            rotations: HashMap::new(),
             clients: HashMap::new(),
             connect_timeout_ms,
             request_timeout_ms,
         }
     }
 
-    /// Every entry/pin URL (secret-redaction seeding: userinfo in
+    /// Every pin URL (secret-redaction seeding: userinfo in
     /// these URLs is credential material).
     pub fn entry_urls(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .chain(self.pins.iter())
-            .map(|e| e.url.clone())
-            .collect()
-    }
-
-    /// Replace the pool roster (parity: `proxy_assignments` for a scope,
-    /// ordered by `position`). Rotation cursors are preserved so a roster
-    /// edit does not reset the deterministic sequence.
-    pub fn set_entries(&mut self, entries: Vec<ProxyEntry>) {
-        self.entries = entries;
-        // A whole-roster replacement is the "global pool" shape: every scope
-        // sees the same members, until a scope is given its own assignment.
-        self.membership.clear();
-        // Drop cached clients for entries that left the pool.
-        let live: std::collections::HashSet<&str> = self
-            .entries
-            .iter()
-            .chain(self.pins.iter())
-            .map(|e| e.id.as_str())
-            .collect();
-        self.clients.retain(|id, _| live.contains(id.as_str()));
-    }
-
-    /// Entries eligible for one scope, in position order.
-    ///
-    /// A scope with an explicit assignment uses it; otherwise it sees the whole
-    /// roster (the global-pool default). Returns `None` when the scope has
-    /// neither an assignment nor any roster — the signal for "ambient/direct".
-    fn members_of(&self, key: &str) -> Option<Vec<&ProxyEntry>> {
-        if let Some(ids) = self.membership.get(key) {
-            let members: Vec<&ProxyEntry> = self
-                .entries
-                .iter()
-                .filter(|e| ids.contains(&e.id))
-                .collect();
-            return Some(members);
-        }
-        if self.entries.is_empty() {
-            None
-        } else {
-            Some(self.entries.iter().collect())
-        }
+        self.pins.iter().map(|e| e.url.clone()).collect()
     }
 
     /// Adopt new connect/request timeouts (settings edit). Cached clients
@@ -721,34 +562,21 @@ impl ProxyPool {
     }
 
     pub fn clear_runtime(&mut self) {
-        self.entries.clear();
         self.pins.clear();
-        self.membership.clear();
-        self.rotations.clear();
         self.clients.clear();
     }
 
-    pub fn entries(&self) -> &[ProxyEntry] {
-        &self.entries
-    }
-
-    /// Number of cached per-entry clients (the "built lazily, never per
-    /// request" invariant, observable for tests and the status page).
+    /// Number of cached per-pin clients (the "built lazily, never per
+    /// request" invariant, observable for tests).
     pub fn client_count(&self) -> usize {
         self.clients.len()
     }
 
     pub fn entry(&self, id: &str) -> Option<&ProxyEntry> {
-        self.entries
-            .iter()
-            .chain(self.pins.iter())
-            .find(|e| e.id == id)
+        self.pins.iter().find(|e| e.id == id)
     }
 
     fn entry_mut(&mut self, id: &str) -> Option<&mut ProxyEntry> {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            return Some(entry);
-        }
         self.pins.iter_mut().find(|e| e.id == id)
     }
 
@@ -827,22 +655,6 @@ impl ProxyPool {
         Some(id)
     }
 
-    /// Set (or change) a scope's strategy, creating the row lazily.
-    pub fn set_strategy(&mut self, provider: &str, connection_id: &str, strategy: RotationStrategy) {
-        let row = self
-            .rotations
-            .entry(scope_key(provider, connection_id))
-            .or_default();
-        row.strategy = strategy;
-    }
-
-    pub fn strategy_for(&mut self, provider: &str, connection_id: &str) -> RotationStrategy {
-        self.rotations
-            .entry(scope_key(provider, connection_id))
-            .or_default()
-            .strategy
-    }
-
     /// The reqwest `Client` pinned to one proxy entry, built lazily and cached.
     ///
     /// The returned handle is a clone: reqwest's `Client` is an `Arc` over a
@@ -880,126 +692,30 @@ impl ProxyPool {
         Ok(self.clients.get(entry_id).expect("just inserted").clone())
     }
 
-    /// Three-tier resolution for one dispatch.
+    /// Resolve a required pin for one dispatch.
     ///
-    /// 1. `required` — the connection declared a proxy it must use. If it is
-    ///    not in the pool (or not enabled) the request **fails closed**:
-    ///    `Err(ProxyResolution::RequiredUnavailable)`.
-    /// 2. pool assignment — the `(provider, connection)` scope's pool, rotated
-    ///    by its strategy. Only healthy members are candidates; a `Failing`
-    ///    member is skipped while a healthy sibling exists.
-    /// 3. ambient/direct — `None` when no pool and no required proxy: the
-    ///    caller uses its ordinary direct client.
-    ///
-    /// An empty-or-all-unhealthy pool is also fail-closed
-    /// (`ProxyResolution::PoolExhausted`) — it never degrades to a direct dial
-    /// from the real IP.
+    /// `required` is the connection's declared proxy pin. If it is not in
+    /// the pool (or not enabled) the request **fails closed**:
+    /// `Err(ProxyResolution::RequiredUnavailable)` — never a direct dial.
+    /// With no required pin this is `Ok(None)`: the caller uses its
+    /// ordinary direct client (or a composed `EgressPlan` tier).
     pub fn resolve(
-        &mut self,
-        provider: &str,
-        connection_id: &str,
+        &self,
         required: Option<&str>,
-        correlation_id: Option<&str>,
-        now_ms: u64,
     ) -> Result<Option<ResolvedEgress>, ProxyResolution> {
-        // Tier 1: a required proxy is a hard pin. Fail closed when it is gone.
-        if let Some(required_id) = required.map(str::trim).filter(|id| !id.is_empty()) {
-            let Some(entry) = self.entry(required_id) else {
-                return Err(ProxyResolution::RequiredUnavailable(required_id.to_string()));
-            };
-            if !entry.enabled {
-                return Err(ProxyResolution::RequiredUnavailable(required_id.to_string()));
-            }
-            return Ok(Some(ResolvedEgress {
-                entry: entry.clone(),
-                rewrite_to_worker: entry.kind == ProxyKind::CfWorker,
-            }));
-        }
-
-        // Tier 2: the scope's pool. A pool exists when the operator registered
-        // members *or* set a strategy for this scope; when neither, this
-        // connection is ambient/direct and the caller keeps its ordinary client.
-        //
-        // Keyed on membership rather than only on a strategy row, so
-        // `set_entries` (registering a pool) is enough to put a connection
-        // behind it — a pool that silently resolved to direct would be a
-        // fail-OPEN hole, the opposite of what this module exists for.
-        let key = scope_key(provider, connection_id);
-        let has_row = self.rotations.contains_key(&key);
-        if self.entries.is_empty() && !has_row {
+        let Some(required_id) = required.map(str::trim).filter(|id| !id.is_empty()) else {
             return Ok(None);
-        }
-        if !has_row {
-            // A pool roster without a strategy row still rotates: round-robin is
-            // the documented default (never random) and is created lazily here.
-            self.rotations.insert(key.clone(), ScopeRotation::default());
-        }
-        let strategy = self.rotations[&key].strategy;
-        let sticky_window = self.rotations[&key].sticky_window_minutes;
-        let sticky_armed = self.rotations[&key].sticky_armed;
-        let sticky_since = self.rotations[&key].sticky_since_ms;
-
-        let member_entries: Vec<ProxyEntry> = self
-            .members_of(&key)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|e| e.eligible(now_ms))
-            .cloned()
-            .collect();
-        let candidates: Vec<&ProxyEntry> = member_entries.iter().collect();
-        if candidates.is_empty() {
-            return Err(ProxyResolution::PoolExhausted);
-        }
-
-        let picked_index = match strategy {
-            RotationStrategy::Latency => pick_by_latency(&candidates),
-            RotationStrategy::Random => pick_random(&candidates),
-            RotationStrategy::Sticky => {
-                let held_valid = sticky_armed
-                    && now_ms.saturating_sub(sticky_since) < sticky_window.saturating_mul(60_000);
-                if held_valid {
-                    // Hold the member the cursor already points at.
-                    (self.rotations[&key].cursor as usize) % candidates.len()
-                } else {
-                    // Arm (or re-arm) a hold. A lapsed hold advances to the next
-                    // member; the very first hold serves the member at the cursor.
-                    let row = self.rotations.get_mut(&key).expect("checked above");
-                    if row.sticky_armed {
-                        row.cursor = row.cursor.wrapping_add(1);
-                    }
-                    row.sticky_since_ms = now_ms;
-                    row.sticky_armed = true;
-                    (row.cursor as usize) % candidates.len()
-                }
-            }
-            RotationStrategy::Session => match correlation_id.filter(|id| !id.is_empty()) {
-                Some(id) => pick_session(&candidates, id),
-                // Upstream falls through to round-robin when no session key.
-                None => pick_round_robin(&mut self.rotations.get_mut(&key).expect("checked above"), candidates.len()),
-            },
-            RotationStrategy::RoundRobin => {
-                pick_round_robin(&mut self.rotations.get_mut(&key).expect("checked above"), candidates.len())
-            }
         };
-
-        let picked: &ProxyEntry = candidates
-            .get(picked_index)
-            .copied()
-            .unwrap_or_else(|| candidates.first().copied().expect("non-empty"));
-        let entry = picked.clone();
-        let rewrite_to_worker = entry.kind == ProxyKind::CfWorker;
-        self.mark_used(&entry.id, now_ms);
-        Ok(Some(ResolvedEgress {
-            rewrite_to_worker,
-            entry,
-        }))
-    }
-
-    /// Record that an entry served a request.
-    pub fn mark_used(&mut self, entry_id: &str, now_ms: u64) {
-        if let Some(entry) = self.entry_mut(entry_id) {
-            entry.last_used_ms = now_ms;
+        let Some(entry) = self.entry(required_id) else {
+            return Err(ProxyResolution::RequiredUnavailable(required_id.to_string()));
+        };
+        if !entry.enabled {
+            return Err(ProxyResolution::RequiredUnavailable(required_id.to_string()));
         }
+        Ok(Some(ResolvedEgress {
+            entry: entry.clone(),
+            rewrite_to_worker: entry.kind == ProxyKind::CfWorker,
+        }))
     }
 
     /// Record a successful send: clears the failing streak and folds the
@@ -1019,8 +735,7 @@ impl ProxyPool {
     }
 
     /// Record a failed send. `FAILING_AFTER_ERRORS` consecutive failures mark
-    /// the entry `Failing`, so a healthy sibling is preferred next time. Below
-    /// that threshold the entry keeps its current verdict: a single error must
+    /// the entry `Failing`. Below that threshold the entry keeps its current verdict: a single error must
     /// not *promote* it to `Ok` (that would launder a real failure), it only
     /// accumulates toward `Failing`.
     pub fn record_failure(&mut self, entry_id: &str) {
@@ -1034,14 +749,6 @@ impl ProxyPool {
             };
         }
     }
-
-    /// Snapshot for the status endpoint: masked labels + health only.
-    pub fn snapshot(&self) -> Vec<(String, ProxyKind, Health, Option<u64>)> {
-        self.entries
-            .iter()
-            .map(|e| (e.masked_label(), e.kind, e.health, e.latency_ms))
-            .collect()
-    }
 }
 
 /// Why [`ProxyPool::resolve`] refused to produce an exit. Every variant is
@@ -1052,8 +759,6 @@ pub enum ProxyResolution {
     /// The connection declared a required proxy that is not in the pool (or is
     /// disabled) — parity: `proxy_unavailable`.
     RequiredUnavailable(String),
-    /// A pool is assigned to this scope but no member is healthy now.
-    PoolExhausted,
 }
 
 impl ProxyResolution {
@@ -1063,92 +768,8 @@ impl ProxyResolution {
             Self::RequiredUnavailable(id) => format!(
                 "required proxy for this connection is unavailable (proxy {id}); refusing to send the request direct"
             ),
-            Self::PoolExhausted => {
-                "no healthy proxy is available in this connection's egress pool; refusing to send the request direct".to_string()
-            }
         }
     }
-}
-
-/// Monotonic round-robin: pick at the cursor, then advance past the member
-/// actually served so the next pick never re-serves the same head.
-fn pick_round_robin(row: &mut ScopeRotation, len: usize) -> usize {
-    let idx = (row.cursor as usize) % len;
-    row.cursor = row.cursor.wrapping_add(1);
-    idx
-}
-
-/// Uniform pick over the healthy members.
-///
-/// This is load-balancing selection, not a secret: the value never keys a
-/// credential. `rand` is already a dependency (executor id synthesis) and is
-/// unbiased here.
-fn pick_random(candidates: &[&ProxyEntry]) -> usize {
-    use rand::Rng as _;
-    if candidates.is_empty() {
-        return 0;
-    }
-    rand::rng().random_range(0..candidates.len())
-}
-
-/// Rendezvous (highest-random-weight) hash of the correlation id over the
-/// members. Each member scores `hash(id NUL identity)`; highest wins, ties go
-/// to the earlier member. Deterministic for a given (id, roster), so one
-/// conversation stays on one exit without any stored state, and reordering the
-/// pool never remaps it (identity is the entry id).
-fn pick_session(candidates: &[&ProxyEntry], correlation_id: &str) -> usize {
-    let mut best_index = 0usize;
-    let mut best_score: u64 = 0;
-    for (index, entry) in candidates.iter().enumerate() {
-        let score = rendezvous_score(correlation_id, &entry.id);
-        if index == 0 || score > best_score {
-            best_score = score;
-            best_index = index;
-        }
-    }
-    best_index
-}
-
-/// cyrb53 — a 53-bit non-cryptographic string hash. Even spread over a handful
-/// of pool members is all rendezvous needs; the value never leaves the process.
-fn rendezvous_score(a: &str, b: &str) -> u64 {
-    let mut h1: u64 = 0xdead_beef;
-    let mut h2: u64 = 0x41c6_ce57;
-    for byte in a.bytes().chain(std::iter::once(0)).chain(b.bytes()) {
-        h1 = (h1 ^ u64::from(byte)).wrapping_mul(26_544_357_561);
-        h2 = (h2 ^ u64::from(byte)).wrapping_mul(1_597_334_677);
-        h1 = h1.rotate_left(13);
-        h2 = h2.rotate_left(16);
-    }
-    h1 ^ h2
-}
-
-/// Lowest rolling-average latency. Untested members sort first (`None` → best)
-/// so a fresh exit still gets traffic and gathers data, matching upstream
-/// `pickByLatency`.
-fn pick_by_latency(candidates: &[&ProxyEntry]) -> usize {
-    let mut best_index = 0usize;
-    let mut best_latency: Option<u64> = None;
-    for (index, entry) in candidates.iter().enumerate() {
-        match (entry.latency_ms, best_latency) {
-            // First candidate always seeds the best.
-            _ if index == 0 => {
-                best_index = 0;
-                best_latency = entry.latency_ms;
-            }
-            // A member with no measurement beats any measured one.
-            (None, Some(_)) => {
-                best_index = index;
-                best_latency = None;
-            }
-            (Some(candidate), Some(current)) if candidate < current => {
-                best_index = index;
-                best_latency = Some(candidate);
-            }
-            _ => {}
-        }
-    }
-    best_index
 }
 
 /// The URL handed to reqwest for one tunnel: scheme preserved
@@ -1941,188 +1562,53 @@ mod pool_tests {
         }
     }
 
-    fn http(id: &str) -> ProxyEntry {
-        entry(id, "http://user:pw@192.0.2.1:3128", ProxyKind::Http)
-    }
-
-    fn socks(id: &str) -> ProxyEntry {
-        entry(id, "socks5://user:pw@192.0.2.2:1080", ProxyKind::Socks5)
-    }
-
     fn worker(id: &str) -> ProxyEntry {
         entry(id, "https://relay.example.workers.dev", ProxyKind::CfWorker)
     }
 
-    fn pool_of(entries: Vec<ProxyEntry>) -> ProxyPool {
-        let mut pool = ProxyPool::new(5_000, 30_000);
-        pool.set_entries(entries);
-        pool
-    }
-
     #[test]
     fn a_required_proxy_that_left_the_pool_fails_closed() {
-        let mut pool = pool_of(vec![http("p1")]);
+        let pool = ProxyPool::new(5_000, 30_000);
         // Required proxy is not in the pool at all.
-        let err = pool.resolve("openai", "conn-1", Some("missing"), None, 0).unwrap_err();
+        let err = pool.resolve(Some("missing")).unwrap_err();
         assert_eq!(err, ProxyResolution::RequiredUnavailable("missing".into()));
         assert!(err.message().contains("unavailable"));
 
         // ...or present but disabled: still fail closed, never direct.
-        let mut disabled = http("p1");
-        disabled.enabled = false;
-        let mut pool = pool_of(vec![disabled]);
-        let err = pool.resolve("openai", "conn-1", Some("p1"), None, 0).unwrap_err();
-        assert_eq!(err, ProxyResolution::RequiredUnavailable("p1".into()));
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        let id = pool
+            .adopt_required_url("conn-1", "http://user:pw@192.0.2.1:3128")
+            .unwrap();
+        pool.pins[0].enabled = false;
+        let err = pool.resolve(Some(&id)).unwrap_err();
+        assert_eq!(err, ProxyResolution::RequiredUnavailable(id));
     }
 
     #[test]
     fn a_required_proxy_is_honoured_even_when_marked_failing() {
-        let mut pool = pool_of(vec![http("p1")]);
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        let id = pool
+            .adopt_required_url("conn-1", "http://user:pw@192.0.2.1:3128")
+            .unwrap();
         for _ in 0..FAILING_AFTER_ERRORS {
-            pool.record_failure("p1");
+            pool.record_failure(&id);
         }
-        assert!(pool.entry("p1").unwrap().health.is_failing());
+        assert!(pool.entry(&id).unwrap().health.is_failing());
         // A required pin is not skipped for health: the operator said "this one".
-        let resolved = pool.resolve("openai", "c", Some("p1"), None, 0).unwrap().unwrap();
-        assert_eq!(resolved.entry.id, "p1");
+        let resolved = pool.resolve(Some(&id)).unwrap().unwrap();
+        assert_eq!(resolved.entry.id, id);
         assert!(!resolved.rewrite_to_worker);
     }
 
     #[test]
-    fn an_empty_or_all_unhealthy_pool_fails_closed() {
-        // Pool row exists but has no members.
-        let mut pool = ProxyPool::new(1_000, 1_000);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
-        assert_eq!(
-            pool.resolve("openai", "conn-1", None, None, 0).unwrap_err(),
-            ProxyResolution::PoolExhausted
-        );
-
-        // Every member failing and none past its cooldown.
-        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
-        for _ in 0..FAILING_AFTER_ERRORS {
-            pool.record_failure("p1");
-            pool.record_failure("p2");
-        }
-        assert_eq!(
-            pool.resolve("openai", "conn-1", None, None, 0).unwrap_err(),
-            ProxyResolution::PoolExhausted
-        );
-    }
-
-    #[test]
-    fn a_failing_member_is_skipped_while_a_healthy_sibling_exists() {
-        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
-        for _ in 0..FAILING_AFTER_ERRORS {
-            pool.record_failure("p1");
-        }
-        // Only p2 is eligible now.
-        let resolved = pool
-            .resolve("openai", "conn-1", None, None, 0)
-            .unwrap()
-            .expect("a healthy sibling");
-        assert_eq!(resolved.entry.id, "p2");
-
-        // Once p1's failing cooldown lapses it becomes eligible again.
-        let later = FAILING_COOLDOWN_MS + 1;
-        let resolved = pool.resolve("openai", "conn-1", None, None, later).unwrap().unwrap();
-        assert!(resolved.entry.id == "p1" || resolved.entry.id == "p2");
-    }
-
-    #[test]
-    fn round_robin_advances_monotonically_over_the_pool() {
-        let mut pool = pool_of(vec![http("p1"), socks("p2"), worker("p3")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
-        let mut seen = Vec::new();
-        for _ in 0..6 {
-            let r = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
-            seen.push(r.entry.id.clone());
-        }
-        // Deterministic 3-cycle: every member served, none repeated within a cycle.
-        assert_eq!(seen, vec!["p1", "p2", "p3", "p1", "p2", "p3"]);
-    }
-
-    #[test]
-    fn the_cursor_is_monotonic_and_never_random() {
-        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
-        for _ in 0..5 {
-            pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
-        }
-        // Two members served five times => the cursor must be at 5, not wrapped
-        // to something a random pick could produce.
-        let key = scope_key("openai", "conn-1");
-        assert_eq!(pool.rotations[&key].cursor, 5);
-    }
-
-    #[test]
-    fn latency_prefers_the_fastest_and_lets_an_untested_member_win() {
-        let mut pool = pool_of(vec![http("slow"), socks("fast")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::Latency);
-        pool.record_success("slow", 500);
-        pool.record_success("fast", 40);
-        let r = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
-        assert_eq!(r.entry.id, "fast");
-
-        // A member with no measurement sorts ahead of a measured one.
-        pool.set_entries(vec![http("measured"), socks("fresh")]);
-        pool.record_success("measured", 1);
-        let r = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
-        assert_eq!(r.entry.id, "fresh");
-    }
-
-    #[test]
-    fn sticky_holds_one_member_for_the_window_then_advances() {
-        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::Sticky);
-        // First resolve starts the hold on p1.
-        assert_eq!(pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap().entry.id, "p1");
-        // Within the window: still p1 (the hold is preserved).
-        let within = DEFAULT_STICKY_WINDOW_MINUTES * 60_000 - 1;
-        assert_eq!(pool.resolve("openai", "conn-1", None, None, within).unwrap().unwrap().entry.id, "p1");
-        // Past the window: advances to the next member and re-arms.
-        let after = DEFAULT_STICKY_WINDOW_MINUTES * 60_000 + 1;
-        assert_eq!(pool.resolve("openai", "conn-1", None, None, after).unwrap().unwrap().entry.id, "p2");
-        // And the new hold sticks too.
-        assert_eq!(
-            pool.resolve("openai", "conn-1", None, None, after + 1).unwrap().unwrap().entry.id,
-            "p2"
-        );
-    }
-
-    #[test]
-    fn session_pins_one_conversation_to_one_member() {
-        let mut pool = pool_of(vec![http("p1"), socks("p2"), worker("p3")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::Session);
-        let first = pool.resolve("openai", "conn-1", None, Some("ses_aaa"), 0).unwrap().unwrap().entry.id;
-        for _ in 0..5 {
-            let again = pool.resolve("openai", "conn-1", None, Some("ses_aaa"), 0).unwrap().unwrap().entry.id;
-            assert_eq!(again, first, "one conversation must stay on one member");
-        }
-        // A different conversation may land elsewhere, and roster order does not
-        // change the mapping for the first one.
-        pool.set_entries(vec![worker("p3"), http("p1"), socks("p2")]);
-        let reordered = pool.resolve("openai", "conn-1", None, Some("ses_aaa"), 0).unwrap().unwrap().entry.id;
-        assert_eq!(reordered, first, "the entry id, not the position, keys the hash");
-    }
-
-    #[test]
-    fn session_without_a_correlation_id_falls_back_to_round_robin() {
-        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::Session);
-        let a = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap().entry.id;
-        let b = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap().entry.id;
-        assert_ne!(a, b, "no session key => the deterministic cursor rotates");
-    }
-
-    #[test]
-    fn strategies_parse_the_upstream_names_and_reject_junk() {
-        for name in ["round-robin", "random", "sticky", "latency", "session"] {
-            assert_eq!(RotationStrategy::parse(name).unwrap().as_str(), name);
-        }
-        assert_eq!(RotationStrategy::parse("ROUND_ROBIN").unwrap(), RotationStrategy::RoundRobin);
-        assert_eq!(RotationStrategy::parse("nope"), None);
-        assert_eq!(RotationStrategy::default(), RotationStrategy::RoundRobin);
+    fn no_required_pin_resolves_direct() {
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        assert!(pool.resolve(None).unwrap().is_none());
+        // Another connection's pin is never a candidate without a requirement.
+        pool.adopt_required_url("conn-1", "http://user:pw@192.0.2.1:3128")
+            .unwrap();
+        assert!(pool.resolve(None).unwrap().is_none());
+        assert!(pool.resolve(Some("  ")).unwrap().is_none());
     }
 
     #[test]
@@ -2138,15 +1624,18 @@ mod pool_tests {
         let (_, origin) = rewrite_for_worker("https://w.workers.dev", "http://127.0.0.1:11434/v1").unwrap();
         assert_eq!(origin, "http://127.0.0.1:11434");
 
-        let mut pool = pool_of(vec![worker("w1")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
-        let resolved = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        let id = pool
+            .adopt_required_url("conn-1", "cfworker://relay.example.workers.dev")
+            .unwrap();
+        let resolved = pool.resolve(Some(&id)).unwrap().unwrap();
         assert!(resolved.rewrite_to_worker, "the worker takes the rewrite branch, not a tunnel");
         assert_eq!(
             resolved.entry.kind,
             ProxyKind::CfWorker
         );
     }
+
 
     #[test]
     fn a_worker_url_is_rejected_as_an_http_tunnel_and_a_tunnel_as_a_worker() {
@@ -2163,92 +1652,90 @@ mod pool_tests {
 
     #[test]
     fn a_client_is_built_once_per_entry_and_reused() {
-        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        let p1 = pool
+            .adopt_required_url("conn-1", "http://user:pw@192.0.2.1:3128")
+            .unwrap();
+        let p2 = pool
+            .adopt_required_url("conn-2", "socks5://user:pw@192.0.2.2:1080")
+            .unwrap();
         // Resolving an exit only *picks* it; building the client is lazy and
         // happens on first dispatch, so resolution alone costs no client.
         assert_eq!(pool.client_count(), 0, "lazy: no client before first use");
-        pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        pool.resolve(Some(&p1)).unwrap().unwrap();
         assert_eq!(pool.client_count(), 0, "resolving never builds a client");
-        pool.client_for("p1").unwrap();
+        pool.client_for(&p1).unwrap();
         assert_eq!(pool.client_count(), 1);
-        pool.client_for("p2").unwrap();
+        pool.client_for(&p2).unwrap();
         assert_eq!(pool.client_count(), 2, "one client per entry");
         for _ in 0..10 {
-            pool.client_for("p1").unwrap();
-            pool.client_for("p2").unwrap();
+            pool.client_for(&p1).unwrap();
+            pool.client_for(&p2).unwrap();
         }
         assert_eq!(pool.client_count(), 2, "cached for the pool's life, never per request");
-        // Dropping an entry from the roster drops its client too.
-        pool.set_entries(vec![http("p1")]);
+        // Replacing a connection's pin drops its cached client too.
+        pool.adopt_required_url("conn-1", "http://user:pw@192.0.2.3:3128")
+            .unwrap();
         assert_eq!(pool.client_count(), 1);
     }
 
     #[test]
     fn health_records_success_and_repeated_failures() {
-        let mut pool = pool_of(vec![http("p1")]);
-        pool.record_success("p1", 120);
-        assert_eq!(pool.entry("p1").unwrap().health, Health::Ok);
-        assert_eq!(pool.entry("p1").unwrap().latency_ms, Some(120));
-        pool.record_success("p1", 80);
-        assert_eq!(pool.entry("p1").unwrap().latency_ms, Some(110), "rolling average");
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        let p1 = pool
+            .adopt_required_url("conn-1", "http://user:pw@192.0.2.1:3128")
+            .unwrap();
+        pool.record_success(&p1, 120);
+        assert_eq!(pool.entry(&p1).unwrap().health, Health::Ok);
+        assert_eq!(pool.entry(&p1).unwrap().latency_ms, Some(120));
+        pool.record_success(&p1, 80);
+        assert_eq!(pool.entry(&p1).unwrap().latency_ms, Some(110), "rolling average");
 
         // A fresh entry starts Unknown; errors accumulate without promoting it.
-        let mut pool = pool_of(vec![http("p2")]);
-        pool.record_failure("p2");
-        pool.record_failure("p2");
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        let p2 = pool
+            .adopt_required_url("conn-2", "socks5://user:pw@192.0.2.2:1080")
+            .unwrap();
+        pool.record_failure(&p2);
+        pool.record_failure(&p2);
         assert_eq!(
-            pool.entry("p2").unwrap().health,
+            pool.entry(&p2).unwrap().health,
             Health::Unknown,
             "two errors is not yet failing, and must not read as Ok"
         );
-        pool.record_failure("p2");
-        assert_eq!(pool.entry("p2").unwrap().health, Health::Failing { count: 3 });
+        pool.record_failure(&p2);
+        assert_eq!(pool.entry(&p2).unwrap().health, Health::Failing { count: 3 });
         // A success clears the streak.
-        pool.record_success("p2", 10);
-        assert_eq!(pool.entry("p2").unwrap().health, Health::Ok);
-        assert_eq!(pool.entry("p2").unwrap().consecutive_errors, 0);
+        pool.record_success(&p2, 10);
+        assert_eq!(pool.entry(&p2).unwrap().health, Health::Ok);
+        assert_eq!(pool.entry(&p2).unwrap().consecutive_errors, 0);
     }
 
     #[test]
-    fn snapshots_and_labels_never_leak_the_password() {
-        let mut pool = pool_of(vec![entry("p1", "socks5h://alice:super-secret@192.0.2.9:1080", ProxyKind::Socks5)]);
-        pool.record_failure("p1");
-        pool.record_failure("p1");
-        pool.record_failure("p1");
-        let snap = pool.snapshot();
-        assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].2, Health::Failing { count: 3 });
-        let rendered = format!("{snap:?}");
+    fn labels_and_debug_never_leak_the_password() {
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        let id = pool
+            .adopt_required_url("conn-1", "socks5h://alice:super-secret@192.0.2.9:1080")
+            .unwrap();
+        pool.record_failure(&id);
+        pool.record_failure(&id);
+        pool.record_failure(&id);
+        assert_eq!(pool.entry(&id).unwrap().health, Health::Failing { count: 3 });
+        let rendered = format!("{:?}", pool.entry(&id).unwrap());
         assert!(!rendered.contains("super-secret"), "{rendered}");
         assert!(!rendered.contains("alice"), "{rendered}");
-        let key = pool.entry("p1").unwrap().egress_key();
+        let label = pool.entry(&id).unwrap().masked_label();
+        assert!(!label.contains("super-secret"), "{label}");
+        assert!(!label.contains("alice"), "{label}");
+        let key = pool.entry(&id).unwrap().egress_key();
         assert_eq!(key, "socks5h://192.0.2.9:1080");
         assert!(!key.contains("alice"));
         assert!(!format!("{pool:?}").contains("super-secret"));
-    }
-
-    #[test]
-    fn disabled_entries_are_never_candidates_but_the_pool_can_still_serve() {
-        let mut disabled = http("p1");
-        disabled.enabled = false;
-        let mut pool = pool_of(vec![disabled, socks("p2")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
-        for _ in 0..4 {
-            assert_eq!(pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap().entry.id, "p2");
-        }
-    }
-
-    /// Each scope keeps its own cursor; a roster edit does not reset it.
-    #[test]
-    fn each_scope_keeps_its_own_cursor() {
-        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
-        pool.set_strategy("openai", "conn-2", RotationStrategy::RoundRobin);
-        pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
-        pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
-        assert_eq!(pool.rotations[&scope_key("openai", "conn-1")].cursor, 2);
-        assert_eq!(pool.rotations[&scope_key("openai", "conn-2")].cursor, 0);
+        // Secret-redaction seeding still sees the pin URL itself.
+        assert_eq!(
+            pool.entry_urls(),
+            vec!["socks5h://alice:super-secret@192.0.2.9:1080".to_string()]
+        );
     }
 
     /// The free-lane throttle keys on the EGRESS, not the credential: two
@@ -2271,6 +1758,7 @@ mod pool_tests {
         assert!(limits.allow("http://192.0.2.1:3128", 60_001));
     }
 
+
     #[test]
     fn the_egress_throttle_honours_the_min_interval() {
         let mut limits = EgressThrottles::new(60, 350);
@@ -2284,41 +1772,38 @@ mod pool_tests {
     /// dropped: the resolution is idempotent and the id is stable.
     #[test]
     fn a_required_url_is_adopted_as_a_pinned_entry() {
-        let mut pool = pool_of(Vec::new());
+        let mut pool = ProxyPool::new(5_000, 30_000);
         let id = pool.adopt_required_url("conn-1", "socks5h://u:pw@192.0.2.1:1080").unwrap();
         let id2 = pool.adopt_required_url("conn-1", "socks5h://u:pw@192.0.2.1:1080").unwrap();
         assert_eq!(id, id2, "re-adopting the same url reuses one entry");
-        assert_eq!(pool.entries.len(), 0, "pins never join the general roster");
         assert_eq!(pool.pins.len(), 1, "no duplicate pins");
         assert!(!id.contains("pw"), "pin id must not embed credentials: {id}");
-        let resolved = pool
-            .resolve("openai", "conn-1", Some(&id), None, 0)
-            .unwrap()
-            .unwrap();
+        let resolved = pool.resolve(Some(&id)).unwrap().unwrap();
         assert_eq!(resolved.entry.url, "socks5h://u:pw@192.0.2.1:1080");
         assert!(!resolved.rewrite_to_worker);
         // An unusable url is refused, not silently ignored.
         assert!(pool.adopt_required_url("conn-2", "ftp://junk").is_none());
         // A direct-plan request for another connection must not exit via
-        // conn-1's pin: with no roster it resolves direct.
-        assert!(pool
-            .resolve("openai", "conn-2", None, None, 0)
-            .unwrap()
-            .is_none());
-        // Even with a roster, rotation only sees roster members.
-        pool.set_entries(vec![http("roster-1")]);
-        for _ in 0..4 {
-            let picked = pool
-                .resolve("openai", "conn-2", None, None, 0)
-                .unwrap()
-                .unwrap();
-            assert_eq!(picked.entry.id, "roster-1");
-        }
+        // conn-1's pin: with no required pin it resolves direct.
+        assert!(pool.resolve(None).unwrap().is_none());
+        // Clearing runtime state drops pins and their clients, and a
+        // formerly-required pin then fails closed instead of going direct.
+        pool.client_for(&id).unwrap();
+        assert_eq!(pool.client_count(), 1);
+        pool.clear_runtime();
+        assert_eq!(pool.client_count(), 0);
+        assert!(pool.entry_urls().is_empty());
+        assert_eq!(
+            pool.resolve(Some(&id)).unwrap_err(),
+            ProxyResolution::RequiredUnavailable(id)
+        );
+        assert!(pool.resolve(None).unwrap().is_none());
     }
+
 
     #[test]
     fn adopted_pins_are_bounded_and_replaced_per_connection() {
-        let mut pool = pool_of(Vec::new());
+        let mut pool = ProxyPool::new(5_000, 30_000);
         let first = pool
             .adopt_required_url("conn-1", "http://192.0.2.1:3128")
             .unwrap();
@@ -2336,9 +1821,10 @@ mod pool_tests {
         assert!(pool.clients.len() <= MAX_CLIENTS);
     }
 
+
     #[test]
     fn adopting_a_pin_never_evicts_a_colon_sibling_connections_pin() {
-        let mut pool = pool_of(Vec::new());
+        let mut pool = ProxyPool::new(5_000, 30_000);
         let sibling = pool
             .adopt_required_url("a:b", "http://192.0.2.1:3128")
             .unwrap();
@@ -2351,6 +1837,7 @@ mod pool_tests {
         let bad = entry("bad", "http://alice:super-secret@", ProxyKind::Http);
         assert_eq!(bad.egress_key(), "invalid://proxy");
     }
+
 
     #[test]
     fn classify_kind_maps_the_schemes() {

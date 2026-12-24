@@ -551,10 +551,9 @@ pub struct AppState {
     /// Per-provider cursor for account round-robin (a global cursor
     /// mis-rotated when providers/filtered pools interleaved).
     account_cursors: std::sync::Mutex<std::collections::HashMap<String, u64>>,
-    /// Egress pool: the proxy registry + per-scope rotation state + one cached
-    /// reqwest `Client` per entry. Resolved per dispatch by
-    /// [`ProxyPool::resolve`] (required proxy → pool assignment → direct) and
-    /// fail-closed: an unavailable *required* or *pooled* exit returns
+    /// Egress pool: adopted account pins + one cached reqwest `Client` per
+    /// pin. Resolved per dispatch by [`ProxyPool::resolve`] (required pin
+    /// or direct) and fail-closed: an unavailable *required* exit returns
     /// `503 EGRESS_ERROR_CODE` rather than silently dialling direct.
     pub proxy_pool: std::sync::RwLock<ProxyPool>,
     /// Per-egress throttle: the bucket key is the exit address,
@@ -2302,14 +2301,14 @@ impl AppState {
     /// chain. Dispatch code must use [`Self::exit_for_egress`], which
     /// resolves every tier into the one [`Exit`](crate::upstream::executor::Exit).
     ///
-    /// Returns `Ok(None)` only when no pin, plan or pool assignment applies,
-    /// which is where the caller's ordinary direct client still applies.
+    /// Returns `Ok(None)` only when no pin or plan applies, which is where
+    /// the caller's ordinary direct client still applies.
     pub fn resolve_egress(
         &self,
         provider: &str,
         connection_id: &str,
         required_proxy_url: Option<&str>,
-        correlation_id: Option<&str>,
+        _correlation_id: Option<&str>,
     ) -> Result<Option<crate::upstream::egress::ResolvedEgress>, ApiError> {
         match crate::upstream::egress::EgressPlan::resolve_parts_account(
             &self.proxies,
@@ -2325,13 +2324,9 @@ impl AppState {
             }
             Err(reason) => return Err(egress_unavailable(&reason)),
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
         let mut pool = self.proxy_pool.write().unwrap_or_else(|e| e.into_inner());
 
-        // Tier 1: the account's own proxy_url. Register it as a pinned entry so
+        // The account's own proxy_url. Register it as a pinned entry so
         // the pool builds (and caches) the one client that can dial it.
         let pinned_id = match required_proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
             Some(url) => match pool.adopt_required_url(connection_id, url) {
@@ -2350,13 +2345,7 @@ impl AppState {
             None => None,
         };
 
-        match pool.resolve(
-            provider,
-            connection_id,
-            pinned_id.as_deref(),
-            correlation_id,
-            now_ms,
-        ) {
+        match pool.resolve(pinned_id.as_deref()) {
             Ok(resolved) => Ok(resolved),
             Err(reason) => Err(egress_unavailable(&reason.message())),
         }
@@ -2576,19 +2565,19 @@ impl AppState {
     /// assignment, as the plan's layer — with the gateway-wide upstream chain
     /// composed underneath either (a pin does not bypass the chain; two
     /// tunnels, or two relays, refuse instead of silently dropping a hop).
-    /// Only a direct plan falls through to the proxy pool roster. Clients
-    /// come from the bounded per-plan / per-entry caches, never built fresh
-    /// per request (reqwest cannot set a proxy per request).
+    /// A direct plan is the ordinary direct dial. Clients come from the
+    /// bounded per-plan cache, never built fresh per request (reqwest cannot
+    /// set a proxy per request).
     ///
-    /// Fail-closed: any unresolvable *required*, plan or pool egress is an
-    /// error here (`503 EGRESS_ERROR_CODE`); it must never dial directly.
+    /// Fail-closed: any unresolvable *required* or plan egress is an error
+    /// here (`503 EGRESS_ERROR_CODE`); it must never dial directly.
     pub fn exit_for_egress(
         &self,
         provider: &str,
         connection_id: &str,
         required_proxy_url: Option<&str>,
         target_url: &str,
-        correlation_id: Option<&str>,
+        _correlation_id: Option<&str>,
         mut headers: Vec<(String, String)>,
     ) -> Result<(crate::upstream::executor::Exit, Vec<(String, String)>), ApiError> {
         use crate::upstream::executor::Exit;
@@ -2603,11 +2592,6 @@ impl AppState {
                 headers.push((name, value));
             }
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-
         // Plan tiers: account pin > provider assignment, composed with the
         // global chain. A tier that is configured but cannot be built fails
         // the request closed — it never degrades to a direct dial.
@@ -2700,56 +2684,8 @@ impl AppState {
             Err(reason) => return Err(egress_unavailable(&reason)),
         }
 
-        // Direct plan: the pool roster (per-scope rotation) is the last tier
-        // before the ordinary direct dial.
-        let mut pool = self.proxy_pool.write().unwrap_or_else(|e| e.into_inner());
-        let resolved = match pool.resolve(provider, connection_id, None, correlation_id, now_ms) {
-            Ok(Some(r)) => r,
-            // No egress applies: the ordinary direct dial.
-            Ok(None) => return Ok((Exit::Direct, headers)),
-            Err(reason) => return Err(egress_unavailable(&reason.message())),
-        };
-
-        // CfWorker is a URL rewrite plus a target header, not a tunnel, so it
-        // dials from the ambient client with the worker as the destination.
-        if resolved.rewrite_to_worker {
-            let (worker_url, target_origin) =
-                crate::upstream::egress::rewrite_for_worker(&resolved.entry.url, target_url)
-                    .map_err(|e| egress_unavailable(&e))?;
-            // The worker relays to the real origin named in this header, so the
-            // rewrite is only correct when the header rides along with it.
-            headers.retain(|(k, _)| k != crate::upstream::egress::CF_WORKER_TARGET_HEADER);
-            headers.push((
-                crate::upstream::egress::CF_WORKER_TARGET_HEADER.to_string(),
-                target_origin,
-            ));
-            let client = pool
-                .client_for(&resolved.entry.id)
-                .map_err(|e| egress_unavailable(&e))?;
-            return Ok((
-                Exit::Pinned {
-                    client,
-                    url_override: Some(worker_url),
-                    egress_key: resolved.throttle_key(),
-                    tunnel_url: None,
-                },
-                headers,
-            ));
-        }
-
-        let client = pool
-            .client_for(&resolved.entry.id)
-            .map_err(|e| egress_unavailable(&e))?;
-        Ok((
-            Exit::Pinned {
-                client,
-                url_override: None,
-                egress_key: resolved.throttle_key(),
-                tunnel_url: (resolved.entry.kind == crate::upstream::egress::ProxyKind::Http)
-                    .then(|| resolved.entry.url.clone()),
-            },
-            headers,
-        ))
+        // Direct plan: the ordinary direct dial.
+        Ok((Exit::Direct, headers))
     }
 
     /// Record a dispatch outcome on the pool so health tracks reality:

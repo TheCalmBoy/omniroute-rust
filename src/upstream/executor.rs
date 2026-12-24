@@ -1881,30 +1881,7 @@ fn is_error_token(value: &str) -> bool {
 #[cfg(test)]
 mod egress_dispatch_tests {
     use super::*;
-    use crate::upstream::egress::{
-        ProxyEntry, ProxyKind, ProxyPool, RotationStrategy, CF_WORKER_TARGET_HEADER,
-    };
-
-    fn http_entry(id: &str, url: &str) -> ProxyEntry {
-        ProxyEntry {
-            id: id.into(),
-            kind: ProxyKind::Http,
-            url: url.into(),
-            label: String::new(),
-            enabled: true,
-            health: crate::upstream::egress::Health::Unknown,
-            consecutive_errors: 0,
-            latency_ms: None,
-            last_used_ms: 0,
-        }
-    }
-
-    fn pool_with(entries: Vec<ProxyEntry>) -> ProxyPool {
-        let mut pool = ProxyPool::new(5_000, 30_000);
-        pool.set_entries(entries);
-        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
-        pool
-    }
+    use crate::upstream::egress::{ProxyPool, CF_WORKER_TARGET_HEADER};
 
     fn test_config() -> Config {
         // The loader fills every field with real defaults; the client builder
@@ -2142,11 +2119,15 @@ mod egress_dispatch_tests {
     /// the cache must hand back that same handle every call.
     #[tokio::test]
     async fn a_pinned_exit_uses_the_cached_entry_client() {
-        let mut pool = pool_with(vec![http_entry("p1", "http://user:pw@127.0.0.1:1")]);
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        let pin_id = pool
+            .adopt_required_url("conn-1", "http://user:pw@127.0.0.1:1")
+            .expect("adoptable pin");
+        assert!(pin_id.starts_with("required:conn-1:"));
         let resolved = pool
-            .resolve("openai", "conn-1", None, None, 0)
+            .resolve(Some(&pin_id))
             .unwrap()
-            .expect("a healthy entry");
+            .expect("the adopted pin");
         assert!(
             !resolved.rewrite_to_worker,
             "an HTTP entry tunnels, it does not rewrite"
@@ -2154,8 +2135,8 @@ mod egress_dispatch_tests {
         assert_eq!(resolved.throttle_key(), "http://127.0.0.1:1");
 
         let client = UpstreamClient::new(&test_config());
-        let first = pool.client_for("p1").unwrap();
-        let second = pool.client_for("p1").unwrap();
+        let first = pool.client_for(&pin_id).unwrap();
+        let second = pool.client_for(&pin_id).unwrap();
         assert_eq!(
             pool.client_count(),
             1,
@@ -2165,7 +2146,7 @@ mod egress_dispatch_tests {
 
         // Dispatch through it: the request goes to the target via the tunnel,
         // so it fails on the tunnel (127.0.0.1:1), not on DNS.
-        let pinned = pool.client_for("p1").unwrap();
+        let pinned = pool.client_for(&pin_id).unwrap();
         let err = client
             .execute_via(
                 Exit::Pinned {
@@ -2244,10 +2225,8 @@ mod egress_dispatch_tests {
 
     #[test]
     fn an_unavailable_required_proxy_maps_to_the_egress_error() {
-        let mut pool = pool_with(Vec::new());
-        let err = pool
-            .resolve("openai", "conn-1", Some("gone"), None, 0)
-            .unwrap_err();
+        let pool = ProxyPool::new(5_000, 30_000);
+        let err = pool.resolve(Some("gone")).unwrap_err();
         let api = crate::errors::ApiError::new(503, err.message());
         assert_eq!(api.status, 503);
         assert_eq!(
