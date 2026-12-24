@@ -41,6 +41,8 @@ mod extractor;
 #[allow(dead_code, clippy::all)]
 mod extractor2;
 #[allow(dead_code)]
+pub mod model;
+#[allow(dead_code)]
 pub mod spans;
 #[allow(dead_code)]
 mod union;
