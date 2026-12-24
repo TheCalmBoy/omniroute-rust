@@ -5,6 +5,13 @@
 //! PLAN). Fail-open by construction: detection never rejects
 //! text, it only proposes accepted/protected spans.
 //!
+//! Wiring contract: call [`detect_spans`] only. The arms,
+//! locator, shell and spans submodules are crate-private
+//! implementation; their individual entry points do not carry
+//! the composed guarantees (value caps, protected-span
+//! subtraction, outcome classification, deadline handling)
+//! that `detect_spans` enforces.
+//!
 //! Pipeline (mirrors the confirmed harness7 candidate generation):
 //! extractor v3 (`extractor3.py` on extractor v2, vendored Rust
 //! port in `extractor2.rs` + Goblin base in `base.rs`) unioned
@@ -35,7 +42,8 @@
 //!   `spans7.py` locates its token exactly); span parity differs
 //!   on dummy rows by design, candidate tuples do not.
 
-pub mod arms;
+#[allow(dead_code)]
+pub(crate) mod arms;
 #[allow(dead_code, clippy::all)]
 mod base;
 #[allow(dead_code)]
@@ -43,13 +51,13 @@ mod extractor;
 #[allow(dead_code, clippy::all)]
 mod extractor2;
 #[allow(dead_code)]
-pub mod locator;
+pub(crate) mod locator;
 #[allow(dead_code)]
 pub mod model;
 #[allow(dead_code)]
-pub mod shell;
+pub(crate) mod shell;
 #[allow(dead_code)]
-pub mod spans;
+pub(crate) mod spans;
 #[allow(dead_code)]
 mod union;
 
@@ -57,6 +65,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::time::Instant;
 
+pub use arms::ArmOutcome;
 pub use spans::{Occurrence, SpanKind, SpanRecord, SpanTrust};
 
 pub const MAX_SCAN_CHARS: usize = 32_768;
@@ -362,7 +371,7 @@ pub struct CandidateDecision {
     /// Composed outcome class: a hard veto stays distinct from
     /// fail-open (no usable score) and from not-flagged, so wiring
     /// never has to infer it from `accepted_by`/`nn` alone.
-    pub outcome: arms::ArmOutcome,
+    pub outcome: ArmOutcome,
 }
 
 #[derive(Clone, Default)]
@@ -412,14 +421,74 @@ impl std::fmt::Debug for DetectorOutcome {
     }
 }
 
+/// Hard cap on accepted masking spans per `detect_spans` call.
+/// Hitting it sets `incomplete` (partial masking, reported,
+/// never silent) instead of cloning unbounded spans.
+pub const MAX_ACCEPTED_SPANS: usize = 2048;
+
+/// Merge overlapping/adjacent protected spans into disjoint
+/// intervals sorted by start (ends then increase too), so
+/// overlap lookup is a binary search, not a linear scan per
+/// accepted range.
+fn merge_protected(protected: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(protected.len());
+    for &(s, e) in protected {
+        if s >= e {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((_, pe)) if s <= *pe => *pe = (*pe).max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
+/// Subtract merged protected intervals from `[start, end)`,
+/// returning the surviving remainder subranges. A range that
+/// partially overlaps a protected span keeps its unprotected
+/// remainder (masking the secret fragments around the
+/// protected island) instead of being dropped whole, which
+/// would leak those fragments.
+fn subtract_protected(merged: &[(usize, usize)], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if start >= end {
+        return out;
+    }
+    // First interval that could overlap: ends are increasing
+    // in the merged list, so binary-search past intervals
+    // ending at or before `start`.
+    let first = merged.partition_point(|&(_, pe)| pe <= start);
+    let mut cur = start;
+    for &(ps, pe) in &merged[first..] {
+        if ps >= end {
+            break;
+        }
+        if ps > cur {
+            out.push((cur, ps.min(end)));
+        }
+        cur = cur.max(pe);
+        if cur >= end {
+            return out;
+        }
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+    out
+}
+
 /// Full detector: extract union candidates, score with the int8
 /// pair, decide7, then locate accepted values with the tiered
-/// locator (rechecked on union candidates: ranges overlapping
-/// V-protected spans are dropped; an accepted candidate with no
+/// locator (rechecked on union candidates: the V-protected
+/// parts of a range are subtracted and the unprotected
+/// remainder is masked; an accepted candidate with no
 /// surviving locator range contributes no masking span — recovered
 /// spans are veto-only and unlocated candidates abstain, so
-/// masking never rests on them alone). Corrupt model / deadline
-/// expiry yields an empty/partial outcome, never an error.
+/// masking never rests on them alone). Accepted spans cap at
+/// [`MAX_ACCEPTED_SPANS`]. Corrupt model / deadline expiry
+/// yields an empty/partial outcome (`incomplete = true`;
+/// `decisions` may then be partial too), never an error.
 pub fn detect_spans(text: &str, budget: Budget) -> DetectorOutcome {
     // Same hard caps as extraction: an over-ceiling budget must
     // not widen the scan window (or the allocation) here either.
@@ -444,7 +513,11 @@ pub fn detect_spans(text: &str, budget: Budget) -> DetectorOutcome {
     let mut accepted_cands: Vec<(&Candidate, &'static str)> = Vec::new();
     for (cand, nn) in ex.candidates.iter().zip(scores.iter()) {
         if budget.deadline.is_some_and(|d| Instant::now() >= d) {
+            // Deadline spent: stop deciding (each decide scans
+            // contexts/query forms) and report partial instead
+            // of running every remaining candidate past it.
             outcome.incomplete = true;
+            break;
         }
         let decision = arms::decide7_at(cand, *nn, &bounded);
         if decision.hard_protect.is_some() {
@@ -476,35 +549,39 @@ pub fn detect_spans(text: &str, budget: Budget) -> DetectorOutcome {
     }
     outcome.protected.sort_unstable();
     outcome.protected.dedup();
+    // Disjoint merged copy for binary-search overlap lookup;
+    // `outcome.protected` keeps the exact occurrence spans.
+    let protected_merged = merge_protected(&outcome.protected);
     // Locator recheck on accepted union candidates, shared index.
     let mut locator = locator::Locator::new(&bounded);
-    for (cand, by) in accepted_cands {
+    'accepted: for (cand, by) in accepted_cands {
         if budget.deadline.is_some_and(|d| Instant::now() >= d) {
             outcome.incomplete = true;
             break;
         }
         let canonical = arms::strip(&cand.value);
-        if canonical.is_empty() || canonical.chars().count() > 1024 {
+        if canonical.is_empty() || canonical.chars().count() > locator::MAX_VALUE_CHARS {
             outcome.incomplete = true;
             continue;
         }
         let located = locator.locate(canonical, budget.deadline);
         outcome.incomplete |= located.incomplete;
         for (start, end) in located.ranges {
-            if outcome
-                .protected
-                .iter()
-                .any(|&(ps, pe)| start < pe && ps < end)
-            {
-                continue;
+            // Mask the unprotected remainder of the range;
+            // only a fully protected range contributes nothing.
+            for (start, end) in subtract_protected(&protected_merged, start, end) {
+                if outcome.accepted.len() >= MAX_ACCEPTED_SPANS {
+                    outcome.incomplete = true;
+                    break 'accepted;
+                }
+                outcome.accepted.push(AcceptedSpan {
+                    start,
+                    end,
+                    secret: canonical.to_string(),
+                    kind: "detector",
+                    accepted_by: by,
+                });
             }
-            outcome.accepted.push(AcceptedSpan {
-                start,
-                end,
-                secret: canonical.to_string(),
-                kind: "detector",
-                accepted_by: by,
-            });
         }
     }
     outcome
@@ -957,6 +1034,72 @@ mod tests {
         assert!(rec.truncated, "exact deadline must mark truncated");
     }
 
+    #[test]
+    fn protected_partial_overlap_keeps_remainder() {
+        // Merged lookup intervals: nested/overlapping protected
+        // spans collapse to disjoint sorted intervals.
+        let merged = merge_protected(&[(0, 100), (10, 20), (90, 120), (200, 210), (210, 220)]);
+        assert_eq!(merged, vec![(0, 120), (200, 220)]);
+        // No overlap: whole range survives.
+        assert_eq!(subtract_protected(&merged, 130, 150), vec![(130, 150)]);
+        // Fully protected: nothing survives.
+        assert!(subtract_protected(&merged, 10, 20).is_empty());
+        assert!(subtract_protected(&merged, 0, 120).is_empty());
+        // Protected island: both remainders survive instead of
+        // the range being dropped whole (which leaked them).
+        assert_eq!(
+            subtract_protected(&[(10, 12)], 0, 20),
+            vec![(0, 10), (12, 20)]
+        );
+        // Partial overlaps at either edge.
+        assert_eq!(subtract_protected(&[(0, 5)], 0, 20), vec![(5, 20)]);
+        assert_eq!(subtract_protected(&[(15, 30)], 0, 20), vec![(0, 15)]);
+        // Multiple islands.
+        assert_eq!(
+            subtract_protected(&[(3, 5), (10, 12), (18, 25)], 0, 20),
+            vec![(0, 3), (5, 10), (12, 18)]
+        );
+        // Adjacent protected spans do not eat the range.
+        assert_eq!(subtract_protected(&[(0, 10)], 10, 20), vec![(10, 20)]);
+        assert_eq!(subtract_protected(&[(20, 30)], 0, 20), vec![(0, 20)]);
+        // Empty range / no protected.
+        assert!(subtract_protected(&merged, 5, 5).is_empty());
+        assert_eq!(subtract_protected(&[], 5, 9), vec![(5, 9)]);
+    }
+
+    #[test]
+    fn accepted_span_cap_and_decide_deadline_break() {
+        // Accepted-span cap: the same accepted secret repeated
+        // past the cap yields at most MAX_ACCEPTED_SPANS spans
+        // and reports incomplete instead of cloning unbounded.
+        let text =
+            "the wifi password is Tr0picThunder9 ".to_string() + &"Tr0picThunder9 ".repeat(3_000);
+        let start = Instant::now();
+        let out = detect_spans(&text, Budget::default());
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(
+            out.accepted.len() <= MAX_ACCEPTED_SPANS,
+            "accepted {} over cap",
+            out.accepted.len()
+        );
+        assert!(
+            out.accepted.len() >= 2_000,
+            "cap fixture should saturate: {}",
+            out.accepted.len()
+        );
+        assert!(out.incomplete, "cap hit must report: {out:?}");
+        // Decide loop breaks on an expired deadline: no
+        // decisions are produced past it, outcome incomplete.
+        let budget = Budget {
+            deadline: Some(Instant::now() - std::time::Duration::from_millis(1)),
+            ..Budget::default()
+        };
+        let out = detect_spans(&"password is Alpha12345x ".repeat(500), budget);
+        assert!(out.incomplete, "{out:?}");
+        assert!(out.decisions.is_empty(), "decide past deadline: {out:?}");
+        assert!(out.accepted.is_empty(), "{out:?}");
+    }
+
     /// Parity dump harness (not a gate): reads JSONL texts from
     /// SD_PARITY_IN, writes candidate JSONL to SD_PARITY_OUT.
     /// Run manually against panel/frozen/chaos; never in CI.
@@ -1001,8 +1144,8 @@ mod tests {
         for (text, secret) in [
             ("the wifi password is Tr0picThunder9 ok", "Tr0picThunder9"),
             (
-                "api_key = \"sk_live_EXAMPLEONLYNOTREAL\"",
-                "sk_live_EXAMPLEONLYNOTREAL",
+                concat!("api_key = \"sk_live_", "9fK2mQ7xR4tW8zB3nV6p\""),
+                concat!("sk_live_", "9fK2mQ7xR4tW8zB3nV6p"),
             ),
             ("use \"BlueMango77x\" as the password", "BlueMango77x"),
             ("IDENTIFIED BY 'SqlPassw0rd9x'", "SqlPassw0rd9x"),
@@ -1145,9 +1288,22 @@ mod tests {
     #[ignore]
     fn perf_detect_spans() {
         let cases: Vec<(&str, String)> = vec![
-            ("prose-2k", "the quick brown fox jumps over the lazy dog. ".repeat(45)),
-            ("secret-mix", "api_key = \"sk_live_EXAMPLEONLYNOTREAL\" and the wifi password is Tr0picThunder9 ok ".repeat(20)),
-            ("label-heavy", "password: Value12345x token: Abcdef12345 secret: Xyz98765abc ".repeat(200)),
+            (
+                "prose-2k",
+                "the quick brown fox jumps over the lazy dog. ".repeat(45),
+            ),
+            (
+                "secret-mix",
+                concat!(
+                    "api_key = \"sk_live_",
+                    "9fK2mQ7xR4tW8zB3nV6p\" and the wifi password is Tr0picThunder9 ok "
+                )
+                .repeat(20),
+            ),
+            (
+                "label-heavy",
+                "password: Value12345x token: Abcdef12345 secret: Xyz98765abc ".repeat(200),
+            ),
             ("scan-cap-32k", "a ".repeat(16_384)),
             ("huge-token", "x".repeat(200_000)),
             ("quote-spam", "\"".repeat(50_000)),

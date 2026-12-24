@@ -183,13 +183,22 @@ fn label_name(v: &str) -> bool {
 }
 
 /// harness2 `plain_url`: http(s) URL with no literal secret part.
+/// The scheme match is ASCII case-insensitive on `v` itself:
+/// indexing `v` by a lowercased copy's length panics when a
+/// multi-byte char's lowercase form changes byte length
+/// (U+0130 expands, U+212A shrinks).
 fn plain_url(cand: &str) -> bool {
     let v = strip(cand);
-    let low = v.to_lowercase();
-    let rest = if let Some(r) = low.strip_prefix("https://") {
-        &v[v.len() - r.len()..]
-    } else if let Some(r) = low.strip_prefix("http://") {
-        &v[v.len() - r.len()..]
+    let rest = if v
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &v[8..]
+    } else if v
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &v[7..]
     } else {
         return false;
     };
@@ -997,6 +1006,8 @@ fn neg2(cand: &Candidate, original: &str) -> bool {
 /// [`ArmDecision::f2_outcome`]): a hard shell veto is `Vetoed`
 /// even with no NN score, while a missing score with no hard veto
 /// (including a rescue-eligible ID-family veto) is `FailOpen`.
+/// A `vf5`-source candidate has no baseline/rescue path, so any
+/// shell veto on it is `Vetoed` too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArmOutcome {
     Accepted(&'static str),
@@ -1040,6 +1051,15 @@ impl ArmDecision {
                 Some(reason) => ArmOutcome::Vetoed(reason),
                 None => ArmOutcome::NotFlagged,
             },
+            // `vf5`-source: baseline never consulted
+            // (`f2_outcome` is `None`; hard-protect returned
+            // above), and the support arms require no shell
+            // veto, so any shell veto here — ID-family
+            // included, there is no rescue path — is a
+            // positive veto, not fail-open/not-flagged.
+            None if self.f2_outcome.is_none() && self.shell.veto_reason.is_some() => {
+                ArmOutcome::Vetoed(self.shell.veto_reason.expect("checked is_some"))
+            }
             None if self.f2_outcome == Some(F2Outcome::FailOpen)
                 || nn.is_none_or(|p| !p.is_finite() || !(0.0..=1.0).contains(&p)) =>
             {
@@ -1196,6 +1216,101 @@ mod tests {
         assert_eq!(
             hard_protect("https://svc:UrlPassw0rd99@db.internal/app", "", ""),
             None
+        );
+    }
+
+    #[test]
+    fn plain_url_unicode_lowercase_length_no_panic() {
+        // Eli BLOCK #347 HIGH1: indexing `v` by the lowercased
+        // copy's length underflowed when U+0130's lowercase
+        // expands (i + combining dot) and sliced mid-char when
+        // U+212A KELVIN SIGN shrinks to 'k'. Both are plain
+        // URLs (host only, no secret part): protected, no panic.
+        for cand in [
+            format!("https://{}", "\u{130}".repeat(10)),
+            format!("https://{}", "\u{212A}".repeat(4)),
+            format!("http://{}", "\u{130}".repeat(10)),
+            "HTTPS://docs.internal/guide".to_string(),
+            "HtTp://docs.internal".to_string(),
+        ] {
+            assert_eq!(hard_protect(&cand, "", ""), Some("plain-url"), "{cand:?}");
+        }
+        // Secret-bearing URLs stay unprotected at any scheme case.
+        assert_eq!(
+            hard_protect("HTTPS://svc:UrlPassw0rd99@db.internal/app", "", ""),
+            None
+        );
+        assert_eq!(
+            hard_protect("https://db.internal/app?api_key=QueryVal12345", "", ""),
+            None
+        );
+        // Full decide path on the repro candidate.
+        let cand_text = format!("https://{}", "\u{130}".repeat(10));
+        let cand = Candidate {
+            value: cand_text.clone(),
+            before: String::new(),
+            after: String::new(),
+            prio: 0,
+            source: "test",
+            span: span_for(&cand_text, &cand_text),
+        };
+        let d = decide7_at(&cand, Some(0.99), &cand_text);
+        assert!(!d.accepted);
+        assert_eq!(d.outcome(Some(0.99)), ArmOutcome::Protected("plain-url"));
+    }
+
+    #[test]
+    fn vf5_shell_veto_outcome_is_vetoed() {
+        // vf5-source: no baseline, no rescue; a shell veto is a
+        // positive Vetoed outcome at any score (or none), never
+        // FailOpen/NotFlagged. Bare UUID = hard shell veto;
+        // client_id value = ID-family veto (rescue-eligible for
+        // baseline candidates, still vetoed here).
+        for (text, value) in [
+            (
+                "id: 550e8400-e29b-41d4-a716-446655440000",
+                "550e8400-e29b-41d4-a716-446655440000",
+            ),
+            ("client_id = a1b2c3d4e5f6a7b8c9d0", "a1b2c3d4e5f6a7b8c9d0"),
+        ] {
+            let start = text.find(value).unwrap();
+            let cand = Candidate {
+                value: value.into(),
+                before: text[..start].into(),
+                after: String::new(),
+                prio: 0,
+                source: "vf5",
+                span: span_for(value, text),
+            };
+            for nn in [None, Some(f32::NAN), Some(0.05), Some(0.99)] {
+                let d = decide7_at(&cand, nn, text);
+                assert!(!d.accepted, "{value} nn={nn:?} {d:?}");
+                assert_eq!(d.f2_outcome, None, "vf5 baseline invisible");
+                assert_eq!(
+                    d.outcome(nn),
+                    ArmOutcome::Vetoed(d.shell.veto_reason.expect("shell veto")),
+                    "{value} nn={nn:?}"
+                );
+            }
+        }
+        // vf5 with no shell veto: missing score is FailOpen,
+        // low score is NotFlagged (unchanged).
+        let text = "use \"BlueMango77x\" as the password";
+        let cand = Candidate {
+            value: "BlueMango77x".into(),
+            before: "use \"".into(),
+            after: "\" as the password".into(),
+            prio: 0,
+            source: "vf5",
+            span: span_for("BlueMango77x", text),
+        };
+        assert_eq!(
+            decide7_at(&cand, None, text).outcome(None),
+            ArmOutcome::FailOpen
+        );
+        assert_eq!(
+            decide7_at(&cand, Some(0.05), text).outcome(Some(0.05)),
+            ArmOutcome::NotFlagged
         );
     }
 

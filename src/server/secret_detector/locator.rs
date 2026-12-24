@@ -15,6 +15,12 @@
 use std::time::Instant;
 
 pub const MAX_SCAN_BYTES: usize = 256 * 1024;
+/// Hard cap on the value being located, enforced inside
+/// `locate` itself (not just by callers): an over-cap value
+/// returns no ranges with `incomplete = true`, never a
+/// quadratic scan. Matches the canonical-value cap in
+/// `detect_spans`.
+pub const MAX_VALUE_CHARS: usize = 1024;
 const MAX_RANGES: usize = 4096;
 const MAX_ENCODED_SPANS: usize = 64;
 const MAX_FRAGMENT_OCC: usize = 8192;
@@ -44,15 +50,34 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>, incomplete: &mut bool) -> Vec<(
     out
 }
 
-fn exact_all(text: &str, value: &str, cap: &mut bool) -> Vec<(usize, usize)> {
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+fn exact_all(
+    text: &str,
+    value: &str,
+    cap: &mut bool,
+    deadline: Option<Instant>,
+    timed_out: &mut bool,
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     if value.is_empty() {
         return out;
     }
     let mut from = 0usize;
+    let mut hits = 0usize;
     while from <= text.len() {
+        // `find` itself is a linear substring search; the
+        // deadline is rechecked between hits (a value repeated
+        // everywhere must not run past it).
+        if hits.is_multiple_of(1024) && expired(deadline) {
+            *timed_out = true;
+            break;
+        }
         match text[from..].find(value) {
             Some(i) => {
+                hits += 1;
                 let s = from + i;
                 out.push((s, s + value.len()));
                 if out.len() >= MAX_RANGES {
@@ -90,7 +115,63 @@ fn mapped_of(text: &str) -> Mapped {
     Mapped { chars, src }
 }
 
-fn sep_search(m: &Mapped, value: &str, cap: &mut bool) -> Vec<(usize, usize)> {
+/// KMP substring search over char slices: O(hay + needle),
+/// overlapping matches included. `on_match(start)` returns
+/// false to stop early (range cap). The deadline is checked
+/// inside the scan loop, not just between tiers, so a
+/// pathological hay/needle pair cannot run past it; expiry
+/// sets `timed_out` and stops.
+fn kmp_search(
+    hay: &[char],
+    needle: &[char],
+    deadline: Option<Instant>,
+    timed_out: &mut bool,
+    on_match: &mut dyn FnMut(usize) -> bool,
+) {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return;
+    }
+    // Prefix function: longest proper prefix that is also a
+    // suffix, for each needle prefix.
+    let mut pi = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = pi[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut k = 0usize;
+    for (i, &c) in hay.iter().enumerate() {
+        if i.is_multiple_of(8192) && expired(deadline) {
+            *timed_out = true;
+            return;
+        }
+        while k > 0 && c != needle[k] {
+            k = pi[k - 1];
+        }
+        if c == needle[k] {
+            k += 1;
+        }
+        if k == needle.len() {
+            if !on_match(i + 1 - needle.len()) {
+                return;
+            }
+            k = pi[k - 1];
+        }
+    }
+}
+
+fn sep_search(
+    m: &Mapped,
+    value: &str,
+    cap: &mut bool,
+    deadline: Option<Instant>,
+    timed_out: &mut bool,
+) -> Vec<(usize, usize)> {
     let sv: Vec<char> = value
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -111,25 +192,31 @@ fn sep_search(m: &Mapped, value: &str, cap: &mut bool) -> Vec<(usize, usize)> {
     if stripped.len() < sv.len() {
         return out;
     }
-    for i in 0..=(stripped.len() - sv.len()) {
-        if stripped[i..i + sv.len()] == sv[..] {
-            let j = i + sv.len() - 1;
-            let (s, _, sci) = m.src[pos[i]];
-            let (_, e, eci) = m.src[pos[j]];
-            let tspan = pos[j] - pos[i] + 1;
-            let src_chars = eci.saturating_sub(sci) + 1;
-            if s < e
-                && tspan <= 3 * vlen + 16
-                && (sv.len() as f64) / (tspan as f64) >= 0.34
-                && src_chars <= 8 * vlen + 64
-            {
-                out.push((s, e));
-                if out.len() >= MAX_RANGES {
-                    *cap = true;
-                    break;
-                }
+    // Linear substring search over the stripped text; the
+    // naive per-offset slice compare was O(text x value) on
+    // e.g. 'a'*N against 'a'*1023 + 'b'.
+    let mut capped = false;
+    kmp_search(&stripped, &sv, deadline, timed_out, &mut |i| {
+        let j = i + sv.len() - 1;
+        let (s, _, sci) = m.src[pos[i]];
+        let (_, e, eci) = m.src[pos[j]];
+        let tspan = pos[j] - pos[i] + 1;
+        let src_chars = eci.saturating_sub(sci) + 1;
+        if s < e
+            && tspan <= 3 * vlen + 16
+            && (sv.len() as f64) / (tspan as f64) >= 0.34
+            && src_chars <= 8 * vlen + 64
+        {
+            out.push((s, e));
+            if out.len() >= MAX_RANGES {
+                capped = true;
+                return false;
             }
         }
+        true
+    });
+    if capped {
+        *cap = true;
     }
     out
 }
@@ -276,7 +363,12 @@ fn parse_escape(chars: &[char], i: usize) -> Option<(Option<char>, usize)> {
 
 /// Unescape into segments (main text, then each byte/decimal array run).
 /// Segments are searched independently: no cross-boundary matches.
-fn unescape_segments(text: &str) -> Vec<Mapped> {
+/// Returns `(segments, timed_out)`; on deadline expiry the
+/// segments are partial and the caller must not cache them as
+/// complete. All scans are linear: a long array run is consumed
+/// (or split into good sub-runs) in one pass, never rescanned
+/// from each element.
+fn unescape_segments(text: &str, deadline: Option<Instant>) -> (Vec<Mapped>, bool) {
     let base = mapped_of(text);
     let mut main = Mapped {
         chars: Vec::new(),
@@ -284,6 +376,9 @@ fn unescape_segments(text: &str) -> Vec<Mapped> {
     };
     let mut i = 0usize;
     while i < base.chars.len() {
+        if i.is_multiple_of(8192) && expired(deadline) {
+            return (vec![main], true);
+        }
         if let Some((ch, consumed)) = parse_escape(&base.chars, i) {
             if let Some(c) = ch {
                 if (32..127).contains(&(c as u32)) || c == '\n' || c == '\t' {
@@ -310,113 +405,156 @@ fn unescape_segments(text: &str) -> Vec<Mapped> {
     let mut segs = vec![main];
     // byte / decimal arrays: (0xNN[, ]+){7,}0xNN and (\d{2,3}[, ]+){7,}\d{2,3}
     for hex_mode in [true, false] {
-        let mut idx = 0usize;
-        while idx < base.chars.len() {
-            // parse one element at idx
-            let elem = |p: usize| -> Option<(u32, usize)> {
-                if hex_mode {
-                    if base.chars.get(p) == Some(&'0')
-                        && matches!(base.chars.get(p + 1), Some('x') | Some('X'))
-                    {
-                        let mut v = 0u32;
-                        let mut n = 0;
-                        while n < 2 {
-                            match base.chars.get(p + 2 + n).and_then(|c| hex_val(*c)) {
-                                Some(d) => {
-                                    v = v * 16 + d;
-                                    n += 1;
-                                }
-                                None => break,
-                            }
-                        }
-                        if n >= 1 {
-                            return Some((v, 2 + n));
-                        }
-                    }
-                    None
-                } else {
+        // parse one element at p: (value, char length)
+        let elem = |p: usize| -> Option<(u32, usize)> {
+            if hex_mode {
+                if base.chars.get(p) == Some(&'0')
+                    && matches!(base.chars.get(p + 1), Some('x') | Some('X'))
+                {
                     let mut v = 0u32;
                     let mut n = 0;
-                    while n < 3 {
-                        match base.chars.get(p + n).and_then(|c| c.to_digit(10)) {
+                    while n < 2 {
+                        match base.chars.get(p + 2 + n).and_then(|c| hex_val(*c)) {
                             Some(d) => {
-                                v = v * 10 + d;
+                                v = v * 16 + d;
                                 n += 1;
                             }
                             None => break,
                         }
                     }
-                    if (2..=3).contains(&n) {
-                        Some((v, n))
-                    } else {
-                        None
+                    if n >= 1 {
+                        return Some((v, 2 + n));
                     }
                 }
-            };
-            if let Some((v0, l0)) = elem(idx) {
-                let mut elems = vec![(v0, idx, idx + l0)];
-                let mut p = idx + l0;
-                loop {
-                    let mut q = p;
-                    let mut saw_sep = false;
-                    while q < base.chars.len()
-                        && (base.chars[q].is_whitespace() || base.chars[q] == ',')
-                    {
-                        saw_sep = true;
-                        q += 1;
-                    }
-                    if !saw_sep {
-                        break;
-                    }
-                    match elem(q) {
-                        Some((v, l)) => {
-                            elems.push((v, q, q + l));
-                            p = q + l;
+                None
+            } else {
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 3 {
+                    match base.chars.get(p + n).and_then(|c| c.to_digit(10)) {
+                        Some(d) => {
+                            v = v * 10 + d;
+                            n += 1;
                         }
                         None => break,
                     }
                 }
-                if elems.len() >= 8 && elems.iter().all(|&(v, _, _)| (32..127).contains(&v)) {
-                    let mut seg = Mapped {
-                        chars: Vec::new(),
-                        src: Vec::new(),
-                    };
-                    for (v, s, e) in &elems {
-                        if let Some(c) = char::from_u32(*v) {
-                            seg.chars.push(c);
-                            seg.src
-                                .push((base.src[*s].0, base.src[e - 1].1, base.src[*s].2));
-                        }
-                    }
-                    segs.push(seg);
-                    idx = p;
-                    continue;
+                if (2..=3).contains(&n) {
+                    Some((v, n))
+                } else {
+                    None
                 }
             }
-            idx += 1;
+        };
+        let mut idx = 0usize;
+        while idx < base.chars.len() {
+            if idx.is_multiple_of(8192) && expired(deadline) {
+                return (segs, true);
+            }
+            let Some((v0, l0)) = elem(idx) else {
+                idx += 1;
+                continue;
+            };
+            // One maximal run: elem ([,\s]+ elem)*
+            let mut elems = vec![(v0, idx, idx + l0)];
+            let mut p = idx + l0;
+            loop {
+                let mut q = p;
+                let mut saw_sep = false;
+                while q < base.chars.len()
+                    && (base.chars[q].is_whitespace() || base.chars[q] == ',')
+                {
+                    saw_sep = true;
+                    q += 1;
+                }
+                if !saw_sep {
+                    break;
+                }
+                match elem(q) {
+                    Some((v, l)) => {
+                        elems.push((v, q, q + l));
+                        p = q + l;
+                        if elems.len().is_multiple_of(8192) && expired(deadline) {
+                            return (segs, true);
+                        }
+                    }
+                    None => break,
+                }
+            }
+            if elems.len() < 8 {
+                // Short run: an overlapping start inside it may
+                // still form a run (e.g. "1234, 65, ..."), and
+                // rescanning is bounded by the short run length.
+                idx += 1;
+                continue;
+            }
+            // Long run: emit each maximal sub-run of >= 8
+            // printable values as a segment, then jump past the
+            // whole run. (The old code rescanned the run from
+            // every element when any value was unprintable —
+            // "99, ".repeat(N) + "10" was O(N^2) — and emitted
+            // only a suffix after the last bad value; emitting
+            // every good sub-run is a masking-only superset: a
+            // sub-run is a genuine byte-array occurrence.)
+            let mut run_start = 0usize;
+            for k in 0..=elems.len() {
+                let good = k < elems.len() && (32..127).contains(&elems[k].0);
+                if !good {
+                    if k - run_start >= 8 {
+                        let mut seg = Mapped {
+                            chars: Vec::new(),
+                            src: Vec::new(),
+                        };
+                        for (v, s0, e0) in &elems[run_start..k] {
+                            if let Some(c) = char::from_u32(*v) {
+                                seg.chars.push(c);
+                                seg.src.push((
+                                    base.src[*s0].0,
+                                    base.src[e0 - 1].1,
+                                    base.src[*s0].2,
+                                ));
+                            }
+                        }
+                        segs.push(seg);
+                    }
+                    run_start = k + 1;
+                }
+            }
+            idx = p;
         }
     }
-    segs
+    (segs, false)
 }
 
-fn mapped_exact(m: &Mapped, value: &str, cap: &mut bool) -> Vec<(usize, usize)> {
+fn mapped_exact(
+    m: &Mapped,
+    value: &str,
+    cap: &mut bool,
+    deadline: Option<Instant>,
+    timed_out: &mut bool,
+) -> Vec<(usize, usize)> {
     let vc: Vec<char> = value.chars().collect();
     let mut out = Vec::new();
     if vc.is_empty() || m.chars.len() < vc.len() {
         return out;
     }
-    for i in 0..=(m.chars.len() - vc.len()) {
-        if m.chars[i..i + vc.len()] == vc[..] {
-            let s = m.src[i].0;
-            let e = m.src[i + vc.len() - 1].1;
-            if s < e {
-                out.push((s, e));
-                if out.len() >= MAX_RANGES {
-                    *cap = true;
-                    break;
-                }
+    // Linear KMP search; the naive per-offset slice compare
+    // was O(text x value).
+    let mut capped = false;
+    kmp_search(&m.chars, &vc, deadline, timed_out, &mut |i| {
+        let s = m.src[i].0;
+        let e = m.src[i + vc.len() - 1].1;
+        if s < e {
+            out.push((s, e));
+            if out.len() >= MAX_RANGES {
+                capped = true;
+                return false;
             }
         }
+        true
+    });
+    if capped {
+        *cap = true;
     }
     out
 }
@@ -694,7 +832,13 @@ fn rot13(text: &str) -> String {
         .collect()
 }
 
-fn fragment_cluster(text: &str, value: &str, incomplete: &mut bool) -> Vec<(usize, usize)> {
+fn fragment_cluster(
+    text: &str,
+    value: &str,
+    incomplete: &mut bool,
+    deadline: Option<Instant>,
+    timed_out: &mut bool,
+) -> Vec<(usize, usize)> {
     let vc: Vec<char> = value.chars().collect();
     let frag = 8usize;
     // Bounded-work deviation: fragment fallback is O(len x text);
@@ -704,14 +848,23 @@ fn fragment_cluster(text: &str, value: &str, incomplete: &mut bool) -> Vec<(usiz
     }
     let mut occ: Vec<(usize, usize)> = Vec::new(); // (byte_start, value_pos)
     for i in 0..=(vc.len() - frag) {
+        if expired(deadline) {
+            *timed_out = true;
+            *incomplete = true;
+            return Vec::new();
+        }
         let piece: String = vc[i..i + frag].iter().collect();
         let mut cap = false;
-        for (s, _) in exact_all(text, &piece, &mut cap) {
+        for (s, _) in exact_all(text, &piece, &mut cap, deadline, timed_out) {
             occ.push((s, i));
             if occ.len() >= MAX_FRAGMENT_OCC {
                 *incomplete = true;
                 break;
             }
+        }
+        if *timed_out {
+            *incomplete = true;
+            return Vec::new();
         }
         if occ.len() >= MAX_FRAGMENT_OCC {
             break;
@@ -723,29 +876,70 @@ fn fragment_cluster(text: &str, value: &str, incomplete: &mut bool) -> Vec<(usiz
     occ.sort_unstable();
     let need = (0.6 * vc.len() as f64).ceil() as usize;
     let window = 2 * value.len();
+    // Sliding window over occurrences sorted by start: for
+    // each left occurrence, the first right occurrence whose
+    // fragments cover `need` value chars gives that left's
+    // hull; the right pointer only moves forward as left
+    // advances (removing the left fragment cannot lower the
+    // right needed), so this is O(occ x frag), not O(occ^2)
+    // with a fresh coverage vec per left.
     let mut best: Option<(usize, usize)> = None;
+    let mut cover = vec![0usize; vc.len()];
+    let mut covered = 0usize;
+    let mut right: Option<usize> = None; // last included index
     for a in 0..occ.len() {
-        let mut covered = vec![false; vc.len()];
-        let mut count = 0usize;
-        for &(s, i) in &occ[a..] {
-            if s - occ[a].0 > window {
+        if a.is_multiple_of(1024) && expired(deadline) {
+            *timed_out = true;
+            *incomplete = true;
+            break;
+        }
+        // Extend right until covered or window exhausted.
+        loop {
+            if covered >= need {
                 break;
             }
-            for slot in &mut covered[i..i + frag] {
-                if !*slot {
-                    *slot = true;
-                    count += 1;
-                }
+            let next = right.map_or(a, |r| r + 1);
+            if next >= occ.len() || occ[next].0 - occ[a].0 > window {
+                break;
             }
-            if count >= need {
+            let i = occ[next].1;
+            for slot in &mut cover[i..i + frag] {
+                if *slot == 0 {
+                    covered += 1;
+                }
+                *slot += 1;
+            }
+            right = Some(next);
+        }
+        if covered >= need {
+            if let Some(r) = right {
+                let i = occ[r].1;
                 let hull = (
                     occ[a].0,
-                    s + vc[i..i + frag].iter().map(|c| c.len_utf8()).sum::<usize>(),
+                    occ[r].0 + vc[i..i + frag].iter().map(|c| c.len_utf8()).sum::<usize>(),
                 );
                 if best.is_none_or(|b| hull.1 - hull.0 < b.1 - b.0) {
                     best = Some(hull);
                 }
-                break;
+            }
+        }
+        // Slide left past occ[a] before the next iteration.
+        match right {
+            Some(r) if r >= a => {
+                let i = occ[a].1;
+                for slot in &mut cover[i..i + frag] {
+                    *slot -= 1;
+                    if *slot == 0 {
+                        covered -= 1;
+                    }
+                }
+            }
+            _ => {
+                // Nothing included for this left (window empty
+                // or right fell behind); reset for the next.
+                right = None;
+                covered = 0;
+                cover.iter_mut().for_each(|c| *c = 0);
             }
         }
     }
@@ -783,6 +977,10 @@ impl<'a> Locator<'a> {
     }
 
     /// Complete-mode locate: all tiers, fragment fallback only.
+    /// The value cap and the deadline are enforced here, inside
+    /// every tier's scan loop, so no caller can trigger an
+    /// unbounded or deadline-blind search: expiry returns the
+    /// ranges found so far with `timed_out`/`incomplete` set.
     pub fn locate(&mut self, value: &str, deadline: Option<Instant>) -> LocateResult {
         let mut incomplete = self.truncated;
         let mut timed_out = false;
@@ -793,70 +991,123 @@ impl<'a> Locator<'a> {
                 timed_out,
             };
         }
-        let expired = |d: Option<Instant>| d.is_some_and(|x| Instant::now() >= x);
+        if value.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS {
+            // Over-cap value: reported, never scanned for.
+            return LocateResult {
+                ranges: Vec::new(),
+                incomplete: true,
+                timed_out,
+            };
+        }
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut cap = false;
-        ranges.extend(exact_all(self.text, value, &mut cap));
-        if self.mapped.is_none() {
+        ranges.extend(exact_all(
+            self.text,
+            value,
+            &mut cap,
+            deadline,
+            &mut timed_out,
+        ));
+        if self.mapped.is_none() && !timed_out && !expired(deadline) {
             self.mapped = Some(mapped_of(self.text));
         }
         if let Some(m) = &self.mapped {
-            ranges.extend(sep_search(m, value, &mut cap));
+            ranges.extend(sep_search(m, value, &mut cap, deadline, &mut timed_out));
         }
-        if expired(deadline) {
-            timed_out = true;
-            incomplete = true;
+        if timed_out || expired(deadline) {
             return LocateResult {
                 ranges: merge_ranges(ranges, &mut incomplete),
-                incomplete,
-                timed_out,
+                incomplete: true,
+                timed_out: true,
             };
         }
+        // Unescape segments are cached only when built
+        // complete; a deadline-truncated build is used for
+        // this call only and rebuilt next time.
+        let mut fresh_segs: Option<Vec<Mapped>> = None;
         if self.unescape.is_none() {
-            self.unescape = Some(unescape_segments(self.text));
-        }
-        if let Some(segs) = &self.unescape {
-            for seg in segs {
-                ranges.extend(mapped_exact(seg, value, &mut cap));
-                ranges.extend(sep_search(seg, value, &mut cap));
+            let (built, build_timed_out) = unescape_segments(self.text, deadline);
+            if build_timed_out {
+                timed_out = true;
+                fresh_segs = Some(built);
+            } else {
+                self.unescape = Some(built);
             }
         }
-        if expired(deadline) {
-            timed_out = true;
-            incomplete = true;
+        let segs: &[Mapped] = match (&fresh_segs, &self.unescape) {
+            (Some(fresh), _) => fresh,
+            (None, Some(cached)) => cached,
+            (None, None) => &[],
+        };
+        for seg in segs {
+            ranges.extend(mapped_exact(seg, value, &mut cap, deadline, &mut timed_out));
+            if timed_out {
+                break;
+            }
+            ranges.extend(sep_search(seg, value, &mut cap, deadline, &mut timed_out));
+            if timed_out {
+                break;
+            }
+        }
+        if timed_out || expired(deadline) {
             return LocateResult {
                 ranges: merge_ranges(ranges, &mut incomplete),
-                incomplete,
-                timed_out,
+                incomplete: true,
+                timed_out: true,
             };
         }
         ranges.extend(encoded_all(self.text, value, deadline, &mut incomplete));
+        if expired(deadline) {
+            return LocateResult {
+                ranges: merge_ranges(ranges, &mut incomplete),
+                incomplete: true,
+                timed_out: true,
+            };
+        }
         if self.rot.is_none() {
             self.rot = Some(rot13(self.text));
         }
         if let Some(rot) = &self.rot {
             if rot != self.text {
-                ranges.extend(exact_all(rot, value, &mut cap));
-                let rm = mapped_of(rot);
-                ranges.extend(sep_search(&rm, value, &mut cap));
+                ranges.extend(exact_all(rot, value, &mut cap, deadline, &mut timed_out));
+                if !timed_out {
+                    let rm = mapped_of(rot);
+                    ranges.extend(sep_search(&rm, value, &mut cap, deadline, &mut timed_out));
+                }
             }
+        }
+        if timed_out || expired(deadline) {
+            return LocateResult {
+                ranges: merge_ranges(ranges, &mut incomplete),
+                incomplete: true,
+                timed_out: true,
+            };
         }
         let rev: String = value.chars().rev().collect();
         if rev != value {
-            ranges.extend(exact_all(self.text, &rev, &mut cap));
-            if let Some(m) = &self.mapped {
-                ranges.extend(sep_search(m, &rev, &mut cap));
+            ranges.extend(exact_all(
+                self.text,
+                &rev,
+                &mut cap,
+                deadline,
+                &mut timed_out,
+            ));
+            if !timed_out {
+                if let Some(m) = &self.mapped {
+                    ranges.extend(sep_search(m, &rev, &mut cap, deadline, &mut timed_out));
+                }
             }
         }
         if cap {
             incomplete = true;
         }
         let mut merged = merge_ranges(ranges, &mut incomplete);
-        if merged.is_empty() && !expired(deadline) {
-            let frag = fragment_cluster(self.text, value, &mut incomplete);
+        if merged.is_empty() && !timed_out && !expired(deadline) {
+            let frag =
+                fragment_cluster(self.text, value, &mut incomplete, deadline, &mut timed_out);
             merged = merge_ranges(frag, &mut incomplete);
         }
-        if expired(deadline) {
+        if timed_out || expired(deadline) {
             timed_out = true;
             incomplete = true;
         }
@@ -867,7 +1118,6 @@ impl<'a> Locator<'a> {
         }
     }
 }
-
 pub fn locate_tiered(text: &str, value: &str, deadline: Option<Instant>) -> LocateResult {
     Locator::new(text).locate(value, deadline)
 }
@@ -905,6 +1155,122 @@ mod tests {
         let text = r#"{"k": "Alpha\u00312345Beta67890"}"#;
         let r = ranges(text, "Alpha12345Beta67890");
         assert_eq!(r.len(), 1, "{r:?}");
+    }
+
+    #[test]
+    fn array_run_rescan_is_linear_timed() {
+        // Eli BLOCK #347 HIGH2: "99, ".repeat(N) + "10" made
+        // unescape_segments rescan the whole decimal run from
+        // every element (one unprintable value at the end
+        // failed the all-printable check): O(N^2). Hex form
+        // likewise. Both must now complete in one pass.
+        for text in [
+            "99, ".repeat(20_000) + "10",
+            "0x63, ".repeat(20_000) + "0x0a",
+            "99, ".repeat(20_000) + "98",
+        ] {
+            let start = Instant::now();
+            let res = locate_tiered(&text, "Alpha12345Beta", None);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "array run scan took {:?}",
+                start.elapsed()
+            );
+            assert!(res.ranges.is_empty(), "{res:?}");
+        }
+        // A genuine decimal byte array still locates, and a
+        // good sub-run after a bad value is found too.
+        let codes: Vec<String> = "Alpha12345Beta".bytes().map(|b| b.to_string()).collect();
+        let text = format!("arr = [{}]", codes.join(", "));
+        let r = ranges(&text, "Alpha12345Beta");
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(text[r[0].0..r[0].1].starts_with("65"));
+        let text = format!("10, {}", codes.join(", "));
+        let r = ranges(&text, "Alpha12345Beta");
+        assert_eq!(r.len(), 1, "sub-run after bad value: {r:?}");
+        // Hex byte array form.
+        let hex: Vec<String> = "Alpha12345Beta"
+            .bytes()
+            .map(|b| format!("0x{b:02x}"))
+            .collect();
+        let text = format!("arr = [{}]", hex.join(", "));
+        let r = ranges(&text, "Alpha12345Beta");
+        assert_eq!(r.len(), 1, "hex array: {r:?}");
+    }
+
+    #[test]
+    fn sep_and_mapped_search_linear_timed() {
+        // Naive per-offset slice compare was O(text x value):
+        // 'a'*N against 'a'*1023 + 'b' (value at the cap).
+        let text = "a".repeat(200_000);
+        let value = "a".repeat(MAX_VALUE_CHARS - 1) + "b";
+        let start = Instant::now();
+        let res = locate_tiered(&text, &value, None);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "sep/mapped scan took {:?}",
+            start.elapsed()
+        );
+        assert!(res.ranges.is_empty(), "{res:?}");
+        // Overlapping matches still all found (KMP): value
+        // repeated with overlap in separator-joined form.
+        let text = "Alpha-12345-Beta-67890 and Alpha12345Beta67890";
+        let r = ranges(text, "Alpha12345Beta67890");
+        assert_eq!(r.len(), 2, "{r:?}");
+    }
+
+    #[test]
+    fn value_cap_enforced_inside_locate() {
+        // Over-cap values are reported incomplete, never
+        // scanned for, however long they are.
+        let text = "a".repeat(10_000);
+        for value in ["a".repeat(MAX_VALUE_CHARS + 1), "a".repeat(100_000)] {
+            let start = Instant::now();
+            let res = locate_tiered(&text, &value, None);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            assert!(res.ranges.is_empty(), "{res:?}");
+            assert!(res.incomplete, "over-cap must report: {res:?}");
+            assert!(!res.timed_out);
+        }
+        // At-cap value still locates.
+        let value = "Ab1".repeat(341) + "x";
+        assert_eq!(value.chars().count(), MAX_VALUE_CHARS);
+        let text = format!("k = {value} end");
+        let r = ranges(&text, &value);
+        assert_eq!(r.len(), 1, "{r:?}");
+    }
+
+    #[test]
+    fn deadline_checked_inside_scan_loops() {
+        // Expired deadline: locate stops inside the first
+        // tier, reports timed_out, and returns fast even on a
+        // pathological text/value pair.
+        let text = "a".repeat(200_000);
+        let value = "a".repeat(500) + "b";
+        let start = Instant::now();
+        let res = locate_tiered(
+            &text,
+            &value,
+            Some(Instant::now() - std::time::Duration::from_millis(1)),
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(res.timed_out, "{res:?}");
+        assert!(res.incomplete, "{res:?}");
+        // Deadline expiring mid-scan (array-run text) also
+        // reports instead of running to completion blind.
+        let text = "99, ".repeat(60_000) + "10";
+        let start = Instant::now();
+        let res = locate_tiered(
+            &text,
+            "Alpha12345Beta",
+            Some(Instant::now() + std::time::Duration::from_millis(1)),
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "deadline-blind scan took {:?}",
+            start.elapsed()
+        );
+        assert!(res.incomplete || res.ranges.is_empty(), "{res:?}");
     }
 
     #[test]

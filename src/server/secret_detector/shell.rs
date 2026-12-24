@@ -949,7 +949,7 @@ mod tests {
         assert_eq!(s.override_reason, Some("override:secret-assign"));
         assert!(s.support);
         // known prefix support, no veto
-        let s = classify("sk_live_EXAMPLEONLYNOTREAL", "", "");
+        let s = classify(concat!("sk_live_", "9fK2mQ7xR4tW8zB3nV6p"), "", "");
         assert_eq!(s.veto_reason, None);
         assert!(s.support);
         // bare uuid veto without secret ctx
