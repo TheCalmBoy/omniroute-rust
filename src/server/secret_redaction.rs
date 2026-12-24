@@ -3368,6 +3368,44 @@ fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
 /// invisible. Tool-argument deltas flush pending text first and pass
 /// through labelled when tool-call restore is turned off.
 ///
+/// Bounds for response transformation (ERIS1-04). The buffer cap
+/// matches the request body cap (`DEFAULT_MAX_BODY_BYTES`, 32MiB):
+/// a whole-body or single-event buffer larger than anything the
+/// gateway accepts inbound is refused instead of wedging memory.
+/// The decoded-feed cap bounds one frame's expansion (a zip bomb
+/// in a single frame); long streams stay legal because the cap is
+/// per feed, not per response. The holdback cap is the hard stop
+/// for a suspect unterminated secret suffix (ERIS1-13): beyond it
+/// the stream fails closed rather than emitting the tail verbatim
+/// or holding without bound. Channel and output-entry caps bound
+/// per-stream state a crafted provider can otherwise grow forever.
+const MAX_RESPONSE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECODED_FEED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STREAM_HOLDBACK_BYTES: usize = 256 * 1024;
+const MAX_STREAM_CHANNELS: usize = 1024;
+const MAX_OUTPUT_VAULT_ENTRIES: usize = 8192;
+
+#[derive(Clone, Copy)]
+struct RestoreLimits {
+    buffer_bytes: usize,
+    decoded_feed_bytes: usize,
+    holdback_bytes: usize,
+    channels: usize,
+    output_entries: usize,
+}
+
+impl Default for RestoreLimits {
+    fn default() -> Self {
+        Self {
+            buffer_bytes: MAX_RESPONSE_BUFFER_BYTES,
+            decoded_feed_bytes: MAX_DECODED_FEED_BYTES,
+            holdback_bytes: MAX_STREAM_HOLDBACK_BYTES,
+            channels: MAX_STREAM_CHANNELS,
+            output_entries: MAX_OUTPUT_VAULT_ENTRIES,
+        }
+    }
+}
+
 /// Streaming body decoder for encoded upstream replies. An encoded
 /// body used to bypass output masking entirely: gzip the secret
 /// and it sailed through. Decode, mask, send identity.
@@ -3378,32 +3416,50 @@ enum BodyDecoder {
 }
 
 impl BodyDecoder {
-    fn feed(&mut self, chunk: &[u8]) -> std::io::Result<Vec<u8>> {
+    /// Decode one frame, refusing expansion past `cap`. Input is
+    /// fed in small slices and drained after each, so the cap is
+    /// checked before a bomb frame has fully expanded into memory
+    /// (one slice's expansion is the transient overshoot).
+    fn feed(&mut self, chunk: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
         use std::io::Write;
-        match self {
-            Self::Gzip(d) => {
-                d.write_all(chunk)?;
-                Ok(std::mem::take(d.get_mut()))
+        let mut out = Vec::new();
+        for slice in chunk.chunks(4096) {
+            match self {
+                Self::Gzip(d) => d.write_all(slice)?,
+                Self::Deflate(d) => d.write_all(slice)?,
+                Self::Brotli(d) => d.write_all(slice)?,
             }
-            Self::Deflate(d) => {
-                d.write_all(chunk)?;
-                Ok(std::mem::take(d.get_mut()))
+            let drained = match self {
+                Self::Gzip(d) => std::mem::take(d.get_mut()),
+                Self::Deflate(d) => std::mem::take(d.get_mut()),
+                Self::Brotli(d) => std::mem::take(d.get_mut()),
+            };
+            if out.len() + drained.len() > cap {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decoded upstream frame exceeds secret-redaction buffer cap; refusing to forward uninspected",
+                ));
             }
-            Self::Brotli(d) => {
-                d.write_all(chunk)?;
-                Ok(std::mem::take(d.get_mut()))
-            }
+            out.extend_from_slice(&drained);
         }
+        Ok(out)
     }
 
-    fn finish(self) -> std::io::Result<Vec<u8>> {
-        match self {
+    fn finish(self, cap: usize) -> std::io::Result<Vec<u8>> {
+        let tail = match self {
             Self::Gzip(d) => d.finish(),
             Self::Deflate(d) => d.finish(),
             Self::Brotli(d) => d.into_inner().map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "brotli decode failed")
             }),
+        }?;
+        if tail.len() > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decoded upstream tail exceeds secret-redaction buffer cap; refusing to forward uninspected",
+            ));
         }
+        Ok(tail)
     }
 }
 
@@ -3450,6 +3506,14 @@ fn sse_event_boundary(text: &str) -> Option<usize> {
 }
 
 pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
+    restore_response_with_limits(response, outcome, RestoreLimits::default())
+}
+
+fn restore_response_with_limits(
+    response: Response,
+    outcome: MaskOutcome,
+    limits: RestoreLimits,
+) -> Response {
     if outcome.output_cfg.is_none()
         && !outcome.exact_only
         && (!outcome.restore || outcome.vault.is_empty())
@@ -3543,6 +3607,10 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
             decoder,
             binary,
             byte_pending: Vec::new(),
+            limits,
+            failed: None,
+            queued_bytes: 0,
+            template_bytes: 0,
         },
         move |mut st| {
             let outcome = Arc::clone(&outcome);
@@ -3551,6 +3619,19 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                 loop {
                     if let Some(chunk) = st.outbox.pop_front() {
                         return Some((Ok::<_, axum::Error>(chunk), st));
+                    }
+                    if let Some(message) = st.failed.take() {
+                        // Fail closed (ERIS1-04/13): already-safe
+                        // chunks drained above; the suspect or
+                        // over-cap remainder never emits verbatim.
+                        st.done = true;
+                        return Some((
+                            Err(axum::Error::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                message,
+                            ))),
+                            st,
+                        ));
                     }
                     if st.done {
                         return None;
@@ -3566,7 +3647,9 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                         Some(Ok(frame)) => {
                             if let Ok(data) = frame.into_data() {
                                 let decoded = match &mut st.decoder {
-                                    Some(decoder) => match decoder.feed(&data) {
+                                    Some(decoder) => match decoder
+                                        .feed(&data, st.limits.decoded_feed_bytes)
+                                    {
                                         Ok(bytes) => bytes,
                                         Err(e) => {
                                             st.done = true;
@@ -3576,6 +3659,15 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                                     None => data.to_vec(),
                                 };
                                 if st.binary {
+                                    if st.byte_pending.len() + decoded.len()
+                                        > st.limits.buffer_bytes
+                                    {
+                                        st.failed = Some(
+                                            "upstream binary body exceeds secret-redaction buffer cap; refusing to forward uninspected"
+                                                .to_string(),
+                                        );
+                                        continue;
+                                    }
                                     st.byte_pending.extend_from_slice(&decoded);
                                     // Hold back a tail a split secret
                                     // could still complete in.
@@ -3628,6 +3720,33 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                                         }
                                     }
                                 } else {
+                                    // Whole-body buffering (non-SSE)
+                                    // and single-event buffering
+                                    // (SSE without a boundary inside
+                                    // the cap) are bounded; complete
+                                    // SSE events already in the
+                                    // buffer may still drain.
+                                    let over = if is_sse
+                                        && st.raw_pending.len() + decoded.len()
+                                            > st.limits.buffer_bytes
+                                    {
+                                        let mut probe = st.raw_pending.clone();
+                                        probe.push_str(&String::from_utf8_lossy(&decoded));
+                                        sse_event_boundary(&probe)
+                                            .is_none_or(|end| end > st.limits.buffer_bytes)
+                                    } else if is_sse {
+                                        false
+                                    } else {
+                                        st.raw_pending.len() + decoded.len()
+                                            > st.limits.buffer_bytes
+                                    };
+                                    if over {
+                                        st.failed = Some(
+                                            "upstream body exceeds secret-redaction buffer cap; refusing to forward uninspected"
+                                                .to_string(),
+                                        );
+                                        continue;
+                                    }
                                     st.raw_pending
                                         .push_str(&String::from_utf8_lossy(&decoded));
                                 }
@@ -3640,10 +3759,27 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                         None => {
                             st.done = true;
                             if let Some(decoder) = st.decoder.take() {
-                                match decoder.finish() {
+                                match decoder.finish(st.limits.decoded_feed_bytes) {
                                     Ok(tail) => {
                                         if st.binary {
-                                            st.byte_pending.extend_from_slice(&tail);
+                                            if st.byte_pending.len() + tail.len()
+                                                > st.limits.buffer_bytes
+                                            {
+                                                st.failed = Some(
+                                                    "upstream binary body exceeds secret-redaction buffer cap; refusing to forward uninspected"
+                                                        .to_string(),
+                                                );
+                                            } else {
+                                                st.byte_pending.extend_from_slice(&tail);
+                                            }
+                                        } else if st.raw_pending.len() + tail.len()
+                                            > st.limits.buffer_bytes
+                                            && !is_sse
+                                        {
+                                            st.failed = Some(
+                                                "upstream body exceeds secret-redaction buffer cap; refusing to forward uninspected"
+                                                    .to_string(),
+                                            );
                                         } else {
                                             st.raw_pending.push_str(
                                                 &String::from_utf8_lossy(&tail)
@@ -3676,6 +3812,7 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                                     transform_json_body(&text, &outcome, &mut st.out_vault);
                                 st.outbox.push_back(bytes::Bytes::from(transformed));
                             }
+                            st.check_limits();
                         }
                     }
                 }
@@ -3727,17 +3864,56 @@ struct RestoreState {
     pending: Vec<(Channel, String)>,
     /// Last event seen per channel, to synthesize a carrier event at
     /// flush when held text remains but its events already drained.
-    templates: Vec<(Channel, String, Value)>,
+    /// The trailing size is the source event length, for buffer
+    /// accounting without re-serializing the template.
+    templates: Vec<(Channel, String, Value, usize)>,
     outbox: std::collections::VecDeque<bytes::Bytes>,
     done: bool,
     out_vault: Vault,
     decoder: Option<BodyDecoder>,
     binary: bool,
     byte_pending: Vec<u8>,
+    limits: RestoreLimits,
+    /// Fail-closed stream error, emitted after already-safe
+    /// outbox chunks drain (ERIS1-04/13).
+    failed: Option<String>,
+    /// Source bytes of queued events not yet drained.
+    queued_bytes: usize,
+    /// Source bytes of retained channel templates.
+    template_bytes: usize,
 }
 
 impl RestoreState {
     fn ingest_event(&mut self, event: &str, outcome: &MaskOutcome) {
+        self.ingest_event_inner(event, outcome);
+        self.check_limits();
+    }
+
+    /// Bounded per-stream state (ERIS1-04): queued events, held
+    /// channel text, retained templates, and minted output-vault
+    /// entries may not grow without limit behind a crafted or
+    /// stuck provider stream.
+    fn check_limits(&mut self) {
+        if self.failed.is_some() {
+            return;
+        }
+        let pending_bytes: usize = self.pending.iter().map(|(_, text)| text.len()).sum();
+        if self.queued_bytes + pending_bytes + self.template_bytes > self.limits.buffer_bytes {
+            self.failed = Some(
+                "upstream stream exceeds secret-redaction buffer cap; refusing to forward uninspected"
+                    .to_string(),
+            );
+        } else if self.out_vault.entries.len() > self.limits.output_entries
+            || self.out_vault.kinds.len() > self.limits.output_entries
+        {
+            self.failed = Some(
+                "upstream stream exceeds secret-redaction output vault cap; refusing to forward uninspected"
+                    .to_string(),
+            );
+        }
+    }
+
+    fn ingest_event_inner(&mut self, event: &str, outcome: &MaskOutcome) {
         let (prefix, data) = split_sse_event(event);
         let Some(data) = data else {
             self.flush(outcome);
@@ -3784,18 +3960,37 @@ impl RestoreState {
             match self
                 .templates
                 .iter_mut()
-                .find(|(c, _, _)| c.key == channel.key)
+                .find(|(c, _, _, _)| c.key == channel.key)
             {
-                Some((_, p, j)) => {
+                Some((_, p, j, size)) => {
+                    self.template_bytes = self
+                        .template_bytes
+                        .saturating_sub(*size)
+                        .saturating_add(event.len());
                     *p = prefix.clone();
                     *j = json.clone();
+                    *size = event.len();
                 }
-                None => self
-                    .templates
-                    .push((channel.clone(), prefix.clone(), json.clone())),
+                None => {
+                    if self.templates.len() >= self.limits.channels {
+                        self.failed = Some(
+                            "upstream stream exceeds secret-redaction channel cap; refusing to forward uninspected"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                    self.template_bytes = self.template_bytes.saturating_add(event.len());
+                    self.templates.push((
+                        channel.clone(),
+                        prefix.clone(),
+                        json.clone(),
+                        event.len(),
+                    ));
+                }
             }
             channels.push(channel);
         }
+        self.queued_bytes = self.queued_bytes.saturating_add(event.len());
         self.queue.push(Queued {
             prefix,
             json,
@@ -3825,7 +4020,19 @@ impl RestoreState {
         let mut distribution: Vec<(String, String)> = Vec::new();
         let mut any_safe = false;
         for (channel, held) in self.pending.iter_mut() {
-            let hold = output_holdback(held, outcome, &self.out_vault);
+            let (hold, suspect) = output_holdback(held, outcome, &self.out_vault);
+            if suspect && hold > self.limits.holdback_bytes {
+                // ERIS1-13: an unterminated suspect secret suffix
+                // past the hard cap fails the stream closed. The
+                // old caps drained the identifying head and then
+                // emitted the tail verbatim; holding forever is
+                // the opposite failure. Neither happens now.
+                self.failed = Some(
+                    "upstream stream holds an unterminated secret-shaped suffix past the secret-redaction holdback cap; refusing to forward uninspected"
+                        .to_string(),
+                );
+                return;
+            }
             let safe_len = held.len() - hold;
             if safe_len == 0 {
                 continue;
@@ -3878,8 +4085,11 @@ impl RestoreState {
             .collect();
         self.drain_queue(&distribution, outcome);
         for (key, text) in orphaned {
-            if let Some((channel, prefix, template)) =
-                self.templates.iter().find(|(c, _, _)| c.key == key).cloned()
+            if let Some((channel, prefix, template, _)) = self
+                .templates
+                .iter()
+                .find(|(c, _, _, _)| c.key == key)
+                .cloned()
             {
                 let mut json = template;
                 for (other, _) in extract_delta_slots(&json) {
@@ -3894,6 +4104,7 @@ impl RestoreState {
     }
 
     fn drain_queue(&mut self, distribution: &[(String, String)], outcome: &MaskOutcome) {
+        self.queued_bytes = 0;
         let mut used: Vec<String> = Vec::new();
         for item in std::mem::take(&mut self.queue) {
             let Queued {
@@ -4222,10 +4433,22 @@ fn transform_output_text(
 /// detection that runs to the very end and may grow. Holding the
 /// last token costs one word of stream lag; emitting it could leak
 /// the first half of a split secret unmasked.
-fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usize {
+///
+/// The suspect suffix (token run, unterminated PEM, detection to
+/// the end) is held whole, with no cap here: the old caps drained
+/// the identifying head and emitted the over-cap tail verbatim
+/// (ERIS1-13). `emit_safe` enforces the hard cap on a suspect
+/// suffix by failing the stream closed. The keyword window stays
+/// bounded because a value still arriving past it is a token run
+/// or a detection, both held whole above. Returns the hold and
+/// whether it is a suspect suffix subject to the hard cap; split
+/// labels and known-secret prefixes are bounded by the label or
+/// secret itself and are not suspect.
+fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> (usize, bool) {
     let mut hold = partial_label_suffix(text, outcome);
+    let mut suspect = false;
     if outcome.output_cfg.is_none() && !outcome.exact_only {
-        return hold;
+        return (hold, suspect);
     }
     // Proper prefix of a known secret.
     for (_, secret) in &out_vault.entries {
@@ -4241,7 +4464,7 @@ fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usiz
         }
     }
     if outcome.output_cfg.is_none() {
-        return hold.min(text.len());
+        return (hold.min(text.len()), suspect);
     }
     // Trailing token run (secret characters, no whitespace).
     let run = text
@@ -4253,7 +4476,10 @@ fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usiz
         .last()
         .map(|(at, _)| text.len() - at)
         .unwrap_or(0);
-    hold = hold.max(run.min(8192));
+    if run > hold {
+        hold = run;
+        suspect = true;
+    }
     // Unterminated PEM block, header variants included
     // (dash count/spacing/separators, undashed line start).
     let lower = text.to_ascii_lowercase();
@@ -4263,7 +4489,10 @@ fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usiz
             && suffix.contains("key")
             && !suffix.contains("end")
         {
-            hold = hold.max((text.len() - at).min(16384));
+            if text.len() - at > hold {
+                hold = text.len() - at;
+                suspect = true;
+            }
         }
     }
     // Credential keyword context whose value may still be arriving
@@ -4296,11 +4525,14 @@ fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usiz
                     .rev()
                     .find(|at| text.is_char_boundary(*at))
                     .unwrap_or(0);
-                hold = hold.max((text.len() - from).min(16384));
+                if text.len() - from > hold {
+                    hold = text.len() - from;
+                    suspect = true;
+                }
             }
         }
     }
-    hold.min(text.len())
+    (hold.min(text.len()), suspect)
 }
 
 fn split_sse_event(event: &str) -> (String, Option<String>) {
@@ -7821,21 +8053,295 @@ mod output_redaction_tests {
         assert!(!text.contains("summaryleakvalue"), "{text}");
     }
 
+    async fn body_collect(resp: Response) -> (String, Option<String>) {
+        use futures::StreamExt;
+        let mut stream = resp.into_body().into_data_stream();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => out.extend_from_slice(&bytes),
+                Err(e) => {
+                    return (String::from_utf8_lossy(&out).into_owned(), Some(e.to_string()));
+                }
+            }
+        }
+        (String::from_utf8(out).unwrap(), None)
+    }
+
+    fn test_limits() -> RestoreLimits {
+        RestoreLimits {
+            buffer_bytes: 1_000_000,
+            decoded_feed_bytes: 1_000_000,
+            holdback_bytes: 1_000_000,
+            channels: 1024,
+            output_entries: 8192,
+        }
+    }
+
+    fn sse_delta(content: &str) -> String {
+        let event = json!({"choices": [{"delta": {"content": content}}]});
+        format!("data: {event}\n\n")
+    }
+
+    #[test]
+    fn holdback_over_old_caps_holds_whole_suspect_suffix() {
+        // ERIS1-13: the old caps (token 8192, PEM/detection
+        // 16384) drained the identifying head and emitted the
+        // secret tail verbatim. The suspect suffix is now held
+        // whole; emit_safe enforces the hard cap by failing the
+        // stream instead of leaking.
+        let outcome = outcome(Vault::default(), true);
+        let out_vault = Vault::default();
+        let token = format!("hello {}", "a".repeat(20_000));
+        assert_eq!(
+            output_holdback(&token, &outcome, &out_vault).0,
+            20_000,
+            "over-cap token run must hold whole"
+        );
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n".repeat(600)
+        );
+        assert_eq!(
+            output_holdback(&pem, &outcome, &out_vault).0,
+            pem.len(),
+            "over-cap PEM must hold whole"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_over_cap_pem_tail_never_emits_verbatim() {
+        // >20KiB PEM in small deltas: no body line, above all the
+        // tail canary after the old 16KiB cap, may survive; prose
+        // after the END line still streams.
+        let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk=\n";
+        let tail = "VEFJTFNBQkNERUYwMTIzNDU2Nzg5QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n";
+        let mut chunks: Vec<String> = vec!["-----BEGIN PRIVATE KEY-----\n".to_string()];
+        for _ in 0..30 {
+            chunks.push(line.repeat(10));
+        }
+        chunks.push(tail.to_string());
+        chunks.push("-----END PRIVATE KEY-----\n after".to_string());
+        let events: String = chunks
+            .iter()
+            .map(|chunk| {
+                let event = json!({"choices": [{"delta": {"content": chunk}}]});
+                format!("data: {event}\n\n")
+            })
+            .collect::<Vec<_>>()
+            .concat()
+            + "data: [DONE]\n\n";
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("VEFJTFNBQkNERUY"), "PEM tail leaked: {text}");
+        assert!(!text.contains("QUJDREVGR0hJSktM"), "PEM body leaked: {text}");
+        assert!(text.contains("[SECRET:private-key:"), "PEM label missing: {text}");
+        assert!(text.contains("after"), "prose after PEM lost: {text}");
+    }
+
+    #[tokio::test]
+    async fn stream_over_cap_token_tail_never_emits_verbatim() {
+        // A known-shape token far beyond the old 8192 token-run
+        // cap, split across deltas: the tail must not emit once
+        // the head has masked.
+        let secret = format!("sk-proj-{}", "a1".repeat(10_000));
+        let mut chunks: Vec<String> = secret
+            .as_bytes()
+            .chunks(1000)
+            .map(|part| String::from_utf8(part.to_vec()).unwrap())
+            .collect();
+        chunks.push(" done".to_string());
+        let events: String = chunks
+            .iter()
+            .map(|chunk| {
+                let event = json!({"choices": [{"delta": {"content": chunk}}]});
+                format!("data: {event}\n\n")
+            })
+            .collect::<Vec<_>>()
+            .concat()
+            + "data: [DONE]\n\n";
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("a1a1a1a1a1a1"), "token tail leaked");
+        assert!(text.contains("[SECRET:openai:"), "token label missing: {text}");
+        assert!(text.contains("done"), "prose after token lost: {text}");
+    }
+
+    #[tokio::test]
+    async fn stream_buffer_bounds_fail_closed_family() {
+        // ERIS1-04/13 family with injected tiny limits: every
+        // buffering surface refuses past its cap instead of
+        // growing or emitting uninspected bytes.
+        // Suspect holdback past the hard cap.
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(sse_delta(&"a".repeat(2000))))
+            .unwrap();
+        let limits = RestoreLimits {
+            holdback_bytes: 1024,
+            ..test_limits()
+        };
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(Vault::default(), true), limits))
+                .await;
+        assert!(err.is_some(), "holdback cap must fail the stream: {text}");
+        assert!(!text.contains(&"a".repeat(100)), "held tail emitted: {text}");
+
+        // SSE raw buffer with no event boundary inside the cap.
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(format!("data: {}", "b".repeat(8000))))
+            .unwrap();
+        let limits = RestoreLimits {
+            buffer_bytes: 4096,
+            ..test_limits()
+        };
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(Vault::default(), true), limits))
+                .await;
+        assert!(err.is_some(), "SSE buffer cap must fail: {text}");
+        assert!(!text.contains(&"b".repeat(100)), "raw buffer emitted: {text}");
+
+        // Non-SSE whole-body buffer.
+        let resp = Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(format!(
+                "{{\"content\":\"{}\"}}",
+                "c".repeat(8000)
+            )))
+            .unwrap();
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(Vault::default(), true), limits))
+                .await;
+        assert!(err.is_some(), "whole-body cap must fail: {text}");
+        assert!(!text.contains(&"c".repeat(100)), "whole body emitted: {text}");
+
+        // Binary pending buffer.
+        let vault = Vault {
+            entries: vec![("[SECRET:gateway:1]".into(), "gateway-canary-123456".into())],
+            ..Default::default()
+        };
+        let resp = Response::builder()
+            .header("content-type", "application/octet-stream")
+            .body(axum::body::Body::from(vec![7u8; 8000]))
+            .unwrap();
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(vault, true), limits)).await;
+        assert!(err.is_some(), "binary buffer cap must fail: {text}");
+
+        // Queued events behind a total holdback.
+        let events: String = (0..20).map(|_| sse_delta(&"d".repeat(500))).collect();
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(Vault::default(), true), limits))
+                .await;
+        assert!(err.is_some(), "queue buffer cap must fail: {text}");
+        assert!(!text.contains(&"d".repeat(100)), "queued tail emitted: {text}");
+
+        // Channel count.
+        let event = json!({"choices": [{"delta": {
+            "content": "hi ",
+            "reasoning_content": "think "
+        }}]});
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(format!("data: {event}\n\n")))
+            .unwrap();
+        let limits = RestoreLimits {
+            channels: 1,
+            ..test_limits()
+        };
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(Vault::default(), true), limits))
+                .await;
+        assert!(err.is_some(), "channel cap must fail: {text}");
+
+        // Minted output-vault entries.
+        let events: String = (0..6)
+            .map(|i| sse_delta(&format!("sk-proj-outputcanary{i}1234567890abcdef ")))
+            .collect();
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let limits = RestoreLimits {
+            output_entries: 4,
+            ..test_limits()
+        };
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(Vault::default(), true), limits))
+                .await;
+        assert!(err.is_some(), "output vault cap must fail: {text}");
+        assert!(!text.contains("outputcanary"), "minted secret emitted: {text}");
+    }
+
+    #[tokio::test]
+    async fn decoder_expansion_is_bounded_and_normal_gzip_still_masks() {
+        use std::io::Write;
+        // Zip-bomb frame: small compressed, expansion past cap.
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&vec![0u8; 100_000]).unwrap();
+        let bomb = encoder.finish().unwrap();
+        let resp = Response::builder()
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(axum::body::Body::from(bomb))
+            .unwrap();
+        let limits = RestoreLimits {
+            decoded_feed_bytes: 4096,
+            ..test_limits()
+        };
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(Vault::default(), true), limits))
+                .await;
+        assert!(err.is_some(), "decoder cap must fail: {text}");
+
+        // Ordinary gzip body still decodes and masks.
+        let payload = json!({"choices": [{"message": {"content":
+            "key sk-proj-gzipcanary1234567890abcdef"}}]})
+        .to_string();
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let resp = Response::builder()
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(axum::body::Body::from(compressed))
+            .unwrap();
+        let (text, err) =
+            body_collect(restore_response_with_limits(resp, outcome(Vault::default(), true), limits))
+                .await;
+        assert!(err.is_none(), "normal gzip must pass: {err:?} {text}");
+        assert!(!text.contains("gzipcanary"), "gzip secret leaked: {text}");
+        assert!(text.contains("[SECRET:openai:"), "gzip label missing: {text}");
+    }
+
     #[test]
     fn holdback_keeps_split_token_and_keyword_context() {
         let outcome = outcome(Vault::default(), true);
         let out_vault = Vault::default();
         // Trailing token held whole.
         assert_eq!(
-            output_holdback("hello sk-proj-abc", &outcome, &out_vault),
+            output_holdback("hello sk-proj-abc", &outcome, &out_vault).0,
             "sk-proj-abc".len()
         );
         // Keyword + separator held so the value delta keeps context.
         let text = "set api_key = ";
-        assert_eq!(output_holdback(text, &outcome, &out_vault), "api_key = ".len());
+        assert_eq!(output_holdback(text, &outcome, &out_vault).0, "api_key = ".len());
         // Ordinary prose: only the last word waits.
         assert_eq!(
-            output_holdback("the answer is forty", &outcome, &out_vault),
+            output_holdback("the answer is forty", &outcome, &out_vault).0,
             "forty".len()
         );
     }
