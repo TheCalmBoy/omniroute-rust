@@ -1,5 +1,5 @@
-//! Secret detector core, slice S1a: candidate extraction + span
-//! emission. UNWIRED — nothing in the request path calls this yet
+//! Secret detector core, slices S1a+S1b: candidate extraction +
+//! span emission + int8 pair model/F2 shell. UNWIRED — nothing in the request path calls this yet
 //! (S1b model/decide, S1c arms/locator, S2 wiring are separate
 //! slices; see integration-prep PLAN). Fail-open by construction:
 //! extraction never rejects text, it only proposes candidates.
@@ -33,6 +33,7 @@ mod extractor;
 #[allow(dead_code, clippy::all)]
 mod extractor2;
 #[allow(dead_code)]
+pub mod model;
 pub mod spans;
 #[allow(dead_code)]
 mod union;
