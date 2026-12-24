@@ -5017,6 +5017,182 @@ mod tests {
     }
 
     #[test]
+    fn seeded_credential_already_in_vault_never_restores() {
+        // ERIS1-01: a held credential that was once pasted and
+        // minted as a persistent entry must become never-restore
+        // when seeding finds it already known, in every spelling:
+        // exact, duplicate labels, trimmed, and composite entries
+        // containing the credential.
+        let key = "sk-proj-gatewaycanary1234567890abcdef";
+        let mut vault = Vault {
+            entries: vec![
+                ("[SECRET:openai:abc123]".into(), key.into()),
+                ("[SECRET:openai:def456]".into(), key.into()),
+                (
+                    "[SECRET:password:aaa111]".into(),
+                    format!("  {key}  "),
+                ),
+                (
+                    "[SECRET:password:bbb222]".into(),
+                    format!("Bearer {key}"),
+                ),
+                (
+                    "[SECRET:password:ccc333]".into(),
+                    "unrelated-user-secret-99".into(),
+                ),
+            ],
+            random_labels: true,
+            ..Default::default()
+        };
+        seed_known_secrets(
+            &mut vault,
+            vec![(key.to_string(), "gateway".to_string(), 4)],
+            &HashSet::new(),
+        );
+        for label in [
+            "[SECRET:openai:abc123]",
+            "[SECRET:openai:def456]",
+            "[SECRET:password:aaa111]",
+            "[SECRET:password:bbb222]",
+        ] {
+            assert_eq!(vault.restore_text(label), label, "{label} restored");
+        }
+        assert_eq!(
+            vault.restore_text("[SECRET:password:ccc333]"),
+            "unrelated-user-secret-99",
+            "unrelated entry must still restore"
+        );
+        // Reuse in the same request must not re-mint the held
+        // credential into the persistent vault.
+        let label = vault.label_for(key, "openai", "generic", &HashSet::new());
+        assert_eq!(label, "[SECRET:openai:abc123]");
+        assert!(vault.minted.is_empty(), "held credential re-minted: {:?}", vault.minted);
+    }
+
+    #[test]
+    fn composite_containing_seeded_credential_never_restores_or_persists() {
+        // Same family, minted after seeding: a composite detection
+        // wrapping a held credential must not become a restorable
+        // or persistent entry.
+        let key = "sk-proj-gatewaycanary1234567890abcdef";
+        let mut vault = Vault {
+            random_labels: true,
+            ..Default::default()
+        };
+        seed_known_secrets(
+            &mut vault,
+            vec![(key.to_string(), "gateway".to_string(), 4)],
+            &HashSet::new(),
+        );
+        let composite = format!("Bearer {key} extra");
+        let label = vault.label_for(&composite, "password", "generic", &HashSet::new());
+        assert_eq!(vault.restore_text(&label), label, "composite restored");
+        assert!(vault.minted.is_empty(), "composite persisted: {:?}", vault.minted);
+    }
+
+    #[test]
+    fn short_seeded_substring_does_not_block_unrelated_restore() {
+        // Precision guard: a short seeded fragment (a username)
+        // appearing inside an unrelated user secret does not make
+        // that secret a held credential.
+        let mut vault = Vault {
+            entries: vec![(
+                "[SECRET:password:abc123]".into(),
+                "myadminpass99".into(),
+            )],
+            ..Default::default()
+        };
+        seed_known_secrets(
+            &mut vault,
+            vec![("admin".to_string(), "proxy".to_string(), 4)],
+            &HashSet::new(),
+        );
+        assert_eq!(
+            vault.restore_text("[SECRET:password:abc123]"),
+            "myadminpass99"
+        );
+    }
+
+    #[test]
+    fn invalid_config_fails_closed_at_boot_and_reload() {
+        // ERIS1-02 family: every semantic-invalid spelling blocks
+        // at boot (never the disabled default) and on reload
+        // (never adopted, never keeps a weaker live config).
+        for (name, doc) in [
+            ("mode", r#"{"enabled":true,"mode":"bogus"}"#),
+            ("ttl-zero", r#"{"enabled":true,"vault_ttl_hours":0}"#),
+            ("ttl-huge", r#"{"enabled":true,"vault_ttl_hours":100000}"#),
+            ("storage", r#"{"enabled":true,"storage":"bogus"}"#),
+            ("label-style", r#"{"enabled":true,"label_style":"bogus"}"#),
+            (
+                "override-mode",
+                r#"{"enabled":true,"overrides":{"key_1":{"mode":"bogus"}}}"#,
+            ),
+            ("disabled-but-invalid", r#"{"enabled":false,"mode":"bogus"}"#),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(FILE_NAME), doc).unwrap();
+            let store = SecretRedactionStore::with_key_material(dir.path(), None);
+            let got = store.get();
+            assert!(
+                got.enabled && got.mode == "block",
+                "{name} boot must fail closed, got {got:?}"
+            );
+        }
+        // Corrupt JSON already blocked; missing file is a fresh
+        // install and stays the disabled default; valid config is
+        // preserved verbatim.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE_NAME), "{not json").unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert!(store.get().enabled && store.get().mode == "block", "corrupt boot");
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert!(!store.get().enabled, "missing file is fresh-install default");
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"enabled":true,"mode":"placeholder","restore_tool_args_migrated":true}"#,
+        )
+        .unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert_eq!(store.get().mode, "placeholder", "valid boot preserved");
+
+        // Reload: invalid and corrupt documents fail closed, a
+        // valid document is adopted with the boot migration, and
+        // a missing document is the fresh-install default.
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        store.replace(cfg()).unwrap();
+        for (name, doc) in [
+            ("ttl-zero", r#"{"enabled":true,"vault_ttl_hours":0}"#),
+            ("mode", r#"{"enabled":true,"mode":"bogus"}"#),
+            ("corrupt", "{not json"),
+        ] {
+            std::fs::write(dir.path().join(FILE_NAME), doc).unwrap();
+            store.reload();
+            let got = store.get();
+            assert!(
+                got.enabled && got.mode == "block",
+                "{name} reload must fail closed, got {got:?}"
+            );
+        }
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"enabled":true,"mode":"placeholder","restore_tool_args":false}"#,
+        )
+        .unwrap();
+        store.reload();
+        assert_eq!(store.get().mode, "placeholder", "valid reload adopted");
+        assert!(
+            store.get().restore_tool_args,
+            "reload applies the same tool-restore migration as boot"
+        );
+        std::fs::remove_file(dir.path().join(FILE_NAME)).unwrap();
+        store.reload();
+        assert!(!store.get().enabled, "missing reload is fresh-install default");
+    }
+
+    #[test]
     fn known_secret_echoed_bare_in_tool_result_is_remasked() {
         // Seeded from the encrypted vault: no credential context around
         // the bare value in the tool result, shape detection would miss
