@@ -1268,12 +1268,19 @@ impl ProxyStore {
         let _guard = self.lock_writes();
         self.ensure_writable()?;
         let mut file = self.snapshot();
+        // One canonical identity in both branches: a padded id is
+        // the trimmed record, and whitespace-only is no id. Storing
+        // the padding in the disabled branch would let a later
+        // enable judge a different spelling than the one written.
+        let proxy_id = chain
+            .proxy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
         if chain.enabled {
-            let id = chain
-                .proxy_id
+            let id = proxy_id
                 .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
                 .ok_or_else(|| "an enabled upstream chain needs a proxy_id".to_string())?;
             if file.get(id).is_none() {
                 return Err(format!("proxy '{id}' not found"));
@@ -1285,7 +1292,7 @@ impl ProxyStore {
         } else {
             file.upstream = UpstreamChain {
                 enabled: false,
-                proxy_id: chain.proxy_id.filter(|id| !id.trim().is_empty()),
+                proxy_id,
             };
         }
         self.persist(&file)?;
@@ -3353,10 +3360,19 @@ pub async fn upstream_put(
         return response;
     }
     let _gate = crate::server::admin::gate_apply_lock();
-    let chain: UpstreamChain = match serde_json::from_slice(&body) {
+    let mut chain: UpstreamChain = match serde_json::from_slice(&body) {
         Ok(chain) => chain,
         Err(error) => return bad_request(format!("invalid upstream chain: {error}")),
     };
+    // The store trims before writing: judge the trimmed identity,
+    // or a padded id slips the pool/protected gates and the
+    // current-chain comparison, then arms the real record.
+    chain.proxy_id = chain
+        .proxy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
     {
         let current = state.proxies.upstream();
         let cur = if current.enabled { current.proxy_id.as_deref() } else { None };
@@ -5340,6 +5356,153 @@ mod store_tests {
             .await
             .status(),
             axum::http::StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_key_cannot_arm_padded_internal_or_protected_upstream_chain() {
+        // The store trims an enabled chain id before writing, so the
+        // handler must judge the trimmed identity: a padded id must
+        // not slip the pool/protected gates and then arm the real
+        // record. Public connection only, no designated row, so the
+        // reroute gates see nothing and these verdicts isolate the
+        // assignment gates.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = axum::http::HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = axum::http::HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "conn-pub".into(),
+                provider: "openai".into(),
+                name: "pub".into(),
+                base_url: Some("https://api.openai.com/v1".into()),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .proxies
+            .upsert(record("proxy-in", ProxyKind::Http, "http://127.0.0.1:3128"))
+            .unwrap();
+        // Protected identity with no designated row: a twin of the
+        // operator's settings egress fallback.
+        {
+            let mut settings = state.settings.write().unwrap();
+            settings.proxy_defaults.egress_proxy_url =
+                Some("http://egress:secret@egress.example.com:8080".into());
+            settings.mark_group_live("proxy_defaults");
+        }
+        state
+            .proxies
+            .upsert(record(
+                "proxy-egress-twin",
+                ProxyKind::Http,
+                "http://egress:secret@egress.example.com:8080/",
+            ))
+            .unwrap();
+        state
+            .proxies
+            .upsert(record(
+                "proxy-pub",
+                ProxyKind::Http,
+                "http://proxy.example.com:3128",
+            ))
+            .unwrap();
+        let put = |headers: axum::http::HeaderMap, enabled: bool, proxy_id: &str| {
+            let state = state.clone();
+            let proxy_id = proxy_id.to_string();
+            async move {
+                upstream_put(
+                    State(state),
+                    headers,
+                    axum::body::Bytes::from(
+                        serde_json::json!({"enabled": enabled, "proxy_id": proxy_id})
+                            .to_string(),
+                    ),
+                )
+                .await
+                .status()
+            }
+        };
+        for padded in [" proxy-in ", "\tproxy-in\n", " proxy-egress-twin "] {
+            assert_eq!(
+                put(admin_headers.clone(), true, padded).await,
+                axum::http::StatusCode::FORBIDDEN,
+                "admin arming padded {padded:?} must be refused"
+            );
+            let chain = state.proxies.upstream();
+            assert!(!chain.enabled, "refused chain must stay disabled");
+            assert_eq!(chain.proxy_id, None, "refused chain must stay unset");
+        }
+        // Whitespace-only enabled id is no id at all.
+        assert_eq!(
+            put(admin_headers.clone(), true, "   ").await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(state.proxies.upstream().proxy_id, None);
+        // Disabled branch stores the trimmed id, never the padding;
+        // whitespace-only stores nothing.
+        assert_eq!(
+            put(admin_headers.clone(), false, " proxy-pub ").await,
+            axum::http::StatusCode::OK
+        );
+        let chain = state.proxies.upstream();
+        assert!(!chain.enabled);
+        assert_eq!(chain.proxy_id.as_deref(), Some("proxy-pub"));
+        let stored = state
+            .proxies
+            .set_upstream(UpstreamChain {
+                enabled: false,
+                proxy_id: Some("  proxy-in  ".to_string()),
+            })
+            .unwrap();
+        assert_eq!(stored.proxy_id.as_deref(), Some("proxy-in"));
+        let stored = state
+            .proxies
+            .set_upstream(UpstreamChain {
+                enabled: false,
+                proxy_id: Some("   ".to_string()),
+            })
+            .unwrap();
+        assert_eq!(stored.proxy_id, None);
+        // Operator arming a padded id stores the trimmed identity,
+        // and an admin re-putting that same padded id is the
+        // unchanged assignment, not a change away from it.
+        assert_eq!(
+            put(op_headers.clone(), true, " proxy-in ").await,
+            axum::http::StatusCode::OK
+        );
+        assert_eq!(
+            state.proxies.upstream().proxy_id.as_deref(),
+            Some("proxy-in")
+        );
+        assert_eq!(
+            put(admin_headers.clone(), true, " proxy-in ").await,
+            axum::http::StatusCode::OK,
+            "unchanged padded assignment stays allowed"
+        );
+        assert!(state.proxies.upstream().enabled);
+        assert_eq!(
+            state.proxies.upstream().proxy_id.as_deref(),
+            Some("proxy-in")
         );
     }
 }
