@@ -358,7 +358,10 @@ fn match_after(text: &[u8], p0: usize) -> Option<(bool, usize, usize)> {
 }
 
 pub(super) fn extract(text: &[u8], deadline: Option<Instant>) -> (Vec<Candidate>, bool) {
-    let scan_len = text.len().min(MAX_SCAN_BYTES);
+    let mut scan_len = text.len().min(MAX_SCAN_BYTES);
+    while scan_len > 0 && scan_len < text.len() && (text[scan_len] & 0xC0) == 0x80 {
+        scan_len -= 1;
+    }
     let text = &text[..scan_len];
     let mut col = Collector {
         text,
@@ -435,13 +438,18 @@ pub(super) fn extract(text: &[u8], deadline: Option<Instant>) -> (Vec<Candidate>
                 }
             }
             from = i + 2;
+            if expired(deadline) {
+                return (col.out, true);
+            }
         }
     }
     // 4. Known-format spans + JWT (leftmost, alternation order)
     {
         let mut i = 0;
+        let mut steps = 0usize;
         while i < scan_len {
-            if i & 0xFFF == 0 && expired(deadline) {
+            steps += 1;
+            if steps % 4096 == 1 && expired(deadline) {
                 return (col.out, true);
             }
             let mut matched: Option<usize> = None;
@@ -522,8 +530,10 @@ pub(super) fn extract(text: &[u8], deadline: Option<Instant>) -> (Vec<Candidate>
         let kws: Vec<&[u8]> = all_kws().collect();
         let mut per_kw: Vec<Vec<usize>> = vec![Vec::new(); kws.len()];
         let mut i = 0;
+        let mut steps = 0usize;
         while i < scan_len {
-            if i & 0xFFF == 0 && expired(deadline) {
+            steps += 1;
+            if steps % 4096 == 1 && expired(deadline) {
                 return (col.out, true);
             }
             // first-byte dispatch into all_kws() indices (order = Python _KWS)
@@ -602,8 +612,10 @@ pub(super) fn extract(text: &[u8], deadline: Option<Instant>) -> (Vec<Candidate>
     // 6. Generic assignments: label[:=]value(>=12 token-shaped)
     if text.contains(&b':') || text.contains(&b'=') {
         let mut i = 0;
+        let mut steps = 0usize;
         while i < scan_len {
-            if i & 0xFFF == 0 && expired(deadline) {
+            steps += 1;
+            if steps % 4096 == 1 && expired(deadline) {
                 return (col.out, true);
             }
             let mut p = i;
@@ -667,8 +679,10 @@ pub(super) fn extract(text: &[u8], deadline: Option<Instant>) -> (Vec<Candidate>
     // 7. Long token-shaped strings: \S{14,} split on quotes/brackets/etc.
     {
         let mut pos = 0;
+        let mut steps = 0usize;
         while pos < scan_len {
-            if pos & 0xFFF == 0 && expired(deadline) {
+            steps += 1;
+            if steps % 4096 == 1 && expired(deadline) {
                 return (col.out, true);
             }
             if is_space(text[pos]) {
@@ -733,6 +747,6 @@ pub(super) fn extract(text: &[u8], deadline: Option<Instant>) -> (Vec<Candidate>
     (col.out, false)
 }
 
-pub(super) fn extract_candidates(text: &str) -> Vec<Candidate> {
-    extract(text.as_bytes(), None).0
+pub(super) fn extract_candidates(text: &str, deadline: Option<Instant>) -> (Vec<Candidate>, bool) {
+    extract(text.as_bytes(), deadline)
 }

@@ -158,6 +158,8 @@ pub(super) struct Scan {
     pub chars: Vec<char>,
     pub deadline: Option<Instant>,
     pub incomplete: bool,
+    next_deadline_check: usize,
+    last_pos: usize,
 }
 
 impl Scan {
@@ -166,6 +168,8 @@ impl Scan {
             chars: text.chars().collect(),
             deadline,
             incomplete: false,
+            next_deadline_check: 0,
+            last_pos: 0,
         }
     }
     pub fn len(&self) -> usize {
@@ -237,10 +241,21 @@ impl Scan {
         pos
     }
     /// Periodic deadline check for scan loops; sets `incomplete`.
+    /// Checks at least every 1024 positions of forward progress:
+    /// keying on `pos % 1024 == 0` alone can be skipped forever
+    /// when matches jump over multiples, and a fresh scan restart
+    /// (pos goes backwards) re-arms the check immediately.
     pub fn expired(&mut self, pos: usize) -> bool {
-        if pos.is_multiple_of(1024) && self.deadline.is_some_and(|d| Instant::now() >= d) {
-            self.incomplete = true;
-            return true;
+        if pos < self.last_pos {
+            self.next_deadline_check = 0;
+        }
+        self.last_pos = pos;
+        if pos >= self.next_deadline_check {
+            self.next_deadline_check = pos.saturating_add(1024);
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                self.incomplete = true;
+                return true;
+            }
         }
         false
     }

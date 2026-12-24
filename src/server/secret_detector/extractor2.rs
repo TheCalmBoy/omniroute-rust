@@ -30,15 +30,34 @@
 //! call, now the sibling `base` module instead of the goblin crate.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::time::Instant;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Cand2 {
     pub cand: String,
     pub before: String,
     pub after: String,
     pub prio: i64,
     pub source: &'static str,
+}
+
+/// Redacted: candidate/context strings are potential plaintext
+/// secrets and must never reach logs via `Debug`.
+impl fmt::Debug for Cand2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cand2")
+            .field("cand_len", &self.cand.chars().count())
+            .field("before_len", &self.before.chars().count())
+            .field("after_len", &self.after.chars().count())
+            .field("prio", &self.prio)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
 }
 
 type Raw = (String, String, String, i64, &'static str);
@@ -920,26 +939,61 @@ fn unquote(t: &str) -> String {
 
 /// Goblin base extraction over one variant string, with Python context
 /// windows (last 64 chars before, first 40 chars after).
-fn base_extract(variant: &str) -> Vec<(String, String, String, i64)> {
-    super::base::extract_candidates(variant)
+///
+/// The base extractor works on bytes with a 32 KiB scan cap, so a
+/// candidate offset can land inside a multi-byte char (cap cutting
+/// `é` in half, a value run starting mid-char). Clamp start up /
+/// end down to char boundaries before slicing: the partial char
+/// is excluded whole, never panicked on.
+fn base_extract(
+    variant: &str,
+    deadline: Option<Instant>,
+    incomplete: &mut bool,
+) -> Vec<(String, String, String, i64)> {
+    let (cands, base_incomplete) = super::base::extract_candidates(variant, deadline);
+    *incomplete |= base_incomplete;
+    cands
         .iter()
         .filter(|c| c.end <= variant.len() && c.start <= c.end)
-        .map(|c| {
-            let cand = variant[c.start..c.end].to_string();
+        .filter_map(|c| {
+            let start = ceil_boundary(variant, c.start);
+            let end = floor_boundary(variant, c.end);
+            if start > end {
+                return None;
+            }
+            let cand = variant[start..end].to_string();
             let before: String = {
-                let pre = &variant[..c.start];
+                let pre = &variant[..start];
                 match pre.char_indices().rev().nth(63) {
                     Some((i, _)) => pre[i..].to_string(),
                     None => pre.to_string(),
                 }
             };
-            let after: String = variant[c.end..].chars().take(40).collect();
-            (cand, before, after, c.priority as i64)
+            let after: String = variant[end..].chars().take(40).collect();
+            Some((cand, before, after, c.priority as i64))
         })
         .collect()
 }
 
-fn joined_variant(t: &str) -> Option<String> {
+/// Largest char boundary `<= i` (clamped to the string length).
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Smallest char boundary `>= i` (clamped to the string length).
+fn ceil_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn joined_variant(t: &str, deadline: Option<Instant>, incomplete: &mut bool) -> Option<String> {
     let chars: Vec<char> = t.chars().collect();
     let low: String = t.to_lowercase();
     if ![
@@ -970,6 +1024,10 @@ fn joined_variant(t: &str) -> Option<String> {
     // re.search(r"(?i)(...)\b[^A-Za-z0-9]{0,12}", t)
     let mut m_end: Option<usize> = None;
     'scan: for pos in 0..chars.len() {
+        if pos % 4096 == 4095 && expired(deadline) {
+            *incomplete = true;
+            return None;
+        }
         let alts: &[&[&str]] = match chars[pos].to_ascii_lowercase() {
             'a' => &[ALTS[0], ALTS[7]],
             's' => &[ALTS[1]],
@@ -1047,7 +1105,7 @@ fn is_joined_chunk_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '~' | '=')
 }
 
-fn decoded_variants_base(t: &str) -> Vec<String> {
+fn decoded_variants_base(t: &str, deadline: Option<Instant>, incomplete: &mut bool) -> Vec<String> {
     let chars: Vec<char> = t.chars().collect();
     // spans = re.findall(r"[A-Za-z0-9+/=_-]{24,}", t)[:24]
     let mut spans: Vec<Vec<char>> = Vec::new();
@@ -1067,6 +1125,10 @@ fn decoded_variants_base(t: &str) -> Vec<String> {
     }
     let mut out: Vec<String> = Vec::new();
     for span in &spans {
+        if expired(deadline) {
+            *incomplete = true;
+            break;
+        }
         // s = span.strip("=")
         let mut a = 0;
         let mut b = span.len();
@@ -1211,19 +1273,31 @@ fn rot13_variant(t: &str) -> Option<String> {
 
 /// Goblin _variants(text): unescaped, original (if different), joined,
 /// decoded, rot13; capped at 8.
-fn variants(text: &str) -> Vec<String> {
+fn variants(text: &str, deadline: Option<Instant>, incomplete: &mut bool) -> Vec<String> {
     let truncated: String = text.chars().take(MAX_SCAN_CHARS).collect();
     let base = unescape(&truncated);
     let mut vs = vec![base.clone()];
     if base != truncated {
         vs.push(truncated);
     }
-    if let Some(j) = joined_variant(&base) {
+    if expired(deadline) {
+        *incomplete = true;
+        return vs;
+    }
+    if let Some(j) = joined_variant(&base, deadline, incomplete) {
         if j != base {
             vs.push(j);
         }
     }
-    vs.extend(decoded_variants_base(&base));
+    if expired(deadline) {
+        *incomplete = true;
+        return vs;
+    }
+    vs.extend(decoded_variants_base(&base, deadline, incomplete));
+    if expired(deadline) {
+        *incomplete = true;
+        return vs;
+    }
     if let Some(r) = rot13_variant(&base) {
         vs.push(r);
     }
@@ -1469,20 +1543,39 @@ fn cli_flag_gap(chars: &[char], cmd_end: usize) -> Option<CliMatch> {
     }
 }
 
-fn cli_cands(chars: &[char]) -> Vec<Raw> {
+fn cli_cands(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> Vec<Raw> {
     let mut out: Vec<Raw> = Vec::new();
-    let machine_ctx = (0..chars.len()).any(|pos| {
-        boundary_before(chars, pos)
+    let mut machine_ctx = false;
+    for pos in 0..chars.len() {
+        if pos % 4096 == 4095 && expired(deadline) {
+            *incomplete = true;
+            return out;
+        }
+        if boundary_before(chars, pos)
             && eq_ci_at(chars, pos, "machine")
             && boundary_after(chars, pos + 7)
-    });
+        {
+            machine_ctx = true;
+            break;
+        }
+    }
     const FIRST: [char; 11] = ['-', '-', 's', 'm', 'd', 'r', 'm', 'P', 'M', ':', 'p'];
     for pat in 0..11usize {
         if pat == 10 && !machine_ctx {
             continue;
         }
+        if expired(deadline) {
+            *incomplete = true;
+            return out;
+        }
         let mut pos = 0;
+        let mut steps = 0usize;
         while pos < chars.len() {
+            steps += 1;
+            if steps % 4096 == 1 && expired(deadline) {
+                *incomplete = true;
+                return out;
+            }
             if chars[pos] != FIRST[pat] {
                 pos += 1;
                 continue;
@@ -1504,7 +1597,13 @@ fn cli_cands(chars: &[char]) -> Vec<Raw> {
     }
     // Authorization: Basic <b64> decoded, password part.
     let mut pos = 0;
+    let mut steps = 0usize;
     while pos < chars.len() {
+        steps += 1;
+        if steps % 4096 == 1 && expired(deadline) {
+            *incomplete = true;
+            return out;
+        }
         let attempt = (|| -> Option<(usize, String)> {
             if !eq_ci_at(chars, pos, "authorization:") {
                 return None;
@@ -1615,8 +1714,17 @@ fn with_label(chars: &[char], pos: usize, dec: &str) -> Option<String> {
     None
 }
 
-fn escaped_variants(chars: &[char], text: &str) -> Vec<String> {
+fn escaped_variants(
+    chars: &[char],
+    text: &str,
+    deadline: Option<Instant>,
+    incomplete: &mut bool,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if expired(deadline) {
+        *incomplete = true;
+        return out;
+    }
     // Double-escaped \\xNN / \\uXXXX: collapse one level, base unescape.
     if text.contains("\\\\x") || text.contains("\\\\u") {
         let t2 = text.replace("\\\\x", "\\x").replace("\\\\u", "\\u");
@@ -1626,9 +1734,13 @@ fn escaped_variants(chars: &[char], text: &str) -> Vec<String> {
             out.push(dec);
         }
     }
+    if expired(deadline) {
+        *incomplete = true;
+        return out;
+    }
     // Separator-spaced escape runs: \x73 \x6b, \x73,\x6b
-    if spaced_escape_search(chars) {
-        let t2 = spaced_escape_sub(chars);
+    if spaced_escape_search(chars, deadline, incomplete) {
+        let t2 = spaced_escape_sub(chars, deadline, incomplete);
         let dec = unescape(&t2);
         let dchars: Vec<char> = dec.chars().collect();
         if strong_search(&dchars) || known_search(&dchars) || bare_token(&dec) {
@@ -1637,7 +1749,13 @@ fn escaped_variants(chars: &[char], text: &str) -> Vec<String> {
     }
     // Byte arrays [0x73, 0x6b, ...]
     let mut pos = 0;
+    let mut steps = 0usize;
     while pos < chars.len() {
+        steps += 1;
+        if steps % 4096 == 1 && expired(deadline) {
+            *incomplete = true;
+            return out;
+        }
         if chars[pos] != '0' {
             pos += 1;
             continue;
@@ -1656,7 +1774,13 @@ fn escaped_variants(chars: &[char], text: &str) -> Vec<String> {
     }
     // Decimal code lists.
     let mut pos = 0;
+    let mut steps = 0usize;
     while pos < chars.len() {
+        steps += 1;
+        if steps % 4096 == 1 && expired(deadline) {
+            *incomplete = true;
+            return out;
+        }
         if !chars[pos].is_ascii_digit() {
             pos += 1;
             continue;
@@ -1702,9 +1826,13 @@ fn escape_unit(chars: &[char], pos: usize) -> Option<usize> {
     }
 }
 
-fn spaced_escape_search(chars: &[char]) -> bool {
+fn spaced_escape_search(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> bool {
     // (\\[xu][0-9a-fA-F]{2,4}[\s,]+){4,}
     for start in 0..chars.len() {
+        if start % 4096 == 4095 && expired(deadline) {
+            *incomplete = true;
+            return false;
+        }
         if chars[start] != '\\' {
             continue;
         }
@@ -1733,11 +1861,17 @@ fn spaced_escape_search(chars: &[char]) -> bool {
     false
 }
 
-fn spaced_escape_sub(chars: &[char]) -> String {
+fn spaced_escape_sub(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> String {
     // re.sub(r"(\\[xu][0-9a-fA-F]{2,4})[\s,]+(?=\\[xu])", r"\1", t)
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
     let mut pos = 0;
     while pos < chars.len() {
+        if pos % 4096 == 4095 && expired(deadline) {
+            // Partial substitution: caller still unescapes what
+            // was produced, but the result is marked incomplete.
+            *incomplete = true;
+            break;
+        }
         if let Some(end) = escape_unit(chars, pos) {
             let mut j = end;
             while j < chars.len() && (is_space(chars[j]) || chars[j] == ',') {
@@ -1846,11 +1980,64 @@ fn decimal_array_match(chars: &[char], pos: usize) -> Option<(usize, Vec<u32>)> 
 }
 
 // ---------------------------------------------------------------- decoding
-fn decode_once(span: &str, out: &mut Vec<Vec<u8>>, depth: usize) {
+/// Hard node budget for one top-level `decode_once` call. The
+/// label= and prefix: branches both recurse on suffixes of the
+/// span, so without memoisation a crafted span ("aa=bb:" x30,
+/// reached by b64-decoding "YWE9YmI6" x30 + "JQ==") branches
+/// exponentially in depth. Memoising visited stripped
+/// suffixes collapses that to the distinct suffixes (linear);
+/// the node budget + deadline check bound what remains. First
+/// visit wins, branch order unchanged, so outputs are the same
+/// set in the same first-occurrence order as the naive recursion
+/// (duplicates the naive version emitted were deduped downstream
+/// by decoded-string `seen` anyway).
+const MAX_DECODE_NODES: usize = 256;
+
+struct DecodeState {
+    seen: HashSet<String>,
+    nodes: usize,
+    deadline: Option<Instant>,
+    incomplete: bool,
+}
+
+impl DecodeState {
+    fn new(deadline: Option<Instant>) -> Self {
+        DecodeState {
+            seen: HashSet::new(),
+            nodes: 0,
+            deadline,
+            incomplete: false,
+        }
+    }
+    /// Reset per top-level span: the same span text under a
+    /// different label context must decode again for that label.
+    /// The node budget is per span; deadline/incomplete carry
+    /// across spans.
+    fn begin_span(&mut self) {
+        self.seen.clear();
+        self.nodes = 0;
+    }
+}
+
+fn decode_once(span: &str, out: &mut Vec<Vec<u8>>, depth: usize, state: &mut DecodeState) {
     if depth > 64 {
+        state.incomplete = true;
+        return;
+    }
+    if state.nodes >= MAX_DECODE_NODES {
+        state.incomplete = true;
+        return;
+    }
+    if state.nodes % 16 == 0 && expired(state.deadline) {
+        state.incomplete = true;
         return;
     }
     let s = strip_py(span).trim_matches(['"', '\'']);
+    if state.seen.contains(s) {
+        return;
+    }
+    state.seen.insert(s.to_string());
+    state.nodes += 1;
     let chars: Vec<char> = s.chars().collect();
     // label=<encoded> suffix
     if chars.len() >= 3 && chars[0].is_ascii_alphabetic() {
@@ -1864,13 +2051,13 @@ fn decode_once(span: &str, out: &mut Vec<Vec<u8>>, depth: usize) {
         // j-1 chars; only an exact fit before '=' can match.
         if (1..=30).contains(&(j - 1)) && chars.get(j) == Some(&'=') {
             let rest: String = chars[j + 1..].iter().collect();
-            decode_once(&rest, out, depth + 1);
+            decode_once(&rest, out, depth + 1, state);
         }
     }
     // prefix:<encoded> (colon within first 24 chars)
     if let Some(idx) = chars.iter().take(24).position(|c| *c == ':') {
         let rest: String = chars[idx + 1..].iter().collect();
-        decode_once(&rest, out, depth + 1);
+        decode_once(&rest, out, depth + 1, state);
     }
     let core_end = {
         let mut e = chars.len();
@@ -1907,7 +2094,15 @@ fn decode_once(span: &str, out: &mut Vec<Vec<u8>>, depth: usize) {
     }
 }
 
-fn decoded_variants_v2(text: &str, deadline: Option<Instant>) -> Vec<String> {
+fn decoded_variants_v2(
+    text: &str,
+    deadline: Option<Instant>,
+    incomplete: &mut bool,
+) -> Vec<String> {
+    if expired(deadline) {
+        *incomplete = true;
+        return Vec::new();
+    }
     let base = unescape(text);
     let bchars: Vec<char> = base.chars().collect();
     // spans: [A-Za-z0-9+/=_%\-]{20,} runs, then wrapped-b64 lines.
@@ -1945,8 +2140,10 @@ fn decoded_variants_v2(text: &str, deadline: Option<Instant>) -> Vec<String> {
 
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut decode_state = DecodeState::new(deadline);
     for (span, spos) in &spans {
-        if deadline.map_or(false, |d| Instant::now() >= d) {
+        if expired(deadline) {
+            *incomplete = true;
             break;
         }
         let label_before =
@@ -1955,8 +2152,14 @@ fn decoded_variants_v2(text: &str, deadline: Option<Instant>) -> Vec<String> {
         for depth in 0..2 {
             let mut nxt: Vec<String> = Vec::new();
             for sp in &frontier {
+                if expired(deadline) {
+                    *incomplete = true;
+                    return out;
+                }
                 let mut raws: Vec<Vec<u8>> = Vec::new();
-                decode_once(sp, &mut raws, 0);
+                decode_state.begin_span();
+                decode_once(sp, &mut raws, 0, &mut decode_state);
+                *incomplete |= decode_state.incomplete;
                 let mut cands: Vec<Option<String>> = raws.iter().map(|r| printable(r)).collect();
                 if sp.contains('%') {
                     cands.push(Some(unquote(sp)));
@@ -2232,10 +2435,15 @@ fn mm_match<F: Fn(char) -> bool>(chars: &[char], first_min: usize, first_char: F
     None
 }
 
-fn label_tail_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
+fn label_tail_cands(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> Vec<Raw> {
     let mut out: Vec<Raw> = Vec::new();
+    if expired(deadline) {
+        *incomplete = true;
+        return out;
+    }
     for (idx, (ls, le)) in label_finditer(chars).into_iter().enumerate() {
-        if idx % 64 == 63 && deadline.map_or(false, |d| Instant::now() >= d) {
+        if idx % 64 == 0 && expired(deadline) {
+            *incomplete = true;
             break;
         }
         let label = s(chars, ls, le);
@@ -2348,12 +2556,18 @@ fn desep_token_text(tail: &[char]) -> String {
     }
 }
 
-fn spelled_cands(chars: &[char]) -> Vec<Raw> {
+fn spelled_cands(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> Vec<Raw> {
     let mut out: Vec<Raw> = Vec::new();
     let is_spelled_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     // (?:(?<=\s)|^)([A-Za-z0-9\-_.](?:[ ][A-Za-z0-9\-_.]){11,})(?=\s|$)
     let mut pos = 0;
+    let mut steps = 0usize;
     while pos < chars.len() && out.len() < 4 {
+        steps += 1;
+        if steps % 4096 == 1 && expired(deadline) {
+            *incomplete = true;
+            return out;
+        }
         let boundary = pos == 0 || is_space(chars[pos - 1]);
         if boundary && is_spelled_char(chars[pos]) {
             // Count maximal (space + char) reps.
@@ -2394,7 +2608,13 @@ fn spelled_cands(chars: &[char]) -> Vec<Raw> {
     }
     // ([A-Za-z0-9](?:\.[A-Za-z0-9]){11,})
     let mut pos = 0;
+    let mut steps = 0usize;
     while pos < chars.len() && out.len() < 4 {
+        steps += 1;
+        if steps % 4096 == 1 && expired(deadline) {
+            *incomplete = true;
+            return out;
+        }
         if chars[pos].is_ascii_alphanumeric() {
             let mut reps = 0;
             let mut p = pos;
@@ -2432,6 +2652,8 @@ fn structural_emit(
     joined: &str,
     pos: usize,
     source: &'static str,
+    deadline: Option<Instant>,
+    incomplete: &mut bool,
 ) {
     let joined = strip_py(joined);
     let jlen = joined.chars().count();
@@ -2442,7 +2664,7 @@ fn structural_emit(
     let jchars: Vec<char> = joined.chars().collect();
     if strong_search(&jchars) {
         // Joined text itself is label=value / JSON: extract from it.
-        for (cand, before, after, _prio) in base_extract(joined) {
+        for (cand, before, after, _prio) in base_extract(joined, deadline, incomplete) {
             out.push((cand, before, after, 0, source));
         }
         return;
@@ -2457,8 +2679,12 @@ fn structural_emit(
     out.push((joined.to_string(), before, String::new(), 0, source));
 }
 
-fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
+fn structural_cands(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> Vec<Raw> {
     let mut out: Vec<Raw> = Vec::new();
+    if expired(deadline) {
+        *incomplete = true;
+        return out;
+    }
     let has_quote = chars.contains(&'"');
     let has_bracket = chars.contains(&'[');
     if !has_quote && !has_bracket && !chars.contains(&'\'') {
@@ -2469,6 +2695,10 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
         let mut groups: Vec<(String, Vec<(String, String, usize)>)> = Vec::new();
         let mut pos = 0;
         while pos < chars.len() {
+            if pos % 4096 == 4095 && expired(deadline) {
+                *incomplete = true;
+                return out;
+            }
             if chars[pos] != '"' {
                 pos += 1;
                 continue;
@@ -2492,7 +2722,15 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
                     (a.0.len(), &a.0, &a.1, a.2).cmp(&(b.0.len(), &b.0, &b.1, b.2))
                 });
                 let joined: String = items.iter().map(|i| i.1.as_str()).collect();
-                structural_emit(chars, &mut out, &joined, items[0].2, "part-join");
+                structural_emit(
+                    chars,
+                    &mut out,
+                    &joined,
+                    items[0].2,
+                    "part-join",
+                    deadline,
+                    incomplete,
+                );
             }
             if out.len() >= 16 {
                 out.truncate(16);
@@ -2505,6 +2743,10 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
         let mut seqs: Vec<(&'static str, Vec<(String, usize)>)> = Vec::new();
         let mut pos = 0;
         while pos < chars.len() {
+            if pos % 4096 == 4095 && expired(deadline) {
+                *incomplete = true;
+                return out;
+            }
             if chars[pos] != '"' {
                 pos += 1;
                 continue;
@@ -2523,7 +2765,15 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
         for (_key, items) in seqs {
             if items.len() >= 2 {
                 let joined: String = items.iter().map(|i| i.0.as_str()).collect();
-                structural_emit(chars, &mut out, &joined, items[0].1, "delta-join");
+                structural_emit(
+                    chars,
+                    &mut out,
+                    &joined,
+                    items[0].1,
+                    "delta-join",
+                    deadline,
+                    incomplete,
+                );
             }
             if out.len() >= 16 {
                 out.truncate(16);
@@ -2543,9 +2793,11 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
                 let (m, scanned) = array_match(chars, pos);
                 budget = budget.saturating_sub(scanned);
                 if budget == 0 {
+                    *incomplete = true;
                     break;
                 }
-                if deadline.map_or(false, |d| Instant::now() >= d) {
+                if expired(deadline) {
+                    *incomplete = true;
                     break;
                 }
                 if let Some((mend, vals)) = m {
@@ -2553,7 +2805,15 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
                         && vals.iter().all(|v| v.chars().count() <= 64)
                     {
                         let joined: String = vals.concat();
-                        structural_emit(chars, &mut out, &joined, pos, "array-join");
+                        structural_emit(
+                            chars,
+                            &mut out,
+                            &joined,
+                            pos,
+                            "array-join",
+                            deadline,
+                            incomplete,
+                        );
                     }
                     if out.len() >= 16 {
                         out.truncate(16);
@@ -2570,6 +2830,10 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
     if has_quote || chars.contains(&'\'') {
         let mut pos = 0;
         while pos < chars.len() {
+            if pos % 4096 == 4095 && expired(deadline) {
+                *incomplete = true;
+                return out;
+            }
             if !matches!(chars[pos], '"' | '\'') {
                 pos += 1;
                 continue;
@@ -2578,7 +2842,15 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
                 Some((mend, vals)) => {
                     if vals.len() >= 2 {
                         let joined: String = vals.concat();
-                        structural_emit(chars, &mut out, &joined, pos, "concat-join");
+                        structural_emit(
+                            chars,
+                            &mut out,
+                            &joined,
+                            pos,
+                            "concat-join",
+                            deadline,
+                            incomplete,
+                        );
                     }
                     if out.len() >= 16 {
                         out.truncate(16);
@@ -2887,10 +3159,19 @@ fn concat_match(chars: &[char], pos: usize) -> Option<(usize, Vec<String>)> {
     Some((end, vals))
 }
 
-fn known_prefix_join_cands(chars: &[char], deadline: Option<Instant>) -> Vec<Raw> {
+fn known_prefix_join_cands(
+    chars: &[char],
+    deadline: Option<Instant>,
+    incomplete: &mut bool,
+) -> Vec<Raw> {
     let mut out: Vec<Raw> = Vec::new();
+    if expired(deadline) {
+        *incomplete = true;
+        return out;
+    }
     for (idx, (ms, _me)) in known_finditer(chars).into_iter().enumerate() {
-        if idx % 256 == 255 && deadline.map_or(false, |d| Instant::now() >= d) {
+        if idx % 256 == 0 && expired(deadline) {
+            *incomplete = true;
             break;
         }
         let tail = &chars[ms..(ms + 300).min(chars.len())];
@@ -2938,10 +3219,19 @@ pub fn extract_candidates_v2_deadline(text: &str, deadline: Option<Instant>) -> 
     let chars: Vec<char> = truncated.chars().collect();
     let mut out: Vec<Cand2> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut add = |out: &mut Vec<Cand2>, raw: Raw| {
+    // Every stage reports truncation (deadline, node/work budget)
+    // into `incomplete`; a candidate dropped at the cap does too.
+    // Returning `false` means every stage ran to completion.
+    let mut incomplete = false;
+    let mut cap_dropped = false;
+    let mut add = |out: &mut Vec<Cand2>, raw: Raw, cap_dropped: &mut bool| {
         let (cand, before, after, prio, source) = raw;
         let cand = cand.trim_end_matches(['.', ',', ';', ':']).to_string();
-        if cand.chars().count() < 4 || seen.contains(&cand) || out.len() >= MAX_CANDS {
+        if cand.chars().count() < 4 || seen.contains(&cand) {
+            return;
+        }
+        if out.len() >= MAX_CANDS {
+            *cap_dropped = true;
             return;
         }
         seen.insert(cand.clone());
@@ -2953,58 +3243,201 @@ pub fn extract_candidates_v2_deadline(text: &str, deadline: Option<Instant>) -> 
             source,
         });
     };
-    let expired = |deadline: Option<Instant>| deadline.map_or(false, |d| Instant::now() >= d);
 
     // Direct new candidates first: they carry the most accurate context.
-    for c in cli_cands(&chars) {
-        add(&mut out, c);
+    for c in cli_cands(&chars, deadline, &mut incomplete) {
+        add(&mut out, c, &mut cap_dropped);
     }
     if expired(deadline) {
         return (out, true);
     }
-    for c in structural_cands(&chars, deadline) {
-        add(&mut out, c);
+    for c in structural_cands(&chars, deadline, &mut incomplete) {
+        add(&mut out, c, &mut cap_dropped);
     }
     if expired(deadline) {
         return (out, true);
     }
-    for c in label_tail_cands(&chars, deadline) {
-        add(&mut out, c);
+    for c in label_tail_cands(&chars, deadline, &mut incomplete) {
+        add(&mut out, c, &mut cap_dropped);
     }
     if expired(deadline) {
         return (out, true);
     }
-    for c in spelled_cands(&chars) {
-        add(&mut out, c);
+    for c in spelled_cands(&chars, deadline, &mut incomplete) {
+        add(&mut out, c, &mut cap_dropped);
     }
-    for c in known_prefix_join_cands(&chars, deadline) {
-        add(&mut out, c);
+    if expired(deadline) {
+        return (out, true);
+    }
+    for c in known_prefix_join_cands(&chars, deadline, &mut incomplete) {
+        add(&mut out, c, &mut cap_dropped);
     }
     if expired(deadline) {
         return (out, true);
     }
     // New normalization variants through the base extractor.
-    let mut variant_texts = escaped_variants(&chars, &truncated);
+    let mut variant_texts = escaped_variants(&chars, &truncated, deadline, &mut incomplete);
     if expired(deadline) {
         return (out, true);
     }
-    variant_texts.extend(decoded_variants_v2(&truncated, deadline));
+    variant_texts.extend(decoded_variants_v2(&truncated, deadline, &mut incomplete));
     for v in &variant_texts {
-        for (cand, before, after, prio) in base_extract(v) {
-            add(&mut out, (cand, before, after, prio, "variant2"));
+        if expired(deadline) {
+            return (out, true);
+        }
+        for (cand, before, after, prio) in base_extract(v, deadline, &mut incomplete) {
+            add(
+                &mut out,
+                (cand, before, after, prio, "variant2"),
+                &mut cap_dropped,
+            );
         }
     }
     if expired(deadline) {
         return (out, true);
     }
     // Base Goblin variants (unchanged).
-    for v in variants(&truncated) {
-        for (cand, before, after, prio) in base_extract(&v) {
-            add(&mut out, (cand, before, after, prio, "base"));
-        }
+    for v in variants(&truncated, deadline, &mut incomplete) {
         if expired(deadline) {
             return (out, true);
         }
+        for (cand, before, after, prio) in base_extract(&v, deadline, &mut incomplete) {
+            add(
+                &mut out,
+                (cand, before, after, prio, "base"),
+                &mut cap_dropped,
+            );
+        }
     }
-    (out, false)
+    (out, incomplete || cap_dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn past() -> Option<Instant> {
+        Some(Instant::now() - Duration::from_millis(1))
+    }
+
+    #[test]
+    fn decode_repro_span_is_memoised_not_exponential() {
+        // Eli's repro span b64-decodes to "aa=bb:" x30 + "%"; that
+        // decoded form is what decode_once recurses on (both the
+        // label= and prefix: branches fire at every level).
+        for span in ["YWE9YmI6".repeat(30) + "JQ==", "aa=bb:".repeat(30) + "%"] {
+            let mut state = DecodeState::new(Some(Instant::now() + Duration::from_millis(50)));
+            let mut out = Vec::new();
+            let start = Instant::now();
+            decode_once(&span, &mut out, 0, &mut state);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(state.nodes <= MAX_DECODE_NODES);
+            assert!(!state.incomplete, "repro span fits the node budget");
+        }
+    }
+
+    #[test]
+    fn decode_node_budget_and_deadline_mark_incomplete() {
+        // Far more distinct suffixes than the node budget.
+        let span = "aa=bb:".repeat(400);
+        let mut state = DecodeState::new(None);
+        let mut out = Vec::new();
+        decode_once(&span, &mut out, 0, &mut state);
+        assert!(state.nodes <= MAX_DECODE_NODES);
+        assert!(state.incomplete, "budget/depth cap must be honest");
+        // Expired deadline: no work, incomplete.
+        let mut state = DecodeState::new(past());
+        let mut out = Vec::new();
+        decode_once("YWE9YmI6YWE9YmI6JQ==", &mut out, 0, &mut state);
+        assert!(out.is_empty());
+        assert!(state.incomplete);
+    }
+
+    #[test]
+    fn base_extract_byte_cap_mid_char_no_panic() {
+        let variant = "a".repeat(32_767) + "é";
+        let mut incomplete = false;
+        let cands = base_extract(&variant, None, &mut incomplete);
+        for (cand, before, after, _) in &cands {
+            // Slicing succeeded, so all offsets were boundaries;
+            // the partial char must not appear in any piece.
+            assert!(!cand.contains('é'));
+            assert!(!before.contains('é'));
+            // `after` starts at the floored end boundary, so it
+            // may hold the whole 'é' — never a partial char.
+            assert!(after.is_empty() || after == "é", "after: {after:?}");
+        }
+        assert!(
+            cands.iter().any(|c| c.0.len() == 32_767),
+            "long token up to the cap is still proposed"
+        );
+    }
+
+    #[test]
+    fn expired_deadline_paths_report_incomplete() {
+        // cli
+        let chars: Vec<char> = "--password Secret12345 mysql -pSecret12345"
+            .chars()
+            .collect();
+        let mut incomplete = false;
+        let out = cli_cands(&chars, past(), &mut incomplete);
+        assert!(out.is_empty() && incomplete, "cli: {out:?} {incomplete}");
+        // spelled
+        let chars: Vec<char> = "a b c d e f g h i j k l m n o p".chars().collect();
+        let mut incomplete = false;
+        let out = spelled_cands(&chars, past(), &mut incomplete);
+        assert!(
+            out.is_empty() && incomplete,
+            "spelled: {out:?} {incomplete}"
+        );
+        // escaped
+        let text = "0x73, 0x6b, 0x2d, 0x61, 0x62, 0x63, 0x64, 0x65";
+        let chars: Vec<char> = text.chars().collect();
+        let mut incomplete = false;
+        let out = escaped_variants(&chars, text, past(), &mut incomplete);
+        assert!(
+            out.is_empty() && incomplete,
+            "escaped: {out:?} {incomplete}"
+        );
+        // base
+        let mut incomplete = false;
+        let _ = base_extract("password: Secret12345", past(), &mut incomplete);
+        assert!(incomplete, "base deadline must be honest");
+        // decoded variants + goblin variants
+        let mut incomplete = false;
+        let out = decoded_variants_v2("YWE9YmI6YWE9YmI6JQ==", past(), &mut incomplete);
+        assert!(out.is_empty() && incomplete, "decoded: {incomplete}");
+        let mut incomplete = false;
+        let _ = variants("password: Secret12345", past(), &mut incomplete);
+        assert!(incomplete, "variants deadline must be honest");
+        // structural / label-tail / known-prefix
+        let chars: Vec<char> = "\"part1\": \"abc\" \"part2\": \"def\"".chars().collect();
+        let mut incomplete = false;
+        let _ = structural_cands(&chars, past(), &mut incomplete);
+        assert!(incomplete, "structural deadline must be honest");
+        let chars: Vec<char> = "password: abc-def-ghi-jkl".chars().collect();
+        let mut incomplete = false;
+        let _ = label_tail_cands(&chars, past(), &mut incomplete);
+        assert!(incomplete, "label-tail deadline must be honest");
+        let chars: Vec<char> = "sk-abc-def-ghi-jkl-mno".chars().collect();
+        let mut incomplete = false;
+        let _ = known_prefix_join_cands(&chars, past(), &mut incomplete);
+        assert!(incomplete, "known-prefix deadline must be honest");
+    }
+
+    #[test]
+    fn cand2_debug_is_redacted() {
+        let c = Cand2 {
+            cand: "Alpha12345".to_string(),
+            before: "password is ".to_string(),
+            after: " ok".to_string(),
+            prio: 0,
+            source: "cli",
+        };
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("Alpha12345"), "leaked: {dbg}");
+        assert!(!dbg.contains("password is"), "leaked: {dbg}");
+        assert!(dbg.contains("cand_len"), "{dbg}");
+    }
 }
