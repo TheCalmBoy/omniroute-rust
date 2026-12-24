@@ -70,7 +70,7 @@ export const PageHeader = ({ crumbs = [], title, sub, actions }) => html`
             ${c.href ? html`<a href=${c.href}>${c.label}</a>` : html`<span>${c.label}</span>`}`)}
           </nav>`
         : null}
-      <h2>${title}</h2>
+      <h1>${title}</h1>
       ${sub ? html`<div class="ui-phead-sub">${sub}</div>` : null}
     </div>
     ${actions ? html`<div class="ui-phead-actions">${actions}</div>` : null}

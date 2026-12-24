@@ -25,7 +25,7 @@ fn capability_overrides_live_only_in_providers_drawer_with_scope() {
 
 #[test]
 fn service_worker_cache_bumped_for_dashboard_changes() {
-    assert!(SW_JS.contains("omniroute-dashboard-v156"));
+    assert!(SW_JS.contains("omniroute-dashboard-v157"));
 }
 
 const APP_JS: &str = include_str!("../src/server/dashboard_assets/app.js");
@@ -34,9 +34,10 @@ const QUOTA_JS: &str = include_str!("../src/server/dashboard_assets/pages/quota.
 
 #[test]
 fn ui_audit_top_fixes_stay_fixed() {
-    // languages boot: LANGSGLOBAL must be declared or the catch path
-    // throws ReferenceError and aborts boot.
-    assert!(APP_JS.contains("let LANGSGLOBAL = null;"));
+    // English-only boot (D-13): no languages.json fetch or LANGSGLOBAL
+    // global remains to throw/abort boot.
+    assert!(!APP_JS.contains("LANGSGLOBAL"));
+    assert!(!APP_JS.contains("languages.json"));
     // Legacy home flash: rich tags stripped, {url} substituted, and
     // boot waits briefly for the home module instead of remounting.
     assert!(APP_JS.contains("legacyHome: true"));

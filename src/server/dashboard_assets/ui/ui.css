@@ -1056,14 +1056,49 @@ html[data-theme="light"][data-accent="red"] .ui-select {
 #toast { z-index: 300; }
 
 /* ── target-size floor (Roxy cycle 4): row actions 32px, nothing
-   interactive under 24px on fine pointers either ─────────────────── */
+   interactive under 24px on fine pointers either. Floors are min-*
+   only, so a control a page deliberately made larger keeps its size;
+   `body` prefixes win over page/shell styles injected after this file
+   (shell pin 24px, palette close 26px, narrow icon buttons 28px,
+   section toggles 26px all sat under the floor). ─────────────────── */
 .ui-seg button { min-height: 32px; }
-button.ui-chip, button.ui-badge { min-height: 32px; cursor: pointer; }
+button.ui-chip, button.ui-badge, a.ui-chip, a.ui-badge,
+.ui-chip[role="button"], .ui-badge[role="button"] { min-height: 32px; cursor: pointer; }
 .ui-row-actions button, .row-actions button { min-height: 32px; min-width: 32px; }
 label:has(> input[type="checkbox"]):not(.ui-switch):not(.ui-toggle),
 label:has(> input[type="radio"]) { min-height: 32px; }
 .ui-search { min-height: 32px; }
 .ui-cselect-item { min-height: 32px; }
+.ui-btn { min-height: 32px; min-width: 32px; }
+.ui-iconbtn { min-height: 32px; min-width: 32px; }
+.ui-linkbtn { display: inline-flex; align-items: center; gap: 4px;
+  min-height: 32px; min-width: 32px; padding: 4px 6px; cursor: pointer; }
+.ui-cselect-btn { min-height: 32px; min-width: 32px; }
+.ui-tbl th .ui-sort, .ui-sort { min-height: 32px; min-width: 32px; }
+.ui-tabs [role="tab"] { min-height: 32px; }
+.railed .r { min-height: 32px; }
+.pv-util-row .ui-input { min-height: 32px; }
+summary, .disclose > summary, .ui-disclose > summary {
+  min-height: 32px; padding-top: 6px; padding-bottom: 6px; box-sizing: border-box; }
+.ui-crumbs a { display: inline-flex; align-items: center;
+  min-height: 24px; padding: 2px 4px; }
+/* bare checkbox/radio: 24px box itself (labelled ones already get the
+   32px label row above; the glyph stays centred via background) */
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input),
+input[type="radio"] { min-width: 24px; min-height: 24px; }
+body label:has(> input[type="checkbox"]):not(.ui-switch):not(.ui-toggle) > input[type="checkbox"],
+body label:has(> input[type="radio"]) > input[type="radio"],
+body .ui-check > input[type="checkbox"], body .ui-check > input[type="radio"],
+body .pv2-check > input[type="checkbox"] {
+  width: 24px; height: 24px; min-width: 24px; flex-basis: 24px;
+  transform: translateY(calc((1.35em - 24px) / 2 - 1px)); }
+body #sidebar-nav .shell-pin { min-width: 32px; min-height: 32px; right: 6px; }
+body #sidebar-nav .shell-row > a { padding-right: 42px; }
+body .shell-pal-close { min-width: 32px; min-height: 32px; }
+body #sidebar-nav .grp-toggle, body .shell-grp-head { min-height: 32px; }
+body #topbar .icon-btn, body .icon-btn { min-width: 32px; min-height: 32px; }
+body #topbar .quick-nav { min-height: 32px; min-width: 32px; }
+button.mini { min-width: 32px; }
 
 /* Coarse pointers: mouse-sized targets become touch-sized; desktop
    density unchanged. The first version of this block silently missed most
@@ -1137,3 +1172,9 @@ label:has(> input[type="radio"]) { min-height: 32px; }
   .ui-page .ui-page { padding-left: 0; padding-right: 0; }
 }
 
+
+/* G4-03 target floor: no interactive target under 24px; search >=32px */
+:where(button, [role="button"], input[type="checkbox"], input[type="radio"]) { min-height: 24px; min-width: 24px; }
+:where(.ui-search, .sb-search, input[type="search"]) { min-height: 32px; }
+#health-dot { pointer-events: none; }
+.ui-search input, .shell-pal-head input { align-self: stretch; min-height: 24px; }

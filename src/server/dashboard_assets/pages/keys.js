@@ -128,6 +128,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--sp-1);
   padding: 2px 6px;
+  min-height: 24px;
   max-width: 300px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -2174,7 +2175,7 @@ label.keys-opt {
           <h1>${esc(ew('title', 'Endpoints'))}</h1>
         </div>
         <div class="ui-phead-actions">
-          <a class="ui-btn primary" id="ep-test" href="/v1/models" target="_blank" rel="noopener">${ICON('play_arrow')}${esc(ew('testEndpoint', 'Test endpoint'))}</a>
+          <a class="ui-btn primary" id="ep-test" href="/v1/models" target="_blank" rel="noopener" aria-label="External link (opens in new tab)">${ICON('play_arrow')}${esc(ew('testEndpoint', 'Test endpoint'))}</a>
         </div>
       </div>
 

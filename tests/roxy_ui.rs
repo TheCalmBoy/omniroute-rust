@@ -7,7 +7,7 @@ const TAURI_MAIN: &str = include_str!("../src-tauri/src/main.rs");
 
 #[test]
 fn service_worker_allowlists_dashboard_only() {
-    assert!(SW_JS.contains("omniroute-dashboard-v156"));
+    assert!(SW_JS.contains("omniroute-dashboard-v157"));
     assert!(SW_JS.contains("url.pathname === \"/dashboard\""));
     assert!(!SW_JS.contains("startsWith(\"/v1/\")"));
     assert!(SW_JS.contains("/dashboard/providers.json"));
@@ -59,7 +59,7 @@ fn dead_locales_and_electron_are_gone() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
         .collect();
     names.sort();
-    assert_eq!(names, vec!["en.json".to_string(), "zh-CN.json".to_string()]);
+    assert_eq!(names, vec!["en.json".to_string()]);
 }
 
 const SETTINGS_JS: &str = include_str!("../src/server/dashboard_assets/pages/settings.js");

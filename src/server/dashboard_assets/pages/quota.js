@@ -156,9 +156,9 @@
   const fmtIntOrDash = (n) => n == null || !Number.isFinite(Number(n))
     ? '—' : Number(n).toLocaleString('en-US');
 
-  const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
+  const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unavailable', 'Unavailable'], ['unknown', 'Unknown']];
   const TIERS = [['free', 'Free'], ['paid', 'Paid'], ['unknown', 'Unknown']]; // edit-form only
-  const SEV_CLS = { critical: 'err', warning: 'warn', healthy: 'ok', unknown: '' };
+  const SEV_CLS = { critical: 'err', warning: 'warn', healthy: 'ok', unknown: '', disabled: '' };
   const icon = (name) => `<span class="material-symbols-outlined" aria-hidden="true">${name}</span>`;
 
   function relTime(ms) {
@@ -171,12 +171,13 @@
     return Math.round(d / 86400e3) + 'd ago';
   }
 
-  const SEV_ORDER = { critical: 0, warning: 1, unknown: 2, healthy: 3 };
+  const SEV_ORDER = { critical: 0, warning: 1, unavailable: 2, unknown: 3, healthy: 4, disabled: 5 };
 
   // ── cells ────────────────────────────────────────────────────────────────
   function sevChip(s) {
     const cls = SEV_CLS[s] || '';
-    return `<span class="ui-chip ${cls}"><span class="ui-dot ${cls}"></span>${esc(s || 'unknown')}</span>`;
+    const label = s === 'disabled' ? 'disabled / no credential' : (s || 'unknown');
+    return `<span class="ui-chip ${cls}"><span class="ui-dot ${cls}"></span>${esc(label)}</span>`;
   }
 
   // "Reporting" means a remaining amount/percent or a balance was
@@ -187,8 +188,8 @@
     || r.balance != null || r.sharedBalance != null;
   const acctLearnedOnly = (r) => !acctHasRemaining(r) && r.windows.length > 0;
   const acctExcluded = (r) => r.enabled === false || r.hasKey === false
-    || r.providerVerdict === 'disabled' || r.providerVerdict === 'no-credential'
-    || r.providerVerdict === 'not-connected';
+    || ['disabled', 'no-credential', 'not-connected'].includes(r.providerVerdict)
+    || ['disabled', 'no-credential', 'not-connected'].includes(r.verdict);
 
   function quotaCounts() {
     const counts = { total: 0, critical: 0, warning: 0, healthy: 0, unknown: 0,
@@ -267,6 +268,17 @@
     if (d <= 0) return 'reset due';
     const days = Math.floor(d / 86400e3), h = Math.floor((d % 86400e3) / 3600e3), m = Math.floor((d % 3600e3) / 60e3);
     return 'resets in ' + (days ? days + 'd ' + h + 'h' : (h ? h + 'h ' : '') + m + 'm');
+  }
+
+  // Reset line for a limit: slow windows (daily and up) always state
+  // their reset — "no reset reported" when the source gave none, so
+  // silence never reads as "never resets" or "resets soon". Pace
+  // windows refill continuously, so they only show a reported reset.
+  const SLOW_KINDS = ['monthly', 'weekly', 'daily', 'rolling'];
+  function resetNote(kind, ms) {
+    const reset = resetText(ms);
+    if (reset) return reset;
+    return SLOW_KINDS.includes(kind) ? 'no reset reported' : '';
   }
 
 
@@ -419,15 +431,15 @@
     const shown = rows.slice(0, 50);
     return `<div class="ui-card">${learnedHead}
       <div class="ui-card-body">
-      ${rows.length ? `<div class="pq-table-wrap" tabindex="0" role="region" aria-label="Learned rate limits table"><table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Limit</th>
-        <th class="num">Estimated range</th><th class="num">Confidence</th><th class="num">Evidence</th></tr></thead>
+      ${rows.length ? `<div class="pq-table-wrap" tabindex="0" role="region" aria-label="Learned rate limits table"><table class="ui-tbl"><thead><tr><th scope="col">Provider</th><th scope="col">Model</th><th scope="col">Limit</th>
+        <th scope="col" class="num">Estimated range</th><th scope="col" class="num">Confidence</th><th scope="col" class="num">Evidence</th></tr></thead>
         <tbody>${shown.join('')}</tbody>
         </table></div>
         ${rows.length > shown.length ? `<div class="ui-small ui-muted">Showing ${shown.length} of ${rows.length} learned intervals.</div>` : ''}` : ''}
       ${cooldowns.length ? `<h3>Blocked by cooldown now (${cooldowns.length})</h3>
         <div class="ui-small ui-muted">These accounts are parked after a 429. When the wait ends, one half-open probe request may test the water before normal traffic resumes.</div>
-        <div class="pq-table-wrap" tabindex="0" role="region" aria-label="Cooling down table"><table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Account</th>
-        <th class="num">Remaining</th><th>Reason</th></tr></thead><tbody>
+        <div class="pq-table-wrap" tabindex="0" role="region" aria-label="Cooling down table"><table class="ui-tbl"><thead><tr><th scope="col">Provider</th><th scope="col">Model</th><th scope="col">Account</th>
+        <th scope="col" class="num">Remaining</th><th scope="col">Reason</th></tr></thead><tbody>
         ${cooldowns.slice(0, 50).map((c) => `<tr><td>${esc(c.provider)}</td><td class="mono">${esc(c.model)}</td>
           <td class="mono">${esc(c.account)}</td>
           <td class="num">${c.probeClaimed ? 'half-open probe claimed'
@@ -561,6 +573,21 @@
   }
 
   function rowHealth(row) {
+    // Disabled / no-credential / not-connected accounts cannot route:
+    // they are excluded from severity entirely — no critical/healthy
+    // chip from a stale window, no severity-filter match, no worst-%
+    // driving the tile. Their own chip says why.
+    if (acctExcluded(row) || row.severity === 'disabled') {
+      row.worst = null;
+      row.health = 'disabled';
+      return row.health;
+    }
+    // B seam: unavailable = cannot route now (cooldown/no reading
+    // basis) — backend verdict stands, pct never upgrades it.
+    if (row.severity === 'unavailable') {
+      row.health = 'unavailable';
+      return row.health;
+    }
     // Learned windows are estimates with possibly no ceiling: they
     // never mint critical/warning/healthy on their own.
     const pcts = row.windows.filter((w) => !w.learned).map((w) => w.pct != null ? w.pct
@@ -581,8 +608,14 @@
       : row.worst <= 10 ? 'critical' : row.worst <= 25 ? 'warning' : 'healthy';
     if (fromPct && (!sev || SEV_ORDER[fromPct] < SEV_ORDER[sev])) sev = fromPct;
     if (row.verdict && row.verdict.indexOf('exhausted') === 0) sev = 'critical';
-    if ((row.providerVerdict === 'cooldown' || Number(row.cooldownMs) > 0)
-        && (!sev || sev === 'healthy')) sev = 'warning';
+    // Temporarily unroutable is a warning even when the windows look
+    // healthy: circuit cooldown, a learned/header cooldown
+    // (learned-cooling) and concurrency-full (busy) all park the
+    // account. Chip and severity filter read health, so both follow.
+    const parked = ['cooldown', 'learned-cooling', 'busy'].includes(row.providerVerdict)
+      || ['cooldown', 'learned-cooling', 'busy'].includes(row.verdict)
+      || Number(row.cooldownMs) > 0;
+    if (parked && (!sev || sev === 'healthy')) sev = 'warning';
     row.health = sev || 'unknown';
     return row.health;
   }
@@ -632,7 +665,12 @@
         cooldownMs: a.cooldownMs, format: a.format, authKind: a.authKind,
         hasKey: a.hasKey, enabled: a.enabled, note: a.note, providerVerdict: a.verdict || row.providerVerdict,
         overrideBalance: a.balance, currency: a.currency || row.currency, cutoff: Number(a.cutoff) || 0,
-        statedRemaining: Array.isArray(a.statedRemaining) ? a.statedRemaining : row.statedRemaining });
+        statedRemaining: Array.isArray(a.statedRemaining) ? a.statedRemaining : row.statedRemaining,
+        cooldownReason: a.cooldownReason || row.cooldownReason,
+        balanceScope: a.balanceScope || row.balanceScope,
+        sharedAccountCount: a.sharedAccountCount != null ? a.sharedAccountCount : row.sharedAccountCount,
+        comboUsage: a.comboUsage || row.comboUsage,
+        quotaAvailable: a.quotaAvailable != null ? a.quotaAvailable : row.quotaAvailable });
       const g = groupOf(provider);
       g.editable = true;
       // Per-account cutoff: the provider total is the sum over eligible
@@ -1074,7 +1112,7 @@
       ? (c.limit ? c.remaining / c.limit * 100 : null)
       : (!numeric && c.pcts.length ? Math.min(...c.pcts) : null); // lowest, never an average that hides an empty account
     const est = c.estimated > 0;
-    const reset = resetText(c.earliestReset);
+    const reset = resetNote(c.kind, c.earliestReset);
     const pace = c.kind === 'per minute' || c.kind === 'per second';
     const summed = c.numeric + (c.remOnlyCount || 0);
     const sub = [est ? '≈ estimate' : null, sourcePlain(c.source),
@@ -1098,7 +1136,7 @@
       c.ceiling != null && (numeric || remOnly || c.pcts.length)
         ? 'upstream ceiling ' + fmtUnit(c.ceiling, c.unit, c.name) + ' also reported' : null,
       noReading > 0 ? '+' + noReading + ' no reading, not counted as 0' : null,
-      reset ? (c.accounts > 1 ? 'earliest ' : '') + reset : null,
+      reset ? (c.accounts > 1 && c.earliestReset ? 'earliest ' : '') + reset : null,
     ].filter(Boolean).join(' · ');
     let left = null; let tail;
     const unitTail = isMoneyUnit(c.unit, c.name) ? '' : c.unit ? ' ' + c.unit : '';
@@ -1174,10 +1212,10 @@
     if (g.cutoff > 0 && !hasLocalPace) {
       const left = Math.max(0, g.cutoff - g.hits);
       lines.push({ label: 'Local cutoff',
-        sub: 'your limit · per minute · ' + g.cutoffAccounts + ' account'
+        sub: 'your limit · requests in the last minute · ' + g.cutoffAccounts + ' account'
           + (g.cutoffAccounts === 1 ? '' : 's') + ' · ' + fmtNum(g.cutoffPerAccount) + '/account',
         left: fmtNum(left),
-        tail: '/ ' + fmtNum(g.cutoff) + ' requests before cutoff · ' + fmtNum(g.hits) + ' used last minute',
+        tail: '/ ' + fmtNum(g.cutoff) + ' requests before cutoff · ' + fmtNum(g.hits) + ' used in the last minute',
         pct: g.cutoff ? left / g.cutoff * 100 : null,
         order: SLOW_ORDER['per minute'], bucket: '' });
     }
@@ -1256,7 +1294,7 @@
   }
 
   function acctLine(w) {
-    const reset = resetText(w.resetsAtMs);
+    const reset = resetNote(w.kind, w.resetsAtMs);
     const pace = w.kind === 'per minute' || w.kind === 'per second';
     const sub = [w.estimated ? '≈ estimate' : null, sourcePlain(w.source),
       pace && w.unit ? w.unit : null, w.status || null].filter(Boolean).join(' · ');
@@ -1266,7 +1304,8 @@
       left = '≥' + fmtUnit(w.limitLower, w.unit, w.name);
       tail = 'learned' + unitTail + ' · no ceiling known'
         + (w.used != null ? ' · ' + fmtUnit(w.used, w.unit, w.name) + ' used' : '')
-        + (w.confidence != null ? ' · ' + Math.round(w.confidence * 100) + '% confidence' : '');
+        + (w.confidence != null ? ' · ' + Math.round(w.confidence * 100) + '% confidence' : '')
+        + (reset ? ' · ' + reset : '');
     } else if (w.limit != null && w.remaining != null) {
       left = fmtUnit(w.remaining, w.unit, w.name);
       tail = '/ ' + fmtUnit(w.limit, w.unit, w.name) + unitTail + ' left'
@@ -1289,9 +1328,10 @@
     } else if (w.pct != null) {
       tail = 'percent only' + (reset ? ' · ' + reset : '');
     } else if (w.limit != null) {
-      tail = 'usage unknown · ceiling ' + fmtUnit(w.limit, w.unit, w.name) + unitTail + ' · remaining not reported';
+      tail = 'usage unknown · ceiling ' + fmtUnit(w.limit, w.unit, w.name) + unitTail + ' · remaining not reported'
+        + (reset ? ' · ' + reset : '');
     } else {
-      tail = 'no reading';
+      tail = 'no reading' + (reset ? ' · ' + reset : '');
     }
     return { label: windowLabel(w.kind, w.name, w.unit), sub, left, tail,
       pct: w.pct, est: !!w.estimated, order: slowOf(w.kind), bucket: '' };
@@ -1308,10 +1348,17 @@
       r.aliases.length ? 'also ' + r.aliases.join(', ') : null,
       r.otherProviders.length ? 'also under ' + r.otherProviders.join(', ') : null,
       Number(r.concurrent) > 0 ? r.concurrent + ' in flight' : null,
-      Number(r.cooldownMs) > 0 ? 'cooling ' + Math.round(r.cooldownMs / 1000) + 's' : null,
-      r.verdict && r.verdict !== 'allowed'
-        ? r.verdict + (Number(r.retryAfterMs) > 0
-          ? ' · retry ' + Math.ceil(r.retryAfterMs / 1000) + 's' : '') : null,
+      Number(r.cooldownMs) > 0 ? 'cooling ' + Math.round(r.cooldownMs / 1000) + 's' + (r.cooldownReason ? ' (' + r.cooldownReason + ')' : '') : (r.cooldownReason ? 'cooling (' + r.cooldownReason + ')' : null),
+      (() => {
+        const v = r.verdict && r.verdict !== 'allowed' ? r.verdict
+          : ['busy', 'learned-cooling', 'cooldown'].includes(r.providerVerdict)
+            ? r.providerVerdict : null;
+        if (!v) return null;
+        const plain = { 'learned-cooling': 'cooling (learned limit)',
+          busy: 'busy (concurrency full)', cooldown: 'cooling' }[v] || v;
+        return plain + (Number(r.retryAfterMs) > 0
+          ? ' · retry ' + Math.ceil(r.retryAfterMs / 1000) + 's' : '');
+      })(),
       r.hasKey === false ? 'no key' : null,
       r.enabled === false ? 'disabled' : null,
       r.note || null].filter(Boolean).join(' · ');
@@ -1320,7 +1367,9 @@
     if (balShown != null && Number.isFinite(Number(balShown))
         && !rowCapCovers(r, String(r.currency || 'USD').toUpperCase())) {
       lines.push({ label: 'Balance',
-        sub: r.balance != null ? 'reporting · no total' : 'shared credential · no total',
+        sub: r.balanceScope === 'provider'
+          ? 'shared across ' + (Number(r.sharedAccountCount) > 1 ? r.sharedAccountCount + ' accounts' : 'accounts') + ' · counted once'
+          : r.balance != null ? 'reporting · no total' : 'shared credential · no total',
         left: fmtMoney(balShown, r.currency), tail: 'left', pct: null, order: 35, bucket: '' });
     }
     const manualVal = r.manualBalance != null ? r.manualBalance : r.overrideBalance;
@@ -1362,11 +1411,11 @@
     const realRows = g.rows.filter((r) => !r.synthetic);
     const countRows = realRows.length ? realRows : g.rows;
     const excluded = countRows.filter(acctExcluded).length;
-    const counts = { critical: 0, warning: 0, healthy: 0, unknown: 0 };
+    const counts = { critical: 0, warning: 0, healthy: 0, unavailable: 0, unknown: 0 };
     for (const r of countRows) {
       if (!acctExcluded(r)) counts[r.health] = (counts[r.health] || 0) + 1;
     }
-    const chips = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => counts[k])
+    const chips = ['critical', 'warning', 'healthy', 'unavailable', 'unknown'].filter((k) => counts[k])
       .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}"><span class="ui-dot ${SEV_CLS[k] || ''}"></span>${counts[k]} ${k}</span>`).join('')
       + (excluded ? `<span class="ui-chip">${excluded} disabled/no credential</span>` : '');
     const freshest = Math.max(0, ...g.rows.map((r) => Number(r.fetchedAtMs) || 0));
@@ -1965,7 +2014,7 @@
         <div class="ui-card ui-toolbar" id="pq-toolbar">
           <label class="ui-search pq-search" for="pq-q">
             <span class="material-symbols-outlined" aria-hidden="true">search</span>
-            <input id="pq-q" type="search" placeholder="Search provider, account or note" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
+            <input id="pq-q" type="search" aria-label="Search provider, account or note" placeholder="Search provider, account or note" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
           </label>
           <div class="ui-seg" role="group" aria-label="Severity">
             ${SEVERITIES.map(([id, label]) => sevBtn(id, label)).join('')}

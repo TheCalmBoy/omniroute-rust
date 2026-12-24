@@ -24,12 +24,12 @@
         <circle cx="389.1" cy="419.7" r="21" fill="currentColor" fill-opacity="0.8"/>
         <circle cx="94.9" cy="405.9" r="22" fill="currentColor"/>
       </svg></div>
-      <div class="brand"><h1>OmniRoute</h1><span id="sidebar-ver">v</span></div>
+      <div class="brand"><span class="brand-name">OmniRoute</span><span id="sidebar-ver">v</span></div>
     </div>
     <!-- #nav-search is created by app.js when the app is first shown and
          removed on logout, so the login DOM carries no hidden inputs. -->
     <div class="sb-search"></div>
-    <nav id="sidebar-nav" aria-label="Primary"></nav>
+    <nav id="sidebar-nav" aria-label="Primary — arrow keys move between items"></nav>
   </aside>
   <div id="main">
     <header id="topbar">
@@ -42,12 +42,12 @@
         </div>
       </div>
       <span class="spacer"></span>
-      <div class="quick-nav" id="quick-nav">
+      <button type="button" class="quick-nav" id="quick-nav" aria-haspopup="dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" aria-label="Quick navigation — open command palette (Ctrl K)">
         <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">search</span>
         <span id="quick-nav-label">Quick navigation</span>
-        <kbd>Ctrl+K</kbd>
-      </div>
-      <span id="health-dot" class="dot"></span>
+        <kbd aria-hidden="true">Ctrl+K</kbd>
+      </button>
+      <span id="health" role="status" aria-label="Service health: unknown"><span id="health-dot" class="dot unknown" aria-hidden="true"></span><span id="health-text">Unknown</span></span>
       <button class="icon-btn" id="theme-toggle" title="theme" aria-label="Toggle theme"><span class="material-symbols-outlined" id="theme-icon" aria-hidden="true">light_mode</span></button>
       <button class="icon-btn" id="power-btn" title="service" aria-label="Restart service"><span class="material-symbols-outlined" aria-hidden="true">power_settings_new</span></button>
       <button id="logout" class="icon-btn hidden" title="log out" aria-label="Log out"><span class="material-symbols-outlined" aria-hidden="true">logout</span></button>
@@ -91,7 +91,7 @@
 </div>
 <script>
 // Boot watchdog: #app and #login-screen both start hidden and app.js
-// reveals one. If neither is visible after 8s (hung locale/auth fetch,
+// reveals one. If neither is visible after 8s (hung auth fetch,
 // blocked storage, failed script), say so with a way out instead of a
 // blank page. No-op on a normal boot.
 setTimeout(function () {

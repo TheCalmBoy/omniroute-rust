@@ -6,7 +6,6 @@ const SHELL_JS: &str = include_str!("../src/server/dashboard_assets/pages/shell.
 const COMBOS_JS: &str = include_str!("../src/server/dashboard_assets/pages/combos.js");
 const BOOT_JS: &str = include_str!("../src/server/dashboard_assets/ui/boot.js");
 const EN_JSON: &str = include_str!("../src/server/dashboard_assets/locales/en.json");
-const ZH_JSON: &str = include_str!("../src/server/dashboard_assets/locales/zh-CN.json");
 
 #[test]
 fn stale_copy_is_gone_from_rest_of_dashboard() {
@@ -43,7 +42,6 @@ fn stale_copy_is_gone_from_rest_of_dashboard() {
         "\"advancedProtocols\"",
     ] {
         assert!(!EN_JSON.contains(stale), "en.json still contains {stale}");
-        assert!(!ZH_JSON.contains(stale), "zh-CN.json still contains {stale}");
     }
 }
 

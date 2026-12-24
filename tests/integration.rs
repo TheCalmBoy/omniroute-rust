@@ -4382,7 +4382,7 @@ async fn dashboard_shell_served() {
     assert_eq!(r.status(), 200);
     let html = r.text().await.unwrap();
     assert!(html.contains("<title>OmniRoute</title>"));
-    assert!(html.contains("<h1>OmniRoute</h1>"), "brand name in the sidebar header");
+    assert!(html.contains("brand-name") && html.contains(">OmniRoute<"), "brand name in the sidebar header");
     assert!(html.contains("logo-box"), "gradient logo box");
     assert!(html.contains("manifest.webmanifest"));
 
@@ -4391,15 +4391,17 @@ async fn dashboard_shell_served() {
     let js = r.text().await.unwrap();
     // the sidebar must be built during boot (regression: it was only built by the
     // language switcher, so a fresh load rendered an empty sidebar).
+    // English-only: chrome labels are plain literals applied at boot,
+    // with no language switcher left to build the sidebar instead.
     assert!(
-        js.contains("const code = 'en'; // English-only"),
-        "boot forces English (no language selector) + builds sidebar"
+        js.contains("const applyChromeLabels = () => {") && !js.contains("setLang"),
+        "boot applies English chrome labels (no language selector) + builds sidebar"
     );
     assert!(js.matches("buildSidebar(").count() >= 2, "buildSidebar defined and called");
     assert!(js.contains("function showLogin"), "login overlay helper");
     assert!(js.contains("async function api"), "authenticated fetch helper");
     assert!(js.contains("reasoning_effort") && js.contains("client_ip") && js.contains("endpoint"), "home logs expose request context");
-    assert!(js.contains("Asia/Shanghai") && js.contains("timeZone: isChinese ? 'Asia/Shanghai' : 'UTC'"), "home log time follows locale");
+    assert!(!js.contains("Asia/Shanghai"), "English-only: log time is UTC");
 
     // Migrated page modules are served as their own assets; the data each page
     // consumes must be wired in that module, not the legacy bundle.
@@ -4544,18 +4546,9 @@ async fn dashboard_shell_served() {
     // the other 64 locale files made the picker offer languages that 404.
     let codes: Vec<&str> = langs.as_array().unwrap().iter()
         .filter_map(|l| l["code"].as_str()).collect();
-    assert_eq!(codes, ["en", "zh-CN"], "advertised locales are the served packs");
+    assert_eq!(codes, ["en"], "advertised locales are the served packs");
     let r = client.get(format!("{gw}/dashboard/locales/zh-CN.json")).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    let zh: serde_json::Value = r.json().await.unwrap();
-    assert!(zh["sidebar"]["providers"].is_string(), "zh-CN sidebar label");
-    assert_eq!(zh["home"]["recentRequests"], "最近请求");
-    assert_eq!(zh["home"]["recentRequestsAccount"], "账户");
-    assert_eq!(zh["home"]["recentRequestsRequester"], "请求者");
-    assert_eq!(zh["analytics"]["comboHealthRequester"], "请求者");
-    assert_eq!(zh["home"]["recentRequestsWhen"], "时间");
-    assert_eq!(zh["endpoints"]["title"], "API 端点");
-    assert_eq!(zh["endpoints"]["public"], "公网");
+    assert_eq!(r.status(), 404, "zh pack removed (English-only)");
 
     let r = client.get(format!("{gw}/dashboard/manifest.webmanifest")).send().await.unwrap();
     let m = r.text().await.unwrap();

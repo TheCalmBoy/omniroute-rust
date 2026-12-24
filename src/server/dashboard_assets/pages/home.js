@@ -104,7 +104,10 @@ const windowDisplay = (w) => {
     tph: 'tok/hour', rpd: 'req/day', tpd: 'tok/day', rpw: 'req/week',
     tpw: 'tok/week', rp_month: 'req/month', tp_month: 'tok/month',
     rps: 'req/sec', tps: 'tok/sec' }[name] || w.kind || name || 'window';
-  const limit = numOr(w.limit), used = numOr(w.used);
+  // G4-01: learned interval is provider-model pooled (intervalScope),
+  // not this account's ceiling — never render it as the account's own.
+  const pooled = w.learned === true && w.intervalScope === 'provider-model';
+  const limit = pooled ? null : numOr(w.limit), used = numOr(w.used);
   const remaining = numOr(w.remaining), floor = numOr(w.limitLower);
   const floorOnly = floor != null && limit == null && numOr(w.limitUpper) == null;
   let pct = floorOnly ? null : numOr(w.remainingPercent);
@@ -122,6 +125,9 @@ const windowDisplay = (w) => {
   if (floorOnly) return { kind: kindLabel, left: null, resets: w.resetsAtMs,
     rank: 2, text: '≥' + fmtN(floor),
     note: 'learned floor · no ceiling known' };
+  if (pooled && used != null) return { kind: kindLabel, left: null,
+    resets: w.resetsAtMs, rank: 1, text: fmtN(used),
+    note: 'used · own ceiling unknown (provider ceiling is shared)' };
   if (remaining != null) return { kind: kindLabel, left: null,
     resets: w.resetsAtMs, rank: 1, text: fmtN(remaining),
     note: (w.unit ? w.unit + ' ' : '') + 'left · no total reported' };
@@ -150,8 +156,8 @@ const QuotaWindow = ({ kind, left, resets, text, note }) => {
       aria-label=${kind + ' ' + fmtPct(v, 0) + ' left'}>
       <div class=${tone} style=${'width:' + Math.max(0, Math.min(100, v)) + '%'}></div>
     </div>` : null}
-    <div class="ui-quota-reset">${note || untilLabel(resets)}</div>
-    ${note && resets ? html`<div class="ui-quota-reset">${untilLabel(resets)}</div>` : null}
+    ${note ? html`<div class="ui-quota-reset">${note}</div>` : null}
+    <div class="ui-quota-reset">${untilLabel(resets)}</div>
   </div>`;
 };
 const QuotaTile = ({ title, meta, badge, error, windows }) => {
@@ -531,6 +537,21 @@ function Overview() {
     .filter(Boolean))][0] || null;
 
   const summary = analytics.data?.summary || {};
+  /* Analytics defaults to range=all: the "window" figures below are
+     all retained history unless the response says otherwise. Name
+     the scope instead of a bare "window". */
+  const usageScope = (() => {
+    const range = analytics.data?.range;
+    if (range === 'all') {
+      const days = numOr(analytics.data?.source?.retentionDays);
+      return 'all retained history' + (days ? ` · ${fmtExact(days)}d retention` : '');
+    }
+    if (!range) return 'window';
+    if (range === '24h' || range === '1d') return 'last 24 hours';
+    return 'last ' + String(range).replace(/d$/, ' days');
+  })();
+  const usageScopeShort = usageScope.startsWith('all retained')
+    ? 'all retained' : usageScope;
   const periodTokens = trend.reduce((s2, d) => s2 + numOr(d.totalTokens, 0), 0);
   const periodReqs = trend.reduce((s2, d) => s2 + numOr(d.requests, 0), 0);
   const periodIn = trend.reduce((s2, d) => s2 + numOr(d.promptTokens ?? d.inputTokens, 0), 0);
@@ -590,7 +611,7 @@ function Overview() {
           </div>`
         : attentionUnknown
           ? html`<${Empty} icon="help"
-              text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load.'} />`
+              text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load — showing last loaded values where available.'} />`
           : attentionLoading
             ? html`<${Empty} icon="hourglass_top"
                 text="Checking providers, quotas and recent errors…" />`
@@ -599,10 +620,10 @@ function Overview() {
     </${Card}>`;
 
   return html`
-    <div class="ui-page">
+    <div class="ui-page" aria-busy=${parts.some((x) => x.loading) ? 'true' : 'false'}>
       <${PageHeader} title="Overview"
         sub=${[(updatedAt ? `updated ${new Date(updatedAt).toLocaleTimeString()}${failedParts.length ? ' (partial)' : ''} · auto-refresh 30s` : 'auto-refresh 30s'),
-          (uptime != null ? `up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m` : null),
+          (uptime != null ? `up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m since restart` : null),
           (today ? `${fmtCompact(today.requests)} requests, ${fmtCompact(today.totalTokens)} tokens on ${today.date} UTC` : null)]
           .filter(Boolean).join(' · ') || null}
         actions=${html`
@@ -644,10 +665,11 @@ function Overview() {
           : html`
             <${Kpi} icon="compare_arrows" label="Requests / min"
               value=${(live15.floor ? '≥' : '') + (live15.req < 10 ? live15.req.toFixed(1) : fmtCompact(Math.round(live15.req)))}
-              sub=${`last 15 min · ${fmtExact(live15.rows)} requests`} />
+              sub=${`avg over last 15 min · ${fmtExact(live15.rows)} request${live15.rows===1?'':'s'}`} />
             <${Kpi} icon="token" label="Tokens / min"
               value=${(live15.floor ? '≥' : '') + fmtCompact(Math.round(live15.tok))}
-              title=${fmtExact(Math.round(live15.tok))} />
+              title=${fmtExact(Math.round(live15.tok))}
+              sub=${live15.floor ? 'avg over last 15 min · sample-capped floor' : 'avg over last 15 min'} />
             <${Kpi} icon="error" label="Error rate · 1h"
               value=${errRate60 != null ? fmtPct(errRate60) : '—'}
               tone=${errRate60 != null && errRate60 >= 5 ? 'err' : errRate60 != null && errRate60 >= 2 ? 'warn' : null}
@@ -660,6 +682,7 @@ function Overview() {
       </div>
 
       <${Card} title="Usage"
+        chip=${html`<${Badge}>${usageScope}</${Badge}>`}
         actions=${html`<${Button} variant="ghost" sm icon="analytics"
           onClick=${go('/dashboard/analytics')}>Full usage</${Button}>`}>
         ${loadingMain
@@ -669,19 +692,19 @@ function Overview() {
                 <div class="ui-kpi-grid" aria-label="Usage summary">
                   <${Kpi} icon="token" label=${today ? `Tokens · ${today.date} UTC` : 'Tokens'}
                     value=${fmtCompact(today?.totalTokens)} title=${fmtExact(today?.totalTokens)}
-                    sub=${`${fmtCompact(periodTokens)} in window · in ${fmtCompact(periodIn)} · out ${fmtCompact(periodOut)}`}
+                    sub=${`${fmtCompact(periodTokens)} in ${usageScope} · in ${fmtCompact(periodIn)} · out ${fmtCompact(periodOut)}`}
                     spark=${trend.map((d) => numOr(d.totalTokens, 0))} />
                   <${Kpi} icon="compare_arrows" label=${today ? `Requests · ${today.date} UTC` : 'Requests'}
                     value=${fmtCompact(today?.requests)} title=${fmtExact(today?.requests)}
-                    sub=${`${fmtCompact(periodReqs)} in window${summary.successRatePct != null ? ' · ' + fmtPct(summary.successRatePct) + ' success' : ''}`}
+                    sub=${`${fmtCompact(periodReqs)} in ${usageScope}${summary.successRatePct != null ? ' · ' + fmtPct(summary.successRatePct) + ' success' : ''}`}
                     spark=${trend.map((d) => numOr(d.requests, 0))} />
-                  <${Kpi} icon="error" label="Errors · window"
+                  <${Kpi} icon="error" label=${'Errors · ' + usageScopeShort}
                     value=${fmtCompact(periodErrs)} title=${fmtExact(periodErrs)}
                     tone=${summaryReqs && periodErrs != null && periodErrs / summaryReqs >= 0.05 ? 'err' : null}
                     sub=${periodErrs == null ? 'error count not reported'
-                      : summaryReqs ? fmtPct((periodErrs / summaryReqs) * 100) + ' of window requests'
-                      : 'no requests in window'} />
-                  <${Kpi} icon="check_circle" label="Success · window"
+                      : summaryReqs ? fmtPct((periodErrs / summaryReqs) * 100) + ' of requests in ' + usageScope
+                      : 'no requests in ' + usageScope} />
+                  <${Kpi} icon="check_circle" label=${'Success · ' + usageScopeShort}
                     value=${summary.successRatePct != null && summaryReqs ? fmtPct(summary.successRatePct) : '—'}
                     sub=${summary.successfulRequests != null && summaryReqs
                       ? `${fmtExact(summary.successfulRequests)} of ${fmtExact(summaryReqs)} requests`
@@ -771,7 +794,7 @@ function Overview() {
             <${Badge}>${fmtExact(quotaSummary.total)} accounts${quotaDisabled
               ? ' incl. ' + fmtExact(quotaDisabled) + ' disabled/no credential' : ''}</${Badge}>
           </div>
-          <div class="ui-small ui-muted" style="margin-top:4px">Severity is the local per-minute cutoff only — learned ceilings/floors do not mint healthy or critical.</div>
+          <div class="ui-small ui-muted" style="margin-top:4px">Severity is the local cutoff only — requests in the last minute vs your per-account cutoff. Learned ceilings/floors do not mint healthy or critical.</div>
           ${quotaStatusReason ? html`<div class="ui-small ui-muted" style="margin-top:8px"
               title=${quotaStatusReason}>${quotaStatusReason}</div>` : null}` : null}
         </${Card}>
@@ -869,7 +892,7 @@ function Overview() {
                   text=${analytics.error ? 'Model usage unavailable — analytics failed to load.'
                     : 'No model usage yet.'} />`}
           ${topModels.length ? html`<div class="ui-small ui-muted" style="margin-top:8px">
-            top ${topModels.length} models · share of all model tokens</div>` : null}
+            top ${topModels.length} models · share of all model tokens in ${usageScope}</div>` : null}
         </${Card}>
       </div>
 

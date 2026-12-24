@@ -71,7 +71,7 @@
 .lg-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; max-width: 100%; padding: 2px 4px 2px 8px; border: 1px solid var(--color-border); border-radius: 999px; background: var(--color-bg-alt); font-size: var(--fs-2); }
 .lg-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lg-chip button { flex: 0 0 auto; }
-.lg-chip button { display: inline-flex; background: none; border: 0; cursor: pointer; color: var(--color-text-muted); padding: 2px; border-radius: 999px; }
+.lg-chip button { min-width:24px;min-height:24px;align-items:center;justify-content:center;display: inline-flex; background: none; border: 0; cursor: pointer; color: var(--color-text-muted); padding: 2px; border-radius: 999px; }
 .lg-chip button:hover { color: var(--color-text-main); }
 .lg-chip .material-symbols-outlined { font-size: 14px; }
 .lg-new { align-self: center; margin: var(--sp-2) auto 0; }
@@ -150,7 +150,7 @@
 }
 @media (max-width: 760px) {
   .lg-tbl .c-combo, .lg-tbl .c-cache, .lg-tbl .c-in, .lg-tbl .c-out, .lg-tbl .prov, .lg-tbl .c-prov, .lg-tbl .c-key, .lg-tbl .c-acct, .lg-tbl .c-endpoint, .lg-tbl .c-saved { display: none; }
-  .lg-tbl .model { max-width: 128px; }
+  .lg-tbl .model { max-width: 42vw; }
   .lg-tbl { min-width: 0; }
   .lg-tbl td, .lg-tbl th { padding-left: 6px; padding-right: 6px; }
   .lg-table-wrap { max-height: 58vh; }
@@ -1480,23 +1480,34 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     return out;
   }
 
+  /* Zero-baseline sparkline: the scale always starts at 0, so a small
+     wiggle on a large value does not fill the card. The label carries
+     the values a sighted reader gets from the shape (days, latest,
+     peak) instead of leaving the SVG silent. */
   function sparkSvg(values, opts) {
     const o = opts || {};
     const w = 100, h = 26, pad = 2;
     const vals = (values || []).map(N);
     const max = Math.max.apply(null, vals.concat([0]));
     const min = Math.min.apply(null, vals.concat([0]));
-    const flat = vals.length < 2 || max === min;
-    if (flat) {
-      return `<svg class="ua-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true" focusable="false">
-        <line class="sp-flat" x1="0" y1="${(h / 2).toFixed(1)}" x2="${w}" y2="${(h / 2).toFixed(1)}"></line></svg>`;
+    const label = (o.label ? o.label + ' sparkline' : 'Sparkline')
+      + (vals.length
+        ? `: ${vals.length} day${vals.length === 1 ? '' : 's'}, latest ${nInt(vals[vals.length - 1])}, peak ${nInt(max)}, zero baseline`
+        : ': no data, zero baseline');
+    const y = (v) => max === min ? h - pad
+      : h - pad - ((v - min) / (max - min)) * (h - pad * 2);
+    const zeroY = y(0).toFixed(1);
+    const zeroLine = `<line class="sp-flat" x1="0" y1="${zeroY}" x2="${w}" y2="${zeroY}"></line>`;
+    if (vals.length < 2 || max === min) {
+      const vY = y(vals.length ? vals[0] : 0).toFixed(1);
+      return `<svg class="ua-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${esc(label)}" focusable="false">
+        ${zeroLine}<line class="sp-line" x1="0" y1="${vY}" x2="${w}" y2="${vY}"></line></svg>`;
     }
     const x = (i) => (i / (vals.length - 1)) * w;
-    const y = (v) => h - pad - ((v - min) / (max - min)) * (h - pad * 2);
     const pts = vals.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`);
-    const area = `M0,${h} L${pts.join(' L')} L${w},${h} Z`;
-    return `<svg class="ua-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true" focusable="false">
-      <path class="sp-area" d="${area}"></path>
+    const area = `M0,${zeroY} L${pts.join(' L')} L${w},${zeroY} Z`;
+    return `<svg class="ua-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${esc(label)}" focusable="false">
+      ${zeroLine}<path class="sp-area" d="${area}"></path>
       <polyline class="sp-line" points="${pts.join(' ')}"></polyline></svg>`;
   }
 
@@ -1511,14 +1522,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     if (uiH()) {
       return uiH().kpi({
         label, value, sub, icon: o.icon, tone: o.err ? 'err' : '',
-        title: o.title || sub, spark: values ? sparkSvg(values) : '',
+        title: o.title || sub, spark: values ? sparkSvg(values, { label }) : '',
       });
     }
     return `<div class="ui-card ua-kpi${o.err ? ' is-err' : ''}">
       <div class="ua-kpi-lbl">${esc(label)}</div>
       <div class="ua-kpi-val">${esc(value)}</div>
       <div class="ua-kpi-sub" title="${esc(sub)}">${esc(sub)}</div>
-      ${values ? sparkSvg(values) : ''}
+      ${values ? sparkSvg(values, { label }) : ''}
     </div>`;
   }
 
@@ -1592,12 +1603,16 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const yr = (v) => padT + ih - (N(v) / rightMax) * ih;
     const yOf = (s, v) => (s.axis === 'r' ? yr(v) : yl(v));
 
+    /* Only enabled series get an axis: tick labels and axis titles for
+       a hidden series are a phantom scale with no line to read. */
+    const showLeft = on.some((s) => s.axis === 'l');
+    const showRight = on.some((s) => s.axis === 'r');
     const ticks = [0, 0.25, 0.5, 0.75, 1];
     const grid = ticks.map((f) => {
       const y = padT + ih - f * ih;
       return `<line class="gl" x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}"></line>
-        <text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end">${nCompact(leftMax * f)}</text>
-        <text x="${W - padR + 6}" y="${(y + 3).toFixed(1)}">${nCompact(rightMax * f)}</text>`;
+        ${showLeft ? `<text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end">${nCompact(leftMax * f)}</text>` : ''}
+        ${showRight ? `<text x="${W - padR + 6}" y="${(y + 3).toFixed(1)}">${nCompact(rightMax * f)}</text>` : ''}`;
     }).join('');
 
     const pathFor = (s) => pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${yOf(s, p[s.key]).toFixed(1)}`).join(' ');
@@ -1620,13 +1635,25 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       return idx.map((i) => `<text x="${x(i).toFixed(1)}" y="${H - 10}" text-anchor="${i === 0 ? 'start' : i === pts.length - 1 ? 'end' : 'middle'}">${esc(pts[i].date.slice(5))}</text>`).join('');
     })();
 
+    /* The label states what the eye reads off the chart: per enabled
+       series, its axis and scale, total, peak (value + day) and latest
+       value. Hidden series are not described. */
+    const seriesLabel = (s) => {
+      const vals = pts.map((p) => p[s.key]);
+      const peak = Math.max.apply(null, vals.concat([0]));
+      const peakDay = pts[vals.indexOf(peak)];
+      const axisMax = s.axis === 'r' ? rightMax : leftMax;
+      return `${s.label} (${s.axis === 'r' ? 'right' : 'left'} axis, 0 to ${nInt(axisMax)}): `
+        + `total ${nInt(vals.reduce((a, v) => a + v, 0))}, peak ${nInt(peak)}`
+        + `${peakDay ? ' on ' + peakDay.date : ''}, latest ${nInt(vals[vals.length - 1])}`;
+    };
     const label = pts.length
-      ? `Line chart, ${pts[0].date} to ${pts[pts.length - 1].date}: ${on.map((s) => s.label.toLowerCase()).join(', ')}`
+      ? `Line chart, ${pts[0].date} to ${pts[pts.length - 1].date}. ${on.map(seriesLabel).join('. ')}`
       : 'Line chart, no data';
 
     return `<svg class="ua-chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(label)}">
-      <text x="${padL}" y="${padT - 3}" text-anchor="start">requests</text>
-      <text x="${W - padR}" y="${padT - 3}" text-anchor="end">tokens</text>
+      ${showLeft ? `<text x="${padL}" y="${padT - 3}" text-anchor="start">requests</text>` : ''}
+      ${showRight ? `<text x="${W - padR}" y="${padT - 3}" text-anchor="end">tokens</text>` : ''}
       ${grid}${areas}${lines}${dots}
       <line class="cross" x1="0" y1="${padT}" x2="0" y2="${padT + ih}" visibility="hidden"></line>
       ${xLabs}
@@ -1937,21 +1964,33 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     });
     const totalTok = recent.reduce((a, e) => a + e.tokens, 0);
     const activeDays = recent.filter((e) => e.tokens > 0).length;
+    /* The cell grid is visual only: 182 individually labelled cells are
+       a screen-reader wall. The grid/legend are aria-hidden and the
+       summary line below (plus the region label) carries the facts:
+       range, active days, total, average, busiest day, scale. Cell
+       titles stay for mouse hover. */
+    const heatSummary = `Activity heatmap, tokens per day, ${recent[0].date} to ${recent[recent.length - 1].date}: `
+      + `${recent.length} days, ${activeDays} active, ${fmtTitle(totalTok)} tokens total, `
+      + `${fmtTitle(Math.round(totalTok / Math.max(1, activeDays)))} avg per active day, `
+      + `most active ${busiest.date} with ${fmtTitle(busiest.tokens)} tokens. `
+      + `Darker means more tokens, scale relative to the busiest day. Scrollable.`;
     const body = `<div class="ua-pad">
-      <div class="ua-heat-wrap" tabindex="0" role="region" aria-label="Activity heatmap, tokens per day, scrollable">
-        <div class="ua-heat-months" aria-hidden="true">${monthLabels.map((m) => `<span>${esc(m)}</span>`).join('')}</div>
+      <div class="ua-heat-wrap" tabindex="0" role="region" aria-label="${esc(heatSummary)}">
+        <div aria-hidden="true">
+        <div class="ua-heat-months">${monthLabels.map((m) => `<span>${esc(m)}</span>`).join('')}</div>
         <div class="ua-heat-row">
-          <div class="ua-heat-days" aria-hidden="true"><span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span></div>
+          <div class="ua-heat-days"><span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span></div>
           <div class="ua-heat">${cells.map((e) => e
-            ? `<span class="ua-heat-cell ${heatLevel(e.tokens, max)}" role="img" title="${esc(e.date)} · ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ' · ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}" aria-label="${esc(e.date)}, ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ', ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}"></span>`
+            ? `<span class="ua-heat-cell ${heatLevel(e.tokens, max)}" title="${esc(e.date)} · ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ' · ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}"></span>`
             : '<span></span>').join('')}</div>
         </div>
-        <div class="ua-heat-legend" aria-label="Legend: darker means more tokens, scale relative to busiest day ${fmtTitle(max)} tokens">
+        <div class="ua-heat-legend">
           <span>Less</span><i></i><i class="l1" style="background:color-mix(in srgb, var(--color-primary) 25%, var(--color-bg-alt))"></i><i style="background:color-mix(in srgb, var(--color-primary) 45%, var(--color-bg-alt))"></i><i style="background:color-mix(in srgb, var(--color-primary) 70%, var(--color-bg-alt))"></i><i style="background:var(--color-primary)"></i><span>More</span>
-          <span>· scale relative to busiest day (${fmtN(max)} tokens)</span>
+          <span>· darker = more tokens · scale relative to busiest day (${fmtN(max)} tokens)</span>
+        </div>
         </div>
       </div>
-      <div class="ui-small ui-muted" style="margin-top:8px">${recent.length} days · ${activeDays} active · ${fmtN(totalTok)} tokens total · ${fmtN(Math.round(totalTok / Math.max(1, activeDays)))} avg/active day · Most active: <b>${esc(busiest.date)}</b> · ${fmtN(busiest.tokens)} tokens</div>
+      <div class="ui-small ui-muted" style="margin-top:8px">${esc(recent[0].date)} to ${esc(recent[recent.length - 1].date)} · ${recent.length} days · ${activeDays} active · ${fmtN(totalTok)} tokens total · ${fmtN(Math.round(totalTok / Math.max(1, activeDays)))} avg/active day · Most active: <b>${esc(busiest.date)}</b> · ${fmtN(busiest.tokens)} tokens · darker = more tokens</div>
       ${hasWeekly ? `<div class="ua-week" style="margin-top:12px" role="group" aria-label="Weekly pattern by weekday">${weekly.map((w) => `
         <div title="${esc(w.day)} · ${fmtTitle(w.totalTokens)} tokens · ${fmtTitle(w.count)} requests · ${fmtTitle(w.avgTokens)} avg tokens/request">
           <div class="sq ${heatLevel(w.totalTokens, wMax)}"></div>
@@ -2034,9 +2073,17 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const errs = s.errorCount != null ? N(s.errorCount)
       : s.successfulRequests != null
         ? Math.max(0, reqs - N(s.successfulRequests)) : breakdownErrs;
-    const providersN = s.uniqueProviders != null ? s.uniqueProviders : s.uniqueAccounts;
-    const enabledKeysN = s.enabledApiKeys != null ? s.enabledApiKeys
-      : s.uniqueApiKeys != null ? s.uniqueApiKeys : (A.byApiKey || []).length;
+    /* B seam (board107): unique* = distinct requesters/accounts with
+       >=1 event in window; enabledApiKeys = enabled + not expired,
+       current state. No cross-fallbacks — each field means one thing,
+       absent (older gateway) renders unknown, never another count. */
+    const providersN = s.uniqueProviders != null ? s.uniqueProviders : null;
+    const enabledKeysN = s.enabledApiKeys != null ? s.enabledApiKeys : null;
+    const usedKeysN = s.uniqueApiKeys != null ? s.uniqueApiKeys : null;
+    const usedAccountsN = s.uniqueAccounts != null ? s.uniqueAccounts : null;
+    const unattributedN = s.unattributedRequests != null ? N(s.unattributedRequests) : null;
+    const failedEstN = s.failedEstimatedPromptTokens != null
+      ? N(s.failedEstimatedPromptTokens) : null;
     const errRate = reqs ? (errs / reqs) * 100 : 0;
     const peak = U.days.reduce((mx, d) => (N(d.requests) > N(mx.requests) ? d : mx), { requests: 0, date: '—' });
     const winLabel = windowLabel();
@@ -2053,7 +2100,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     }
 
     if (sub) {
-      sub.textContent = `${fmtN(reqs)} requests · ${fmtN(toks)} tokens · ${nInt(s.uniqueModels)} model/provider pairs · ${nInt(providersN)} providers · ${winLabel}`;
+      sub.textContent = `${fmtN(reqs)} requests · ${fmtN(toks)} tokens · ${nInt(s.uniqueModels)} model/provider pairs · ${providersN == null ? '—' : nInt(providersN)} providers · ${winLabel}`;
     }
 
     const spark = (k) => U.days.map((d) => N(d[k]));
@@ -2066,17 +2113,22 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
     const statsBody = `<div class="ua-pad"><div class="ui-stat-grid">
       ${statSection('Used in period', [
-        { icon: 'dns', label: 'Providers', value: nInt(providersN) },
+        { icon: 'dns', label: 'Providers', value: providersN == null ? '—' : nInt(providersN) },
+        { icon: 'key', label: 'API keys used', value: usedKeysN == null ? '—' : nInt(usedKeysN), title: 'distinct API keys with at least one request in this period' },
+        { icon: 'account_circle', label: 'Accounts used', value: usedAccountsN == null ? '—' : nInt(usedAccountsN), title: 'distinct provider accounts that served requests in this period' + (unattributedN ? ' · ' + fmtN(unattributedN) + ' requests could not be attributed to an account' : '') },
         { icon: 'model_training', label: 'Models (per provider)', value: nInt(s.uniqueModels), title: 'distinct provider + model pairs' },
-        { icon: 'key', label: 'API keys (enabled)', value: nInt(enabledKeysN) },
         { icon: 'schedule', label: 'First request in window', value: stampLabel(s.firstRequest), title: s.firstRequest ? String(s.firstRequest) : 'no requests in this window' },
         { icon: 'schedule', label: 'Last request in window', value: stampLabel(s.lastRequest), title: s.lastRequest ? String(s.lastRequest) : 'no requests in this window' },
+      ])}
+      ${statSection('Current setup', [
+        { icon: 'key', label: 'API keys enabled now', value: enabledKeysN == null ? '—' : nInt(enabledKeysN), title: enabledKeysN == null ? 'enabled-key count not reported' : 'keys enabled right now — not keys used in this period' },
       ])}
       ${statSection('Performance', [
         { icon: 'check_circle', label: 'Success rate', value: s.successRatePct != null && N(s.totalRequests) ? N(s.successRatePct).toFixed(1) + '%' : '—', title: s.successfulRequests != null ? fmtTitle(s.successfulRequests) + ' of ' + fmtTitle(s.totalRequests) + ' requests succeeded' : '' },
         { icon: 'token', label: 'Avg tokens / request', value: reqs ? fmtN(Math.round(toks / reqs)) : '—' },
         { icon: 'compare_arrows', label: 'Input / output', value: io ? io.toFixed(1) + '×' : '—' },
         { icon: 'error', label: 'Errors', value: fmtN(errs), title: fmtTitle(errs) + ' error responses in this window' },
+        ...(failedEstN ? [{ icon: 'token', label: 'Failed-request est. input', value: fmtN(failedEstN), title: 'estimated prompt tokens on failed requests — not counted in usage totals' + (s.tokenScope ? ' (' + s.tokenScope + ')' : '') }] : []),
       ])}
       ${statSection('Highlights', [
         { icon: 'star', label: 'Top model', value: topModel ? (topModel.provider ? topModel.provider + ' · ' : '') + topModel.model : '—', title: topModel ? fmtTitle(topModel.requests) + ' requests' : '' },
@@ -2106,11 +2158,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
     host.innerHTML = `
       <div class="ua-kpis">
-        ${kpiCard('Total tokens', fmtN(toks), '', spark('totalTokens'), { icon: 'token', title: fmtTitle(toks) + ' tokens' })}
-        ${kpiCard('Input', fmtN(prompt), toks ? (prompt / toks * 100).toFixed(0) + '% of total' : '—', spark('promptTokens'), { icon: 'input', title: fmtTitle(prompt) })}
-        ${kpiCard('Output', fmtN(completion), '', spark('completionTokens'), { icon: 'output', title: fmtTitle(completion) })}
+        ${kpiCard('Total tokens', fmtN(toks), rangeChip(), spark('totalTokens'), { icon: 'token', title: fmtTitle(toks) + ' tokens' })}
+        ${kpiCard('Input', fmtN(prompt), toks ? (prompt / toks * 100).toFixed(0) + '% of total · ' + rangeChip() : rangeChip(), spark('promptTokens'), { icon: 'input', title: fmtTitle(prompt) })}
+        ${kpiCard('Output', fmtN(completion), rangeChip(), spark('completionTokens'), { icon: 'output', title: fmtTitle(completion) })}
         ${kpiCard('Requests', fmtN(reqs), rangeChip(), spark('requests'), { icon: 'receipt_long', title: fmtTitle(reqs) + ' requests · ' + winLabel })}
-        ${kpiCard('Avg latency', s.avgLatencyMs != null && reqs ? nMs(s.avgLatencyMs) : '—', '', null, { icon: 'timer', title: 'mean latency over this window' })}
+        ${kpiCard('Avg latency', s.avgLatencyMs != null && reqs ? nMs(s.avgLatencyMs) : '—', rangeChip(), null, { icon: 'timer', title: 'mean latency over this window' })}
         ${kpiCard('Error rate', reqs ? errRate.toFixed(1) + '%' : '—',
           fmtN(errs) + ' errors' + (s.successRatePct != null && N(s.totalRequests)
             ? ' · ' + N(s.successRatePct).toFixed(1) + '% success' : ''),
@@ -2127,7 +2179,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       ${cardHtml('By model', winLabel, modelTable())}
       ${cardHtml('By API key', 'Lifetime totals', keyTable())}
       <div class="ui-card"><div class="ui-card-foot ua-foot">
-        <span>Since boot: ${U.stats ? nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · ' + nInt(U.stats.providers_with_keys) + ' routable providers · ' + nInt(U.stats.models) + ' provider/model pairs' + (U.stats.catalog_models != null ? ' · ' + nInt(U.stats.catalog_models) + ' catalog model ids' : '') : 'unavailable'}</span>
+        <span>${U.stats ? 'Since restart: ' + nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · Now: ' + nInt(U.stats.routableProviders ?? U.stats.providers_with_keys) + ' routable providers · ' + nInt(U.stats.providerModelPairs ?? U.stats.models) + ' provider/model pairs' + ((U.stats.catalogModelIds ?? U.stats.catalog_models) != null ? ' · ' + nInt(U.stats.catalogModelIds ?? U.stats.catalog_models) + ' catalog model ids' : '') : 'Since restart: unavailable'}</span>
         <span class="ui-muted">peak ${fmtN(peak.requests)} requests on ${esc(peak.date)}</span>
       </div></div>`;
     paintChart();

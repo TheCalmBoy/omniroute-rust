@@ -605,7 +605,7 @@ async fn central_permission_gate(
 /// credentialed management reads) on a response. Applied to guard
 /// early-returns too: a 400/403 from the guard itself previously
 /// carried none of them.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-hashes' 'sha256-0jWZ3MCEgUiEpARegcc5LQ+JlsUaFnyh1K0yjEFAUaY=' 'sha256-+GocPgf9Rx4EgSoCBDOvbs8L/mzo7zPJOyn6Q/rhcOo=' 'sha256-9gOBGqEQINNDuds+tkXbNzih6klbz+KeCyxEj4KRLeM='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-hashes' 'sha256-NYIL2FL+pDWJc1NmS3P0/RiakI/tJL9G/uOVUsBRYNg=' 'sha256-+GocPgf9Rx4EgSoCBDOvbs8L/mzo7zPJOyn6Q/rhcOo=' 'sha256-9gOBGqEQINNDuds+tkXbNzih6klbz+KeCyxEj4KRLeM='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 fn finalize_guard_response(
     mut resp: axum::response::Response,
