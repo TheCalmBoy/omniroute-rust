@@ -7821,6 +7821,109 @@ mod output_redaction_tests {
         assert!(!text.contains("summaryleakvalue"), "{text}");
     }
 
+    async fn body_result(resp: Response) -> Result<String, String> {
+        use futures::StreamExt;
+        let mut stream = resp.into_body().into_data_stream();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => out.extend_from_slice(&bytes),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn holdback_over_old_caps_holds_whole_suspect_suffix() {
+        // ERIS1-13: the old caps (token 8192, PEM/detection
+        // 16384) drained the identifying head and emitted the
+        // secret tail verbatim. The suspect suffix is now held
+        // whole; emit_safe enforces the hard cap by failing the
+        // stream instead of leaking.
+        let outcome = outcome(Vault::default(), true);
+        let out_vault = Vault::default();
+        let token = format!("hello {}", "a".repeat(20_000));
+        assert_eq!(
+            output_holdback(&token, &outcome, &out_vault),
+            20_000,
+            "over-cap token run must hold whole"
+        );
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n".repeat(600)
+        );
+        assert_eq!(
+            output_holdback(&pem, &outcome, &out_vault),
+            pem.len(),
+            "over-cap PEM must hold whole"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_over_cap_pem_tail_never_emits_verbatim() {
+        // >20KiB PEM in small deltas: no body line, above all the
+        // tail canary after the old 16KiB cap, may survive; prose
+        // after the END line still streams.
+        let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk=\n";
+        let tail = "VEFJTFNBQkNERUYwMTIzNDU2Nzg5QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n";
+        let mut chunks: Vec<String> = vec!["-----BEGIN PRIVATE KEY-----\n".to_string()];
+        for _ in 0..30 {
+            chunks.push(line.repeat(10));
+        }
+        chunks.push(tail.to_string());
+        chunks.push("-----END PRIVATE KEY-----\n after".to_string());
+        let events: String = chunks
+            .iter()
+            .map(|chunk| {
+                let event = json!({"choices": [{"delta": {"content": chunk}}]});
+                format!("data: {event}\n\n")
+            })
+            .collect::<Vec<_>>()
+            .concat()
+            + "data: [DONE]\n\n";
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("VEFJTFNBQkNERUY"), "PEM tail leaked: {text}");
+        assert!(!text.contains("QUJDREVGR0hJSktM"), "PEM body leaked: {text}");
+        assert!(text.contains("[SECRET:private-key:"), "PEM label missing: {text}");
+        assert!(text.contains("after"), "prose after PEM lost: {text}");
+    }
+
+    #[tokio::test]
+    async fn stream_over_cap_token_tail_never_emits_verbatim() {
+        // A known-shape token far beyond the old 8192 token-run
+        // cap, split across deltas: the tail must not emit once
+        // the head has masked.
+        let secret = format!("sk-proj-{}", "a1".repeat(10_000));
+        let mut chunks: Vec<String> = secret
+            .as_bytes()
+            .chunks(1000)
+            .map(|part| String::from_utf8(part.to_vec()).unwrap())
+            .collect();
+        chunks.push(" done".to_string());
+        let events: String = chunks
+            .iter()
+            .map(|chunk| {
+                let event = json!({"choices": [{"delta": {"content": chunk}}]});
+                format!("data: {event}\n\n")
+            })
+            .collect::<Vec<_>>()
+            .concat()
+            + "data: [DONE]\n\n";
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("a1a1a1a1a1a1"), "token tail leaked");
+        assert!(text.contains("[SECRET:openai:"), "token label missing: {text}");
+        assert!(text.contains("done"), "prose after token lost: {text}");
+    }
+
     #[test]
     fn holdback_keeps_split_token_and_keyword_context() {
         let outcome = outcome(Vault::default(), true);
