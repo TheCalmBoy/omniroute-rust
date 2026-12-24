@@ -4,7 +4,7 @@
 //! `extractor2/extractor2.py`, which reuses Goblin (`round2/predict.py`)
 //! as its base. The base layer here is the sibling goblin-rust extractor
 //! run over each Goblin normalization variant (unescape / joined /
-//! decoded / rot13, ported below from predict.py), exactly as Python v2
+//! decoded, ported below from predict.py), exactly as Python v2
 //! runs `G.extract_candidates` over `G._variants(text)`.
 //!
 //! Candidates are owned strings, not spans: joined/decoded candidates do
@@ -21,7 +21,7 @@
 //!   here are re-sliced to Python's last-64 / first-40 *chars*.
 //! - Lone surrogates from `\uXXXX` / HTML entities become U+FFFD (Rust
 //!   `String` cannot hold them; Python strings can).
-//! - HTML named entities: common subset table, not the full HTML5 list.
+//! - HTML named entities: numeric plus amp/lt/gt/quot/apos/nbsp only.
 //! - Unicode `\b` / `\s` / case folding approximated with Rust char
 //!   classes (exact on ASCII, which is what the gates key on).
 //!
@@ -432,7 +432,7 @@ fn is_ref(v: &str) -> bool {
 
 // ------------------------------------------------------- Goblin base layer
 // Port of round2/predict.py _unescape / _variants / _joined_variant /
-// _decoded_variants / _rot13_variant. extract_candidates itself is the
+// _decoded_variants. extract_candidates itself is the
 // goblin-rust byte port, run per variant like Python v2 does.
 
 fn homoglyph(c: char) -> char {
@@ -572,9 +572,9 @@ fn replace_escapes(chars: &[char], kind: char, ndigits: usize) -> Vec<char> {
 }
 
 fn html_unescape(t: &str) -> String {
-    // Subset of Python html.unescape: numeric (dec/hex, semicolon
-    // optional) with HTML5 C1 remapping, common named entities with
-    // semicolon, legacy amp/lt/gt/quot without.
+    // Numeric entities (dec/hex, semicolon optional) with HTML5 C1
+    // remapping, basic named entities (amp/lt/gt/quot/apos/nbsp)
+    // with semicolon, legacy amp/lt/gt/quot without.
     const NAMED: &[(&str, char)] = &[
         ("amp", '&'),
         ("lt", '<'),
@@ -582,111 +582,6 @@ fn html_unescape(t: &str) -> String {
         ("quot", '"'),
         ("apos", '\''),
         ("nbsp", '\u{a0}'),
-        ("copy", '©'),
-        ("reg", '®'),
-        ("trade", '™'),
-        ("hellip", '…'),
-        ("mdash", '—'),
-        ("ndash", '–'),
-        ("lsquo", '‘'),
-        ("rsquo", '’'),
-        ("ldquo", '“'),
-        ("rdquo", '”'),
-        ("laquo", '«'),
-        ("raquo", '»'),
-        ("times", '×'),
-        ("divide", '÷'),
-        ("plusmn", '±'),
-        ("deg", '°'),
-        ("micro", 'µ'),
-        ("para", '¶'),
-        ("middot", '·'),
-        ("bull", '•'),
-        ("euro", '€'),
-        ("pound", '£'),
-        ("yen", '¥'),
-        ("cent", '¢'),
-        ("curren", '¤'),
-        ("sect", '§'),
-        ("uml", '¨'),
-        ("ordf", 'ª'),
-        ("ordm", 'º'),
-        ("iexcl", '¡'),
-        ("iquest", '¿'),
-        ("szlig", 'ß'),
-        ("agrave", 'à'),
-        ("aacute", 'á'),
-        ("eacute", 'é'),
-        ("egrave", 'è'),
-        ("ccedil", 'ç'),
-        ("ntilde", 'ñ'),
-        ("ouml", 'ö'),
-        ("uuml", 'ü'),
-        ("auml", 'ä'),
-        ("aring", 'å'),
-        ("aelig", 'æ'),
-        ("oslash", 'ø'),
-        ("thorn", 'þ'),
-        ("eth", 'ð'),
-        ("alpha", 'α'),
-        ("beta", 'β'),
-        ("gamma", 'γ'),
-        ("delta", 'δ'),
-        ("pi", 'π'),
-        ("sigma", 'σ'),
-        ("omega", 'ω'),
-        ("infin", '∞'),
-        ("ne", '≠'),
-        ("le", '≤'),
-        ("ge", '≥'),
-        ("minus", '−'),
-        ("lowast", '∗'),
-        ("radic", '√'),
-        ("prop", '∝'),
-        ("part", '∂'),
-        ("int", '∫'),
-        ("asymp", '≈'),
-        ("equiv", '≡'),
-        ("oplus", '⊕'),
-        ("otimes", '⊗'),
-        ("perp", '⊥'),
-        ("sdot", '⋅'),
-        ("larr", '←'),
-        ("uarr", '↑'),
-        ("rarr", '→'),
-        ("darr", '↓'),
-        ("harr", '↔'),
-        ("spades", '♠'),
-        ("clubs", '♣'),
-        ("hearts", '♥'),
-        ("diams", '♦'),
-        ("check", '✓'),
-        ("cross", '✗'),
-        ("star", '★'),
-        ("sol", '/'),
-        ("bsol", '\\'),
-        ("colon", ':'),
-        ("semi", ';'),
-        ("comma", ','),
-        ("period", '.'),
-        ("quest", '?'),
-        ("excl", '!'),
-        ("num", '#'),
-        ("dollar", '$'),
-        ("percnt", '%'),
-        ("ast", '*'),
-        ("plus", '+'),
-        ("equals", '='),
-        ("commat", '@'),
-        ("lsqb", '['),
-        ("rsqb", ']'),
-        ("lcub", '{'),
-        ("rcub", '}'),
-        ("verbar", '|'),
-        ("Hat", '^'),
-        ("lowbar", '_'),
-        ("grave", '`'),
-        ("tilde", '~'),
     ];
     const C1: [u32; 32] = [
         0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160,
@@ -849,31 +744,6 @@ fn b64_decode_padded(core: &[char], altchars: bool) -> Option<Vec<u8>> {
     let pad = (4 - core.len() % 4) % 4;
     input.extend(std::iter::repeat('=').take(pad));
     b64_decode_py(&input, altchars)
-}
-
-fn b32_decode_py(core_upper: &[char]) -> Option<Vec<u8>> {
-    // Python base64.b32decode after padding to a multiple of 8: only
-    // core lengths %8 in {0,2,4,5,7} are valid.
-    if !matches!(core_upper.len() % 8, 0 | 2 | 4 | 5 | 7) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(core_upper.len() * 5 / 8);
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    for &c in core_upper {
-        let v = match c {
-            'A'..='Z' => c as u32 - 'A' as u32,
-            '2'..='7' => c as u32 - '2' as u32 + 26,
-            _ => return None,
-        };
-        acc = (acc << 5) | v;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 fn hex_decode(core: &[char]) -> Option<Vec<u8>> {
@@ -1148,10 +1018,6 @@ fn decoded_variants_base(t: &str, deadline: Option<Instant>, incomplete: &mut bo
         if let Some(raw) = b64_decode_padded(core, false) {
             cands.push(raw);
         }
-        let upper: Vec<char> = core.iter().map(|c| c.to_ascii_uppercase()).collect();
-        if let Some(raw) = b32_decode_py(&upper) {
-            cands.push(raw);
-        }
         for raw in cands {
             let dec = match std::str::from_utf8(&raw) {
                 Ok(d) => d.to_string(),
@@ -1209,70 +1075,8 @@ fn strongish_decoded(chars: &[char]) -> bool {
     false
 }
 
-fn rot13(t: &str) -> String {
-    t.chars()
-        .map(|c| match c {
-            'a'..='z' => {
-                char::from_u32('a' as u32 + (c as u32 - 'a' as u32 + 13) % 26).unwrap_or(c)
-            }
-            'A'..='Z' => {
-                char::from_u32('A' as u32 + (c as u32 - 'A' as u32 + 13) % 26).unwrap_or(c)
-            }
-            c => c,
-        })
-        .collect()
-}
-
-fn rot13_variant(t: &str) -> Option<String> {
-    let chars: Vec<char> = t.chars().collect();
-    let triggered = (0..chars.len()).any(|pos| {
-        let group: &[&str] = match chars[pos].to_ascii_lowercase() {
-            'f' => &["fx-", "frperg"],
-            'c' => &["cnffjbeq", "creqragvny"],
-            'g' => &["gbxra"],
-            'n' => &["nhgubevmngvba", "nxvn", "nvzn"],
-            'o' => &["orneer"],
-            't' => &["tycng", "tuc_", "tfx_"],
-            'j' => &["jufrp_"],
-            _ => &[],
-        };
-        group.iter().any(|p| eq_ci_at(&chars, pos, p))
-            || (chars[pos].to_ascii_lowercase() == 'n'
-                && match_alt(&chars, pos, &["ncv", "xrl"]).is_some())
-    });
-    if !triggered {
-        return None;
-    }
-    let dec = rot13(t);
-    let dchars: Vec<char> = dec.chars().collect();
-    // strong = (?i)(sk-|ghp_|akia|aiza|xox[bpas]-|glpat-|
-    //          (api[_-]?key|secret|password|token)\s*[:=])
-    const ALTS: &[&[&str]] = &[&["api", "key"], &["secret"], &["password"], &["token"]];
-    let strong = {
-        const LITS: &[&str] = &["sk-", "ghp_", "akia", "aiza", "glpat-"];
-        (0..dchars.len()).any(|pos| {
-            LITS.iter().any(|p| eq_ci_at(&dchars, pos, p))
-                || xox_at(&dchars, pos)
-                || ALTS.iter().any(|alt| {
-                    match_alt(&dchars, pos, alt).map_or(false, |end| {
-                        let mut i = end;
-                        while i < dchars.len() && is_space(dchars[i]) {
-                            i += 1;
-                        }
-                        matches!(dchars.get(i), Some(':') | Some('='))
-                    })
-                })
-        })
-    };
-    if strong && !secret_mark_search(&chars) {
-        Some(dec)
-    } else {
-        None
-    }
-}
-
 /// Goblin _variants(text): unescaped, original (if different), joined,
-/// decoded, rot13; capped at 8.
+/// decoded; capped at 8.
 fn variants(text: &str, deadline: Option<Instant>, incomplete: &mut bool) -> Vec<String> {
     let truncated: String = text.chars().take(MAX_SCAN_CHARS).collect();
     let base = unescape(&truncated);
@@ -1294,13 +1098,6 @@ fn variants(text: &str, deadline: Option<Instant>, incomplete: &mut bool) -> Vec
         return vs;
     }
     vs.extend(decoded_variants_base(&base, deadline, incomplete));
-    if expired(deadline) {
-        *incomplete = true;
-        return vs;
-    }
-    if let Some(r) = rot13_variant(&base) {
-        vs.push(r);
-    }
     vs.truncate(8);
     vs
 }
@@ -1700,22 +1497,8 @@ fn is_bare_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
 }
 
-fn with_label(chars: &[char], pos: usize, dec: &str) -> Option<String> {
-    let dchars: Vec<char> = dec.chars().collect();
-    if strong_search(&dchars) || known_search(&dchars) {
-        return Some(dec.to_string());
-    }
-    if let Some((ls, le)) = label_find(chars, pos.saturating_sub(64), pos) {
-        let stripped = strip_py(dec);
-        if tokenlike(stripped) {
-            return Some(format!("{}: {}", s(chars, ls, le), stripped));
-        }
-    }
-    None
-}
-
 fn escaped_variants(
-    chars: &[char],
+    _chars: &[char],
     text: &str,
     deadline: Option<Instant>,
     incomplete: &mut bool,
@@ -1734,249 +1517,7 @@ fn escaped_variants(
             out.push(dec);
         }
     }
-    if expired(deadline) {
-        *incomplete = true;
-        return out;
-    }
-    // Separator-spaced escape runs: \x73 \x6b, \x73,\x6b
-    if spaced_escape_search(chars, deadline, incomplete) {
-        let t2 = spaced_escape_sub(chars, deadline, incomplete);
-        let dec = unescape(&t2);
-        let dchars: Vec<char> = dec.chars().collect();
-        if strong_search(&dchars) || known_search(&dchars) || bare_token(&dec) {
-            out.push(dec);
-        }
-    }
-    // Byte arrays [0x73, 0x6b, ...]
-    let mut pos = 0;
-    let mut steps = 0usize;
-    while pos < chars.len() {
-        steps += 1;
-        if steps % 4096 == 1 && expired(deadline) {
-            *incomplete = true;
-            return out;
-        }
-        if chars[pos] != '0' {
-            pos += 1;
-            continue;
-        }
-        match byte_array_match(chars, pos) {
-            Some((mend, bytes)) => {
-                if let Ok(dec) = String::from_utf8(bytes) {
-                    if let Some(v) = with_label(chars, pos, &dec) {
-                        out.push(v);
-                    }
-                }
-                pos = mend.max(pos + 1);
-            }
-            None => pos += 1,
-        }
-    }
-    // Decimal code lists.
-    let mut pos = 0;
-    let mut steps = 0usize;
-    while pos < chars.len() {
-        steps += 1;
-        if steps % 4096 == 1 && expired(deadline) {
-            *incomplete = true;
-            return out;
-        }
-        if !chars[pos].is_ascii_digit() {
-            pos += 1;
-            continue;
-        }
-        match decimal_array_match(chars, pos) {
-            Some((mend, nums)) => {
-                if nums.iter().all(|n| (32..127).contains(n)) {
-                    let dec: String = nums.iter().filter_map(|n| char::from_u32(*n)).collect();
-                    let dchars: Vec<char> = dec.chars().collect();
-                    if strong_search(&dchars)
-                        || known_search(&dchars)
-                        || label_find(chars, pos.saturating_sub(64), pos).is_some()
-                    {
-                        if let Some(v) = with_label(chars, pos, &dec) {
-                            out.push(v);
-                        }
-                    }
-                }
-                pos = mend.max(pos + 1);
-            }
-            None => pos += 1,
-        }
-    }
     out
-}
-
-/// One escape unit \[xu] + 2..4 hex at pos; returns unit end. The hex
-/// run must be exactly 2..4 long for a following separator to match
-/// (regex backtracking cannot shorten past a hex digit).
-fn escape_unit(chars: &[char], pos: usize) -> Option<usize> {
-    if chars.get(pos) != Some(&'\\') || !matches!(chars.get(pos + 1), Some('x') | Some('u')) {
-        return None;
-    }
-    let mut j = pos + 2;
-    while j < chars.len() && hex_val(chars[j]).is_some() {
-        j += 1;
-    }
-    let run = j - (pos + 2);
-    if (2..=4).contains(&run) {
-        Some(j)
-    } else {
-        None
-    }
-}
-
-fn spaced_escape_search(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> bool {
-    // (\\[xu][0-9a-fA-F]{2,4}[\s,]+){4,}
-    for start in 0..chars.len() {
-        if start % 4096 == 4095 && expired(deadline) {
-            *incomplete = true;
-            return false;
-        }
-        if chars[start] != '\\' {
-            continue;
-        }
-        let mut pos = start;
-        let mut reps = 0;
-        loop {
-            match escape_unit(chars, pos) {
-                Some(end) => {
-                    let mut j = end;
-                    while j < chars.len() && (is_space(chars[j]) || chars[j] == ',') {
-                        j += 1;
-                    }
-                    if j == end {
-                        break;
-                    }
-                    reps += 1;
-                    pos = j;
-                    if reps >= 4 {
-                        return true;
-                    }
-                }
-                None => break,
-            }
-        }
-    }
-    false
-}
-
-fn spaced_escape_sub(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> String {
-    // re.sub(r"(\\[xu][0-9a-fA-F]{2,4})[\s,]+(?=\\[xu])", r"\1", t)
-    let mut out: Vec<char> = Vec::with_capacity(chars.len());
-    let mut pos = 0;
-    while pos < chars.len() {
-        if pos % 4096 == 4095 && expired(deadline) {
-            // Partial substitution: caller still unescapes what
-            // was produced, but the result is marked incomplete.
-            *incomplete = true;
-            break;
-        }
-        if let Some(end) = escape_unit(chars, pos) {
-            let mut j = end;
-            while j < chars.len() && (is_space(chars[j]) || chars[j] == ',') {
-                j += 1;
-            }
-            if j > end
-                && chars.get(j) == Some(&'\\')
-                && matches!(chars.get(j + 1), Some('x') | Some('u'))
-            {
-                out.extend_from_slice(&chars[pos..end]);
-                pos = j;
-                continue;
-            }
-        }
-        out.push(chars[pos]);
-        pos += 1;
-    }
-    out.into_iter().collect()
-}
-
-/// (?:0x[0-9a-fA-F]{1,2}[\s,]+){7,}0x[0-9a-fA-F]{1,2} anchored at pos.
-/// Elements are consecutive via separators; regex prefers the most
-/// reps, so with >=8 elements the match ends at the last element.
-fn byte_array_match(chars: &[char], pos: usize) -> Option<(usize, Vec<u8>)> {
-    let mut elems: Vec<(usize, u8)> = Vec::new(); // (hex end, value)
-    let mut p = pos;
-    loop {
-        if !eq_at(chars, p, "0x") {
-            break;
-        }
-        let mut j = p + 2;
-        while j < chars.len() && hex_val(chars[j]).is_some() {
-            j += 1;
-        }
-        if j == p + 2 {
-            break;
-        }
-        let hex_end = (p + 4).min(j);
-        let mut val = 0u32;
-        for c in &chars[p + 2..hex_end] {
-            val = val * 16 + hex_val(*c).unwrap();
-        }
-        elems.push((hex_end, val as u8));
-        // Separator then next element?
-        let mut k = hex_end;
-        while k < chars.len() && (is_space(chars[k]) || chars[k] == ',') {
-            k += 1;
-        }
-        if k == hex_end || !eq_at(chars, k, "0x") {
-            break;
-        }
-        p = k;
-    }
-    if elems.len() >= 8 {
-        let mend = elems[elems.len() - 1].0;
-        Some((mend, elems.iter().map(|e| e.1).collect()))
-    } else {
-        None
-    }
-}
-
-/// (?:\b\d{2,3}[\s,]+){7,}\d{2,3}\b anchored at pos.
-fn decimal_array_match(chars: &[char], pos: usize) -> Option<(usize, Vec<u32>)> {
-    if !boundary_before(chars, pos) {
-        return None;
-    }
-    let mut elems: Vec<(usize, u32)> = Vec::new(); // (digit end, value)
-    let mut p = pos;
-    loop {
-        let mut j = p;
-        while j < chars.len() && chars[j].is_ascii_digit() {
-            j += 1;
-        }
-        let run = j - p;
-        if !(2..=3).contains(&run) {
-            break;
-        }
-        let val: u32 = chars[p..j]
-            .iter()
-            .fold(0u32, |a, c| a * 10 + (*c as u32 - '0' as u32));
-        elems.push((j, val));
-        let mut k = j;
-        while k < chars.len() && (is_space(chars[k]) || chars[k] == ',') {
-            k += 1;
-        }
-        if k == j || k >= chars.len() || !chars[k].is_ascii_digit() {
-            break;
-        }
-        p = k;
-    }
-    if elems.len() < 8 {
-        return None;
-    }
-    // Final element needs \b after it; if the last element is followed
-    // by a word char, regex backtracks one rep (final = previous
-    // element, followed by a separator).
-    let last_end = elems[elems.len() - 1].0;
-    if boundary_after(chars, last_end) {
-        Some((last_end, elems.iter().map(|e| e.1).collect()))
-    } else if elems.len() >= 9 {
-        let n = elems.len() - 1;
-        Some((elems[n - 1].0, elems[..n].iter().map(|e| e.1).collect()))
-    } else {
-        None
-    }
 }
 
 // ---------------------------------------------------------------- decoding
@@ -2080,14 +1621,9 @@ fn decode_once(span: &str, out: &mut Vec<Vec<u8>>, depth: usize, state: &mut Dec
         if let Some(raw) = b64_decode_padded(core, false) {
             out.push(raw);
         }
-        if let Some(raw) = b64_decode_padded(core, true) {
-            out.push(raw);
-        }
-    }
-    if core.len() >= 16 {
-        let upper: Vec<char> = core.iter().map(|c| c.to_ascii_uppercase()).collect();
-        if upper.iter().all(|c| matches!(c, 'A'..='Z' | '2'..='7')) {
-            if let Some(raw) = b32_decode_py(&upper) {
+        // Altchars decode is byte-identical unless '-'/'_' present.
+        if core.iter().any(|c| matches!(c, '-' | '_')) {
+            if let Some(raw) = b64_decode_padded(core, true) {
                 out.push(raw);
             }
         }
@@ -2175,12 +1711,6 @@ fn decoded_variants_v2(
                     } else if let Some(lab) = &label_before {
                         if tokenlike(stripped) && !stripped.contains(' ') {
                             out.push(format!("{lab}: {stripped}"));
-                        } else if tokenlike(stripped)
-                            && !stripped.contains(' ')
-                            && stripped.chars().count() >= 16
-                            && stripped.chars().all(is_bare_char)
-                        {
-                            out.push(stripped.to_string());
                         }
                     } else if tokenlike(stripped)
                         && !stripped.contains(' ')
@@ -2556,96 +2086,6 @@ fn desep_token_text(tail: &[char]) -> String {
     }
 }
 
-fn spelled_cands(chars: &[char], deadline: Option<Instant>, incomplete: &mut bool) -> Vec<Raw> {
-    let mut out: Vec<Raw> = Vec::new();
-    let is_spelled_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    // (?:(?<=\s)|^)([A-Za-z0-9\-_.](?:[ ][A-Za-z0-9\-_.]){11,})(?=\s|$)
-    let mut pos = 0;
-    let mut steps = 0usize;
-    while pos < chars.len() && out.len() < 4 {
-        steps += 1;
-        if steps % 4096 == 1 && expired(deadline) {
-            *incomplete = true;
-            return out;
-        }
-        let boundary = pos == 0 || is_space(chars[pos - 1]);
-        if boundary && is_spelled_char(chars[pos]) {
-            // Count maximal (space + char) reps.
-            let mut reps = 0;
-            let mut p = pos;
-            while p + 2 < chars.len() && chars[p + 1] == ' ' && is_spelled_char(chars[p + 2]) {
-                reps += 1;
-                p += 2;
-            }
-            // Greedy reps with (?=\s|$) backtracking.
-            let mut chosen: Option<usize> = None;
-            let mut r = reps;
-            while r >= 11 {
-                let end = pos + 1 + 2 * r;
-                if end >= chars.len() || is_space(chars[end]) {
-                    chosen = Some(end);
-                    break;
-                }
-                r -= 1;
-            }
-            if let Some(end) = chosen {
-                let joined: String = chars[pos..end].iter().filter(|c| **c != ' ').collect();
-                let jchars: Vec<char> = joined.chars().collect();
-                let lab =
-                    label_find(chars, pos.saturating_sub(64), pos).map(|(a, b)| s(chars, a, b));
-                if known_match_start(&jchars) || lab.is_some() || tokenlike(&joined) {
-                    let before = match &lab {
-                        Some(l) => format!("{l}: "),
-                        None => "spelled: ".to_string(),
-                    };
-                    out.push((joined, before, String::new(), 0, "spelled-join"));
-                }
-                pos = end.max(pos + 1);
-                continue;
-            }
-        }
-        pos += 1;
-    }
-    // ([A-Za-z0-9](?:\.[A-Za-z0-9]){11,})
-    let mut pos = 0;
-    let mut steps = 0usize;
-    while pos < chars.len() && out.len() < 4 {
-        steps += 1;
-        if steps % 4096 == 1 && expired(deadline) {
-            *incomplete = true;
-            return out;
-        }
-        if chars[pos].is_ascii_alphanumeric() {
-            let mut reps = 0;
-            let mut p = pos;
-            while p + 2 < chars.len() && chars[p + 1] == '.' && chars[p + 2].is_ascii_alphanumeric()
-            {
-                reps += 1;
-                p += 2;
-            }
-            if reps >= 11 {
-                let end = pos + 1 + 2 * reps;
-                let joined: String = chars[pos..end].iter().filter(|c| **c != '.').collect();
-                let jchars: Vec<char> = joined.chars().collect();
-                if known_match_start(&jchars) || tokenlike(&joined) {
-                    out.push((
-                        joined,
-                        "dotted: ".to_string(),
-                        String::new(),
-                        0,
-                        "spelled-join",
-                    ));
-                }
-                pos = end;
-                continue;
-            }
-        }
-        pos += 1;
-    }
-    out.truncate(4);
-    out
-}
-
 fn structural_emit(
     chars: &[char],
     out: &mut Vec<Raw>,
@@ -2689,97 +2129,6 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>, incomplete: &mut 
     let has_bracket = chars.contains(&'[');
     if !has_quote && !has_bracket && !chars.contains(&'\'') {
         return out;
-    }
-    // partN / chunk_N / fragment-N keyed values, numeric order.
-    if has_quote {
-        let mut groups: Vec<(String, Vec<(String, String, usize)>)> = Vec::new();
-        let mut pos = 0;
-        while pos < chars.len() {
-            if pos % 4096 == 4095 && expired(deadline) {
-                *incomplete = true;
-                return out;
-            }
-            if chars[pos] != '"' {
-                pos += 1;
-                continue;
-            }
-            match part_key_match(chars, pos) {
-                Some((mend, key, num, val)) => {
-                    match groups.iter_mut().find(|(k, _)| *k == key) {
-                        Some((_, items)) => items.push((num, val, pos)),
-                        None => groups.push((key, vec![(num, val, pos)])),
-                    }
-                    pos = mend.max(pos + 1);
-                }
-                None => pos += 1,
-            }
-        }
-        for (_key, mut items) in groups {
-            if items.len() >= 2 {
-                // Python tuple sort: (int, value, pos). Numeric compare
-                // via normalized digit string (len, then lexicographic).
-                items.sort_by(|a, b| {
-                    (a.0.len(), &a.0, &a.1, a.2).cmp(&(b.0.len(), &b.0, &b.1, b.2))
-                });
-                let joined: String = items.iter().map(|i| i.1.as_str()).collect();
-                structural_emit(
-                    chars,
-                    &mut out,
-                    &joined,
-                    items[0].2,
-                    "part-join",
-                    deadline,
-                    incomplete,
-                );
-            }
-            if out.len() >= 16 {
-                out.truncate(16);
-                return out;
-            }
-        }
-    }
-    // delta/content/text/arguments_delta value sequences (same key).
-    if has_quote {
-        let mut seqs: Vec<(&'static str, Vec<(String, usize)>)> = Vec::new();
-        let mut pos = 0;
-        while pos < chars.len() {
-            if pos % 4096 == 4095 && expired(deadline) {
-                *incomplete = true;
-                return out;
-            }
-            if chars[pos] != '"' {
-                pos += 1;
-                continue;
-            }
-            match delta_key_match(chars, pos) {
-                Some((mend, key, val)) => {
-                    match seqs.iter_mut().find(|(k, _)| *k == key) {
-                        Some((_, items)) => items.push((val, pos)),
-                        None => seqs.push((key, vec![(val, pos)])),
-                    }
-                    pos = mend.max(pos + 1);
-                }
-                None => pos += 1,
-            }
-        }
-        for (_key, items) in seqs {
-            if items.len() >= 2 {
-                let joined: String = items.iter().map(|i| i.0.as_str()).collect();
-                structural_emit(
-                    chars,
-                    &mut out,
-                    &joined,
-                    items[0].1,
-                    "delta-join",
-                    deadline,
-                    incomplete,
-                );
-            }
-            if out.len() >= 16 {
-                out.truncate(16);
-                return out;
-            }
-        }
     }
     // JSON string arrays.
     if has_bracket {
@@ -2864,168 +2213,6 @@ fn structural_cands(chars: &[char], deadline: Option<Instant>, incomplete: &mut 
     }
     out.truncate(16);
     out
-}
-
-/// "(part|chunk|fragment|piece|segment)[_\-]?(\d+)"\s*:\s*"([^"]*)" (i)
-fn part_key_match(chars: &[char], pos: usize) -> Option<(usize, String, String, String)> {
-    if chars.get(pos) != Some(&'"') {
-        return None;
-    }
-    let mut p = pos + 1;
-    let mut key: Option<&str> = None;
-    for alt in ["part", "chunk", "fragment", "piece", "segment"] {
-        if eq_ci_at(chars, p, alt) {
-            key = Some(alt);
-            p += alt.len();
-            break;
-        }
-    }
-    let key = key?;
-    if matches!(chars.get(p), Some('_') | Some('-')) {
-        p += 1;
-    }
-    let dstart = p;
-    while p < chars.len() && chars[p].is_ascii_digit() {
-        p += 1;
-    }
-    if p == dstart || chars.get(p) != Some(&'"') {
-        return None;
-    }
-    let num_raw = s(chars, dstart, p);
-    let num = num_raw.trim_start_matches('0');
-    let num = if num.is_empty() {
-        "0".to_string()
-    } else {
-        num.to_string()
-    };
-    p = skip_spaces(chars, p + 1);
-    if chars.get(p) != Some(&':') {
-        return None;
-    }
-    p = skip_spaces(chars, p + 1);
-    if chars.get(p) != Some(&'"') {
-        return None;
-    }
-    let vstart = p + 1;
-    let mut vend = vstart;
-    while vend < chars.len() && chars[vend] != '"' {
-        vend += 1;
-    }
-    if vend >= chars.len() {
-        return None;
-    }
-    Some((vend + 1, key.to_string(), num, s(chars, vstart, vend)))
-}
-
-/// "(arguments_delta|delta|content|text|chunk)"\s*:\s*"((?:[^"\\]|\\.)*)"
-/// Value JSON-decoded, raw fallback on decode error (Python behavior).
-fn delta_key_match(chars: &[char], pos: usize) -> Option<(usize, &'static str, String)> {
-    if chars.get(pos) != Some(&'"') {
-        return None;
-    }
-    let mut key: Option<&'static str> = None;
-    let mut p = pos + 1;
-    for alt in ["arguments_delta", "delta", "content", "text", "chunk"] {
-        if eq_at(chars, p, alt) && chars.get(p + alt.len()) == Some(&'"') {
-            key = Some(alt);
-            p += alt.len() + 1;
-            break;
-        }
-    }
-    let key = key?;
-    p = skip_spaces(chars, p);
-    if chars.get(p) != Some(&':') {
-        return None;
-    }
-    p = skip_spaces(chars, p + 1);
-    if chars.get(p) != Some(&'"') {
-        return None;
-    }
-    let vstart = p + 1;
-    let mut vend = vstart;
-    loop {
-        match chars.get(vend) {
-            None => return None,
-            Some('"') => break,
-            Some('\\') => {
-                // \\. : backslash + any char except newline.
-                match chars.get(vend + 1) {
-                    Some(c) if *c != '\n' => vend += 2,
-                    _ => return None,
-                }
-            }
-            Some(_) => vend += 1,
-        }
-    }
-    let raw = s(chars, vstart, vend);
-    let val = json_string_decode(&raw).unwrap_or(raw);
-    Some((vend + 1, key, val))
-}
-
-/// json.loads('"' + raw + '"') for the delta value; None on any error
-/// (invalid escape, control char, lone surrogate — Python json.loads
-/// accepts lone surrogates but the resulting str cannot be represented
-/// here, so it falls back to raw like a decode error).
-fn json_string_decode(raw: &str) -> Option<String> {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '"' => return None,
-            c if (c as u32) < 0x20 => return None,
-            '\\' => {
-                let e = *chars.get(i + 1)?;
-                i += 2;
-                match e {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'r' => out.push('\r'),
-                    'b' => out.push('\u{8}'),
-                    'f' => out.push('\u{c}'),
-                    'u' => {
-                        let hex = |chars: &[char], at: usize| -> Option<u32> {
-                            if at + 4 > chars.len() {
-                                return None;
-                            }
-                            let mut v = 0u32;
-                            for c in &chars[at..at + 4] {
-                                v = v * 16 + hex_val(*c)?;
-                            }
-                            Some(v)
-                        };
-                        let mut cp = hex(&chars, i)?;
-                        i += 4;
-                        if (0xd800..0xdc00).contains(&cp) {
-                            if chars.get(i) == Some(&'\\') && chars.get(i + 1) == Some(&'u') {
-                                let lo = hex(&chars, i + 2)?;
-                                if (0xdc00..0xe000).contains(&lo) {
-                                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-                                    i += 6;
-                                } else {
-                                    return None;
-                                }
-                            } else {
-                                return None;
-                            }
-                        } else if (0xdc00..0xe000).contains(&cp) {
-                            return None;
-                        }
-                        out.push(char::from_u32(cp)?);
-                    }
-                    _ => return None,
-                }
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    Some(out)
 }
 
 /// \[((?:\s*"[^"]*"\s*,?){2,})\] anchored at pos. Returns match end,
@@ -3263,12 +2450,6 @@ pub fn extract_candidates_v2_deadline(text: &str, deadline: Option<Instant>) -> 
     if expired(deadline) {
         return (out, true);
     }
-    for c in spelled_cands(&chars, deadline, &mut incomplete) {
-        add(&mut out, c, &mut cap_dropped);
-    }
-    if expired(deadline) {
-        return (out, true);
-    }
     for c in known_prefix_join_cands(&chars, deadline, &mut incomplete) {
         add(&mut out, c, &mut cap_dropped);
     }
@@ -3327,7 +2508,10 @@ mod tests {
         // decoded form is what decode_once recurses on (both the
         // label= and prefix: branches fire at every level).
         for span in ["YWE9YmI6".repeat(30) + "JQ==", "aa=bb:".repeat(30) + "%"] {
-            let mut state = DecodeState::new(Some(Instant::now() + Duration::from_millis(50)));
+            // Deadline is only a backstop here (the node budget
+            // is what is asserted): 50ms flaked on loaded CI,
+            // marking the state incomplete spuriously.
+            let mut state = DecodeState::new(Some(Instant::now() + Duration::from_secs(5)));
             let mut out = Vec::new();
             let start = Instant::now();
             decode_once(&span, &mut out, 0, &mut state);
@@ -3383,16 +2567,8 @@ mod tests {
         let mut incomplete = false;
         let out = cli_cands(&chars, past(), &mut incomplete);
         assert!(out.is_empty() && incomplete, "cli: {out:?} {incomplete}");
-        // spelled
-        let chars: Vec<char> = "a b c d e f g h i j k l m n o p".chars().collect();
-        let mut incomplete = false;
-        let out = spelled_cands(&chars, past(), &mut incomplete);
-        assert!(
-            out.is_empty() && incomplete,
-            "spelled: {out:?} {incomplete}"
-        );
-        // escaped
-        let text = "0x73, 0x6b, 0x2d, 0x61, 0x62, 0x63, 0x64, 0x65";
+        // escaped (double-escaped contiguous form, the kept shape)
+        let text = r"\\x73\\x6b\\x2d\\x61\\x62\\x63\\x64\\x65";
         let chars: Vec<char> = text.chars().collect();
         let mut incomplete = false;
         let out = escaped_variants(&chars, text, past(), &mut incomplete);
@@ -3412,7 +2588,7 @@ mod tests {
         let _ = variants("password: Secret12345", past(), &mut incomplete);
         assert!(incomplete, "variants deadline must be honest");
         // structural / label-tail / known-prefix
-        let chars: Vec<char> = "\"part1\": \"abc\" \"part2\": \"def\"".chars().collect();
+        let chars: Vec<char> = "\"abc\" + \"def\"".chars().collect();
         let mut incomplete = false;
         let _ = structural_cands(&chars, past(), &mut incomplete);
         assert!(incomplete, "structural deadline must be honest");
@@ -3424,6 +2600,73 @@ mod tests {
         let mut incomplete = false;
         let _ = known_prefix_join_cands(&chars, past(), &mut incomplete);
         assert!(incomplete, "known-prefix deadline must be honest");
+    }
+
+    #[test]
+    fn dropped_exotic_shapes_produce_no_joined_candidate() {
+        // Slimming (Pedro-approved): each input below used to yield
+        // the joined value via a removed shape; none may now.
+        let joined = "sk-Abc123456789XyzQ";
+        let cases: &[&str] = &[
+            // rot13 of "password: Secret12345xyz"
+            "cnffjbeq: Frperg12345klm",
+            // spelled-out (space- and dot-separated single chars)
+            "s k - A b c 1 2 3 4 5 6 7 8 9 X y z Q",
+            "s.k.-.A.b.c.1.2.3.4.5.6.7.8.9.X.y.z.Q",
+            // part/fragment and delta keyed joins
+            r#"{"part1": "sk-Abc123", "part2": "456789XyzQ"}"#,
+            r#"{"fragment-1": "sk-Abc123", "fragment-2": "456789XyzQ"}"#,
+            r#"{"delta": "sk-Abc123", "delta": "456789XyzQ"}"#,
+            // separator-spaced escapes
+            r"\x73 \x6b \x2d \x41 \x62 \x63 \x31 \x32 \x33 \x34 \x35 \x36 \x37 \x38 \x39 \x58 \x79 \x7a \x51",
+            // byte / decimal number lists
+            "password: [0x73, 0x6b, 0x2d, 0x41, 0x62, 0x63, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x58, 0x79, 0x7a, 0x51]",
+            "password: 115, 107, 45, 65, 98, 99, 49, 50, 51, 52, 53, 54, 55, 56, 57, 88, 121, 122, 81",
+            // base32 of the joined value
+            "ONVS2QLCMMYTEMZUGU3DOOBZLB4XUUI=",
+        ];
+        for text in cases {
+            let cands = extract_candidates_v2(text);
+            assert!(
+                !cands.iter().any(|c| c.cand.contains(joined)),
+                "dropped shape still yields joined value for {text:?}: {:?}",
+                cands.iter().map(|c| &c.cand).collect::<Vec<_>>()
+            );
+            assert!(
+                !cands.iter().any(|c| c.cand.contains("Secret12345xyz")),
+                "rot13 shape still decoded for {text:?}"
+            );
+        }
+        // Named entities beyond the basic set no longer decode.
+        assert_eq!(html_unescape("&copy;&sol;&colon;"), "&copy;&sol;&colon;");
+        assert_eq!(
+            html_unescape("&amp;&lt;&gt;&quot;&apos;&nbsp;&#65;&#x42;"),
+            "&<>\"'\u{a0}AB"
+        );
+    }
+
+    #[test]
+    fn kept_shapes_still_produce_candidates() {
+        let joined = "sk-Abc123456789XyzQ";
+        let cases: &[&str] = &[
+            // hex decode
+            "736b2d41626331323334353637383958797a51",
+            // percent decode
+            "%73%6b%2d%41%62%63%31%32%33%34%35%36%37%38%39%58%79%7a%51",
+            // contiguous \xNN escapes
+            r"\x73\x6b\x2d\x41\x62\x63\x31\x32\x33\x34\x35\x36\x37\x38\x39\x58\x79\x7a\x51",
+            // quoted concatenation and array-of-quoted (real code shapes)
+            r#""sk-Abc123" + "456789XyzQ""#,
+            r#"["sk-Abc123", "456789XyzQ"]"#,
+        ];
+        for text in cases {
+            let cands = extract_candidates_v2(text);
+            assert!(
+                cands.iter().any(|c| c.cand.contains(joined)),
+                "kept shape lost for {text:?}: {:?}",
+                cands.iter().map(|c| &c.cand).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
