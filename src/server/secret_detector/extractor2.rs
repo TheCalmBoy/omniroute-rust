@@ -3327,7 +3327,10 @@ mod tests {
         // decoded form is what decode_once recurses on (both the
         // label= and prefix: branches fire at every level).
         for span in ["YWE9YmI6".repeat(30) + "JQ==", "aa=bb:".repeat(30) + "%"] {
-            let mut state = DecodeState::new(Some(Instant::now() + Duration::from_millis(50)));
+            // Deadline is only a backstop here (the node budget
+            // is what is asserted): 50ms flaked on loaded CI,
+            // marking the state incomplete spuriously.
+            let mut state = DecodeState::new(Some(Instant::now() + Duration::from_secs(5)));
             let mut out = Vec::new();
             let start = Instant::now();
             decode_once(&span, &mut out, 0, &mut state);

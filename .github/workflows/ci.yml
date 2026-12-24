@@ -62,8 +62,45 @@ jobs:
       # them; this step names the failure instead of burying it.)
       - name: Check examples compile
         run: cargo check --locked --examples
+      # Capture the full output to test.log (pipefail so a test
+      # failure still fails the step through tee): on failure the
+      # steps below annotate each failing test by name and upload
+      # the log, so a red run is diagnosable from the checks page
+      # and the artifact without re-running.
       - name: Run test suite
-        run: cargo test --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked 2>&1 | tee test.log
+      - name: Annotate failing tests
+        if: failure()
+        shell: bash
+        run: |
+          if [[ ! -f test.log ]]; then
+            echo "::error title=Test suite failed::no test.log captured (an earlier step failed before the test suite ran)"
+            exit 0
+          fi
+          # Strip ANSI colour (CARGO_TERM_COLOR=always) before
+          # matching libtest's "test <name> ... FAILED" lines.
+          names="$(sed $'s/\033\\[[0-9;]*[A-Za-z]//g' test.log \
+            | grep -E '^test .+ \.\.\. FAILED$' \
+            | sed -E 's/^test (.+) \.\.\. FAILED$/\1/' \
+            | sort -u || true)"
+          if [[ -z "$names" ]]; then
+            echo "::error title=Test suite failed::cargo test failed with no FAILED test lines (compile error or harness failure); see the test-log artifact"
+          else
+            while IFS= read -r name; do
+              echo "::error title=Test failed::$name"
+            done <<< "$names"
+          fi
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log
+          path: test.log
+          if-no-files-found: ignore
+          retention-days: 30
 
   # Diff-scoped fmt/clippy ratchet (tools/lint_changed.py): the tree
   # is not rustfmt-clean and clippy has pre-existing warnings, so

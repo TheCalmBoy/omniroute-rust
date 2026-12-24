@@ -493,9 +493,15 @@ fn unescape_segments(text: &str, deadline: Option<Instant>) -> (Vec<Mapped>, boo
             // whole run. (The old code rescanned the run from
             // every element when any value was unprintable —
             // "99, ".repeat(N) + "10" was O(N^2) — and emitted
-            // only a suffix after the last bad value; emitting
-            // every good sub-run is a masking-only superset: a
-            // sub-run is a genuine byte-array occurrence.)
+            // only a suffix after the last bad value. Good
+            // sub-runs alone are NOT a superset of that rescan:
+            // a decimal run can also start inside a 3-digit
+            // element, e.g. "165, 66, ..." contains the array
+            // "65, 66, ..." starting one char in. The suffix
+            // segments below cover those overlapping starts;
+            // together they cover every start the rescan could
+            // reach, and each segment is a genuine byte-array
+            // occurrence, so this stays masking-only.)
             let mut run_start = 0usize;
             for k in 0..=elems.len() {
                 let good = k < elems.len() && (32..127).contains(&elems[k].0);
@@ -518,6 +524,56 @@ fn unescape_segments(text: &str, deadline: Option<Instant>) -> (Vec<Mapped>, boo
                         segs.push(seg);
                     }
                     run_start = k + 1;
+                }
+            }
+            if !hex_mode {
+                // Overlapping decimal starts: a 3-digit element
+                // that is itself unprintable (> 126) may still
+                // hide a printable 2-digit suffix ("165" -> 65
+                // = 'A'); a rescan starting one char into the
+                // element parses that suffix followed by the
+                // next elements. Emit suffix + the following
+                // good sub-run as its own segment when the
+                // total reaches 8, sourced from elem_start + 1.
+                // Linear: each scan stops at the next bad
+                // element, so the good runs scanned (and copied)
+                // for distinct bad elements are disjoint — only
+                // the bad element immediately before a good run
+                // scans it, consecutive bad elements scan none.
+                for k in 0..elems.len() {
+                    let (v, s0, e0) = elems[k];
+                    if e0 - s0 != 3 || v <= 126 {
+                        continue;
+                    }
+                    let suffix = v % 100;
+                    if !(32..127).contains(&suffix) {
+                        continue;
+                    }
+                    let mut end = k + 1;
+                    while end < elems.len() && (32..127).contains(&elems[end].0) {
+                        end += 1;
+                    }
+                    // Total = 1 suffix + (end - k - 1) following.
+                    if end - k < 8 {
+                        continue;
+                    }
+                    let mut seg = Mapped {
+                        chars: Vec::new(),
+                        src: Vec::new(),
+                    };
+                    if let Some(c) = char::from_u32(suffix) {
+                        seg.chars.push(c);
+                        seg.src
+                            .push((base.src[s0 + 1].0, base.src[e0 - 1].1, base.src[s0 + 1].2));
+                    }
+                    for (v, s0, e0) in &elems[k + 1..end] {
+                        if let Some(c) = char::from_u32(*v) {
+                            seg.chars.push(c);
+                            seg.src
+                                .push((base.src[*s0].0, base.src[e0 - 1].1, base.src[*s0].2));
+                        }
+                    }
+                    segs.push(seg);
                 }
             }
             idx = p;
@@ -1196,6 +1252,29 @@ mod tests {
         let text = format!("arr = [{}]", hex.join(", "));
         let r = ranges(&text, "Alpha12345Beta");
         assert_eq!(r.len(), 1, "hex array: {r:?}");
+    }
+
+    #[test]
+    fn decimal_array_overlapping_start_not_lost() {
+        // Eli BLOCK #347 round 2: the maximal run starting at
+        // "165" is unprintable at its head and its good sub-run
+        // (66..=72) is only 7 long, but the overlapping start
+        // one char in parses "65, 66, ..., 72" = "ABCDEFGH".
+        // It must be masked, sourced from the suffix, and not
+        // reported incomplete.
+        let text = "165, 66, 67, 68, 69, 70, 71, 72";
+        let res = locate_tiered(text, "ABCDEFGH", None);
+        assert_eq!(res.ranges, vec![(1, text.len())], "{res:?}");
+        assert!(!res.incomplete, "{res:?}");
+        assert_eq!(&text[res.ranges[0].0..res.ranges[0].1], &text[1..]);
+        // Longer form: the good sub-run alone (66..=73) reaches
+        // 8 and would mask only "BCDEFGHI"; the overlapping
+        // segment must restore the leading 'A' (65) so the
+        // whole "ABCDEFGHI" occurrence is covered.
+        let text = "165, 66, 67, 68, 69, 70, 71, 72, 73";
+        let res = locate_tiered(text, "ABCDEFGHI", None);
+        assert_eq!(res.ranges, vec![(1, text.len())], "{res:?}");
+        assert!(!res.incomplete, "{res:?}");
     }
 
     #[test]
