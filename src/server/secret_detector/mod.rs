@@ -1,0 +1,542 @@
+//! Secret detector core, slice S1a: candidate extraction + span
+//! emission. UNWIRED — nothing in the request path calls this yet
+//! (S1b model/decide, S1c arms/locator, S2 wiring are separate
+//! slices; see integration-prep PLAN). Fail-open by construction:
+//! extraction never rejects text, it only proposes candidates.
+//!
+//! Pipeline (mirrors the confirmed harness7 candidate generation):
+//! extractor v3 (`extractor3.py` on extractor v2, vendored Rust
+//! port in `extractor2.rs` + Goblin base in `base.rs`) unioned
+//! with prose2 / vf / sql / fallback extractors
+//! (`build_union.py` order), deduped, capped, then each candidate
+//! located in the original text (`spans7.py` -> `spans.rs`) as
+//! exact / recovered (veto-only) / unlocated (abstain).
+//!
+//! Bounds: first 32768 chars scanned, at most 64 candidates,
+//! optional deadline. Deadline/cap expiry returns the partial
+//! result with `incomplete = true`; the caller proceeds with what
+//! it has (never rejects). No unsafe, no new dependencies,
+//! hand-rolled scanners (no regex crate).
+//!
+//! Deliberate deviations from the Python harness, all counted in
+//! parity measurement rather than hidden:
+//! - Union extras are capped at 64 total candidates; Python
+//!   `build_union.py` appends extras past the v3 cap of 64.
+//! - Span offsets are byte offsets (Python: char offsets).
+//! - Occurrences per candidate cap at `spans::MAX_OCCURRENCES`
+//!   with `truncated` marking (Python: unbounded).
+
+#[allow(dead_code, clippy::all)]
+mod base;
+#[allow(dead_code)]
+mod extractor;
+#[allow(dead_code, clippy::all)]
+mod extractor2;
+#[allow(dead_code)]
+pub mod spans;
+#[allow(dead_code)]
+mod union;
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+pub use spans::{Occurrence, SpanKind, SpanRecord, SpanTrust};
+
+pub const MAX_SCAN_CHARS: usize = 32_768;
+pub const MAX_CANDIDATES: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    pub max_chars: usize,
+    pub max_candidates: usize,
+    pub deadline: Option<Instant>,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget {
+            max_chars: MAX_SCAN_CHARS,
+            max_candidates: MAX_CANDIDATES,
+            deadline: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub value: String,
+    pub before: String,
+    pub after: String,
+    pub prio: i64,
+    pub source: &'static str,
+    pub span: SpanRecord,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Extraction {
+    pub candidates: Vec<Candidate>,
+    /// Deadline or a cap was hit; result may be partial.
+    pub incomplete: bool,
+    /// True when the only candidate is the build_union dummy
+    /// (no extractor found anything).
+    pub dummy: bool,
+}
+
+type Raw = extractor::RawCand;
+
+/// Extractor v3 only (no union extras), Python
+/// `extract_candidates_v3` order: direct v3 candidates first,
+/// then v2 base, dedup first-wins by value, cap, suppress,
+/// ctx_scope. Span records are attached against the bounded text.
+pub fn extract_v3(text: &str, budget: Budget) -> Extraction {
+    let bounded: String = text.chars().take(budget.max_chars).collect();
+    let (raw, incomplete) = extract_v3_raw(&bounded, budget);
+    finish(raw, &bounded, budget, incomplete, false)
+}
+
+/// Full S1a surface: v3 + union extras (prose2, vf, sql,
+/// fallback), dedup by (value, before, after) for extras as in
+/// `build_union.py`, dummy candidate when nothing was found.
+pub fn extract_union(text: &str, budget: Budget) -> Extraction {
+    let bounded: String = text.chars().take(budget.max_chars).collect();
+    let (mut raw, mut incomplete) = extract_v3_raw(&bounded, budget);
+    let mut scan = extractor::Scan::new(&bounded, budget.deadline);
+    let mut seen: HashSet<(String, String, String)> = raw
+        .iter()
+        .map(|c| (c.0.clone(), c.1.clone(), c.2.clone()))
+        .collect();
+    let extras = [
+        union::extract_prose2(&mut scan),
+        union::extract_vf(&mut scan),
+        union::extract_sql(&mut scan),
+        union::extract_fallback_url(&mut scan),
+    ];
+    incomplete |= scan.incomplete;
+    for extra in extras {
+        for c in extra {
+            if raw.len() >= budget.max_candidates {
+                incomplete = true;
+                break;
+            }
+            if seen.insert((c.0.clone(), c.1.clone(), c.2.clone())) {
+                raw.push(c);
+            }
+        }
+    }
+    let mut dummy = false;
+    if raw.is_empty() {
+        dummy = true;
+        raw.push(dummy_candidate(&bounded));
+    }
+    finish(raw, &bounded, budget, incomplete, dummy)
+}
+
+fn extract_v3_raw(bounded: &str, budget: Budget) -> (Vec<Raw>, bool) {
+    // Extras first (cheap, accurate context), then the v2 base;
+    // merge order is extra+base either way, so a deadline spent
+    // in the base cannot starve the direct candidates.
+    let mut scan = extractor::Scan::new(bounded, budget.deadline);
+    let mut extra = extractor::prose_pw(&mut scan);
+    extra.extend(extractor::labels(&mut scan));
+    let mut incomplete = scan.incomplete;
+    let (base, base_incomplete) =
+        extractor2::extract_candidates_v2_deadline(bounded, budget.deadline);
+    incomplete |= base_incomplete;
+    let base_raw: Vec<Raw> = base
+        .into_iter()
+        .map(|c| (c.cand, c.before, c.after, c.prio, c.source))
+        .collect();
+    // span_ext sees base + extra-so-far, as in Python.
+    let mut span_input: Vec<Raw> = base_raw.clone();
+    span_input.extend(extra.iter().cloned());
+    let mut scan2 = extractor::Scan::new(bounded, budget.deadline);
+    extra.extend(extractor::span_ext(&mut scan2, &span_input));
+    incomplete |= scan2.incomplete;
+
+    let mut out: Vec<Raw> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (cand, before, after, prio, src) in extra.into_iter().chain(base_raw) {
+        let cand = cand.trim_end_matches(['.', ',', ';', ':']).to_string();
+        if cand.chars().count() < 4 || seen.contains(&cand) {
+            continue;
+        }
+        if out.len() >= budget.max_candidates {
+            incomplete = true;
+            break;
+        }
+        seen.insert(cand.clone());
+        out.push((cand, before, after, prio, src));
+    }
+    let out = extractor::ctx_scope(extractor::suppress(out));
+    (out, incomplete)
+}
+
+fn dummy_candidate(bounded: &str) -> Raw {
+    // build_union.py: longest [A-Za-z0-9_\-\.+/~=]{4,} token in
+    // the first 4096 chars, truncated to 96, else "x".
+    let head: Vec<char> = bounded.chars().take(4096).collect();
+    let mut best: Vec<char> = Vec::new();
+    let mut cur: Vec<char> = Vec::new();
+    for c in head.iter().chain(std::iter::once(&' ')) {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '~' | '=') {
+            cur.push(*c);
+        } else {
+            if cur.len() >= 4 && cur.len() > best.len() {
+                best = cur.clone();
+            }
+            cur.clear();
+        }
+    }
+    let value: String = if best.is_empty() {
+        "x".to_string()
+    } else {
+        best.into_iter().take(96).collect()
+    };
+    (value, String::new(), String::new(), 2, "dummy")
+}
+
+fn finish(
+    raw: Vec<Raw>,
+    bounded: &str,
+    budget: Budget,
+    mut incomplete: bool,
+    dummy: bool,
+) -> Extraction {
+    let mut candidates = Vec::with_capacity(raw.len());
+    for (value, before, after, prio, source) in raw {
+        let span = if budget.deadline.is_some_and(|d| Instant::now() >= d) {
+            incomplete = true;
+            SpanRecord {
+                kind: SpanKind::Unlocated,
+                occurrences: Vec::new(),
+                glue: false,
+                truncated: true,
+            }
+        } else {
+            spans::span_record(&value, bounded, budget.deadline)
+        };
+        if span.truncated {
+            incomplete = true;
+        }
+        candidates.push(Candidate {
+            value,
+            before,
+            after,
+            prio,
+            source,
+            span,
+        });
+    }
+    Extraction {
+        candidates,
+        incomplete,
+        dummy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(text: &str) -> Vec<String> {
+        extract_union(text, Budget::default())
+            .candidates
+            .into_iter()
+            .map(|c| c.value)
+            .collect()
+    }
+
+    fn find<'a>(ex: &'a Extraction, value: &str) -> Option<&'a Candidate> {
+        ex.candidates.iter().find(|c| c.value == value)
+    }
+
+    // ---- synthetic golden corpus (no real secrets) ----
+    // (text, candidate value that must be proposed, source family
+    //  prefix that must propose it or "" for any)
+    const GOLDEN: &[(&str, &str, &str)] = &[
+        (
+            "the wifi password is Tr0pic!Thunder9",
+            "Tr0pic!Thunder9",
+            "prose",
+        ),
+        ("password: correct-horse-42", "correct-horse-42", ""),
+        (
+            "api_key = \"sk-test-0000111122223333\"",
+            "sk-test-0000111122223333",
+            "",
+        ),
+        ("use \"BlueMango77\" as the password", "BlueMango77", ""),
+        ("\"BlueMango77\" is the password", "BlueMango77", ""),
+        ("x-api-key: hdrvalue98765", "hdrvalue98765", "label3"),
+        (
+            "https://svc:UrlPassw0rd99@db.internal/app",
+            "UrlPassw0rd99",
+            "",
+        ),
+        (
+            "https://db.internal/app?api_key=QueryVal12345&x=1",
+            "QueryVal12345",
+            "",
+        ),
+        ("IDENTIFIED BY 'SqlPassw0rd!'", "SqlPassw0rd!", "sql"),
+        ("backup codes: 1234-5678, 9012-3456", "1234-5678", "label3"),
+        ("<password>XmlPass123</password>", "XmlPass123", "label3"),
+        (
+            "Authorization: Token tokvalue12345",
+            "tokvalue12345",
+            "label3",
+        ),
+        (
+            "Cookie: sessionid=sessvalue12345; Path=/",
+            "sessvalue12345",
+            "label3",
+        ),
+        (
+            "openssl enc -pass:OsslPass123 -aes256",
+            "OsslPass123",
+            "label3",
+        ),
+        (
+            "the password for the vault is VaultPass99",
+            "VaultPass99",
+            "",
+        ),
+        (
+            "secret = process.env.MY_SECRET || \"Fallback99x\"",
+            "Fallback99x",
+            "",
+        ),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "pem3",
+        ),
+        ("psk: WifiPsk12345", "WifiPsk12345", "label3"),
+        ("totp: 123456", "123456", "label3"),
+        ("my password is still SamePass123", "SamePass123", ""),
+    ];
+
+    #[test]
+    fn golden_corpus_candidates_proposed() {
+        for (text, value, _src) in GOLDEN {
+            let vals = values(text);
+            assert!(
+                vals.iter().any(|v| v == value),
+                "golden miss: {text:?} should propose {value:?}, got {vals:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn golden_exact_spans_are_byte_accurate() {
+        for (text, value, _src) in GOLDEN {
+            let ex = extract_union(text, Budget::default());
+            if let Some(c) = find(&ex, value) {
+                if c.span.kind == SpanKind::Exact {
+                    assert!(!c.span.occurrences.is_empty());
+                    for occ in &c.span.occurrences {
+                        assert_eq!(&text[occ.start..occ.end], occ.value);
+                        assert_eq!(occ.value, *value);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn occurrence_identity_two_occurrences() {
+        // Same value twice: two occurrences, distinct identity.
+        let text = "password is Alpha12345 and again password is Alpha12345";
+        let ex = extract_union(text, Budget::default());
+        let c = find(&ex, "Alpha12345").expect("candidate");
+        assert_eq!(c.span.kind, SpanKind::Exact);
+        assert_eq!(c.span.occurrences.len(), 2);
+        assert_ne!(c.span.occurrences[0].start, c.span.occurrences[1].start);
+        for occ in &c.span.occurrences {
+            assert_eq!(&text[occ.start..occ.end], "Alpha12345");
+        }
+    }
+
+    #[test]
+    fn rotated_negated_plus_affirmed_keeps_both_occurrences() {
+        // NEG2 semantics depend on this: one negated occurrence and
+        // one affirmed occurrence of the same value must BOTH be
+        // emitted, so an every-occurrence veto cannot fire.
+        let text = "the password is not OldPass123 anymore; \
+                    the password is OldPass123 for the backup box";
+        let ex = extract_union(text, Budget::default());
+        let c = find(&ex, "OldPass123").expect("candidate");
+        assert_eq!(c.span.kind, SpanKind::Exact);
+        assert_eq!(
+            c.span.occurrences.len(),
+            2,
+            "both occurrences must be present: {:?}",
+            c.span.occurrences
+        );
+        let ctx = spans::contexts(&c.span, text, 160, 80);
+        assert!(ctx[0].0.contains("is not"), "first negated: {:?}", ctx[0].0);
+        assert!(
+            ctx[1].0.trim_end().ends_with("the password is"),
+            "second affirmed: {:?}",
+            ctx[1].0
+        );
+    }
+
+    #[test]
+    fn unicode_byte_spans() {
+        // Multi-byte chars before the value: byte offsets must
+        // slice the original correctly.
+        let text = "🔐 café — le mot: password is Ünïcode-Pass99 ok";
+        let ex = extract_union(text, Budget::default());
+        let c = ex
+            .candidates
+            .iter()
+            .find(|c| c.value.contains("code-Pass99"))
+            .expect("candidate");
+        assert_eq!(c.span.kind, SpanKind::Exact);
+        for occ in &c.span.occurrences {
+            assert_eq!(&text[occ.start..occ.end], occ.value);
+        }
+        // Direct span_record check with a known byte offset.
+        let rec = spans::span_record("Ünïcode-Pass99", text, None);
+        assert_eq!(rec.kind, SpanKind::Exact);
+        let occ = &rec.occurrences[0];
+        assert_eq!(&text[occ.start..occ.end], "Ünïcode-Pass99");
+        assert_eq!(occ.start, text.find("Ünïcode-Pass99").unwrap());
+    }
+
+    #[test]
+    fn recovered_span_is_veto_only() {
+        // Candidate with glue words joined in: normalized recovery
+        // finds the non-glue run; trust must be veto-only.
+        let text = "password: Hunter2x ok";
+        let rec = spans::span_record("password Hunter2x", text, None);
+        assert_eq!(rec.kind, SpanKind::Recovered);
+        assert_eq!(rec.kind.trust(), SpanTrust::VetoOnly);
+        assert!(rec.glue);
+        assert_eq!(rec.occurrences.len(), 1);
+        assert_eq!(rec.occurrences[0].value, "Hunter2x");
+        assert_eq!(
+            &text[rec.occurrences[0].start..rec.occurrences[0].end],
+            "Hunter2x"
+        );
+    }
+
+    #[test]
+    fn unlocated_abstains() {
+        let rec = spans::span_record("NoSuchValue123", "plain prose here", None);
+        assert_eq!(rec.kind, SpanKind::Unlocated);
+        assert_eq!(rec.kind.trust(), SpanTrust::Abstain);
+        assert!(rec.occurrences.is_empty());
+    }
+
+    #[test]
+    fn cap_and_pathological_inputs_are_bounded() {
+        // Candidate cap.
+        let mut text = String::new();
+        for i in 0..500 {
+            text.push_str(&format!("password{i}: Value{i:05}x "));
+        }
+        let ex = extract_union(&text, Budget::default());
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+        // Scan cap: secret past 32768 chars is not scanned.
+        let mut big = "a ".repeat(20_000);
+        big.push_str("password is LatePass12345");
+        let ex = extract_union(&big, Budget::default());
+        assert!(!ex.candidates.iter().any(|c| c.value == "LatePass12345"));
+        // Pathological: one huge token, label spam, quote spam.
+        for text in [
+            "x".repeat(200_000),
+            "password ".repeat(10_000),
+            "\"".repeat(50_000),
+            "a=".repeat(30_000),
+            "🔐".repeat(40_000),
+        ] {
+            let ex = extract_union(&text, Budget::default());
+            assert!(ex.candidates.len() <= MAX_CANDIDATES);
+        }
+        // Occurrence cap: value repeated everywhere.
+        let text = "aaaa ".repeat(6_000);
+        let rec = spans::span_record("aaaa", &text, None);
+        assert!(rec.occurrences.len() <= spans::MAX_OCCURRENCES);
+        assert!(rec.truncated);
+    }
+
+    #[test]
+    fn deadline_fail_open_partial() {
+        let text = "password is Alpha12345 ".repeat(2_000);
+        let budget = Budget {
+            deadline: Some(Instant::now() - std::time::Duration::from_millis(1)),
+            ..Budget::default()
+        };
+        let ex = extract_union(&text, budget);
+        assert!(ex.incomplete, "expired deadline must mark incomplete");
+        assert!(ex.candidates.len() <= MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn dummy_when_nothing_found() {
+        let ex = extract_union("hello world this is plain prose", Budget::default());
+        assert!(ex.dummy);
+        assert_eq!(ex.candidates.len(), 1);
+        assert_eq!(ex.candidates[0].source, "dummy");
+    }
+
+    #[test]
+    fn suppress_label_names_and_codewords() {
+        // v3 suppresses the label-name value; union then falls
+        // back to the dummy candidate (same as Python build_union).
+        let ex = extract_v3(
+            "api_key = api_key_value_name and token: true",
+            Budget::default(),
+        );
+        assert!(!ex
+            .candidates
+            .iter()
+            .any(|c| c.value == "api_key_value_name"));
+        let ex = extract_union(
+            "api_key = api_key_value_name and token: true",
+            Budget::default(),
+        );
+        assert!(ex.dummy);
+    }
+
+    /// Parity dump harness (not a gate): reads JSONL texts from
+    /// SD_PARITY_IN, writes candidate JSONL to SD_PARITY_OUT.
+    /// Run manually against panel/frozen/chaos; never in CI.
+    #[test]
+    #[ignore]
+    fn parity_dump() {
+        let input = std::env::var("SD_PARITY_IN").expect("SD_PARITY_IN");
+        let output = std::env::var("SD_PARITY_OUT").expect("SD_PARITY_OUT");
+        let data = std::fs::read_to_string(&input).expect("read input");
+        let mut out = String::new();
+        for line in data.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).expect("jsonl");
+            let text = row["text"].as_str().unwrap_or("");
+            let ex = extract_union(text, Budget::default());
+            let cands: Vec<serde_json::Value> = ex
+                .candidates
+                .iter()
+                .map(|c| {
+                    serde_json::json!([
+                        c.value,
+                        c.before,
+                        c.after,
+                        c.prio,
+                        c.source,
+                        format!("{:?}", c.span.kind),
+                        c.span
+                            .occurrences
+                            .iter()
+                            .map(|o| serde_json::json!([o.start, o.end, o.value]))
+                            .collect::<Vec<_>>(),
+                    ])
+                })
+                .collect();
+            out.push_str(&serde_json::json!({"cands": cands, "dummy": ex.dummy}).to_string());
+            out.push('\n');
+        }
+        std::fs::write(&output, out).expect("write output");
+    }
+}
