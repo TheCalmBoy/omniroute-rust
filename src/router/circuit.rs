@@ -29,7 +29,7 @@ pub fn cooldown_for(kind: FailureKind, is_local: bool) -> Duration {
         FailureKind::RateLimit => Duration::from_secs(120),
         FailureKind::Server => Duration::from_secs(2), // serviceUnavailable: 2s
         FailureKind::Network => Duration::from_secs(5), // transientInitial
-        FailureKind::Client => Duration::ZERO,          // client-fixable: no penalty
+        FailureKind::Client => Duration::ZERO,         // client-fixable: no penalty
     }
 }
 
@@ -157,6 +157,7 @@ struct ConnHealth {
     /// health, so it must not clear the penalty when it lands late.
     penalty_at: Option<Instant>,
     probe_claim_until: Option<Instant>,
+    probe_claim_token: u64,
     /// escalation step for a model-level ban (BACKOFF_STEPS_MS index)
     ban_step: Option<i64>,
     /// when the ban was issued (for diagnostics)
@@ -192,8 +193,10 @@ pub struct CircuitStore {
     /// In-flight per provider|model, so load-aware ordering can tell
     /// two models of one provider apart.
     model_inflight: std::sync::Arc<DashMap<String, i64>>,
+    model_reserved: std::sync::Arc<DashMap<String, (i64, Instant)>>,
     /// per-connection concurrency cap (DEFAULT_API_LIMITS.concurrentRequests)
     concurrency_limit: std::sync::atomic::AtomicI64,
+    probe_claim_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Default for CircuitStore {
@@ -233,21 +236,56 @@ fn extend_cooldown(slot: &mut Option<Instant>, until: Instant) {
     }
 }
 
+/// RAII half-open probe claim; see
+/// [`CircuitStore::try_claim_probe_guard`].
+pub struct ProbeClaim {
+    map: std::sync::Arc<DashMap<String, ConnHealth>>,
+    key: String,
+    token: u64,
+}
+
+impl Drop for ProbeClaim {
+    fn drop(&mut self) {
+        if let Some(mut h) = self.map.get_mut(&self.key) {
+            if h.probe_claim_token == self.token {
+                h.probe_claim_until = None;
+                h.probe_claim_token = 0;
+            }
+        }
+    }
+}
+
 impl CircuitStore {
     pub fn new() -> Self {
-        Self { map: std::sync::Arc::new(DashMap::new()), model_inflight: std::sync::Arc::new(DashMap::new()), concurrency_limit: std::sync::atomic::AtomicI64::new(crate::config::DEFAULT_RATE_CONCURRENCY) }
+        Self {
+            map: std::sync::Arc::new(DashMap::new()),
+            model_inflight: std::sync::Arc::new(DashMap::new()),
+            model_reserved: std::sync::Arc::new(DashMap::new()),
+            concurrency_limit: std::sync::atomic::AtomicI64::new(
+                crate::config::DEFAULT_RATE_CONCURRENCY,
+            ),
+            probe_claim_seq: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     /// Build with explicit limits (loaded from env/config).
     pub fn with_limits(concurrency_limit: i64) -> Self {
-        Self { map: std::sync::Arc::new(DashMap::new()), model_inflight: std::sync::Arc::new(DashMap::new()), concurrency_limit: std::sync::atomic::AtomicI64::new(concurrency_limit) }
+        Self {
+            map: std::sync::Arc::new(DashMap::new()),
+            model_inflight: std::sync::Arc::new(DashMap::new()),
+            model_reserved: std::sync::Arc::new(DashMap::new()),
+            concurrency_limit: std::sync::atomic::AtomicI64::new(concurrency_limit),
+            probe_claim_seq: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     pub fn set_concurrency_limit(&self, limit: i64) {
-        self.concurrency_limit.store(limit, std::sync::atomic::Ordering::Relaxed);
+        self.concurrency_limit
+            .store(limit, std::sync::atomic::Ordering::Relaxed);
     }
     fn concurrency_limit(&self) -> i64 {
-        self.concurrency_limit.load(std::sync::atomic::Ordering::Relaxed)
+        self.concurrency_limit
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn entry(&self, key: &str) -> dashmap::mapref::one::RefMut<'_, String, ConnHealth> {
@@ -342,7 +380,12 @@ impl CircuitStore {
         is_local: bool,
     ) {
         self.record_account_model_failure_with_retry_after(
-            provider, model, circuit_key, kind, is_local, None,
+            provider,
+            model,
+            circuit_key,
+            kind,
+            is_local,
+            None,
         );
     }
 
@@ -361,7 +404,7 @@ impl CircuitStore {
         let mut cooldown = match kind {
             FailureKind::RateLimit => cooldown_for(FailureKind::RateLimit, is_local),
             FailureKind::Auth | FailureKind::Payment => cooldown_for(kind, is_local),
-            _ => Duration::from_secs(30),
+            kind => cooldown_for(kind, is_local),
         };
         if let Some(retry_after) = retry_after {
             cooldown = clamp_retry_after(retry_after);
@@ -413,7 +456,13 @@ impl CircuitStore {
     /// The entry lives in its own namespace so that it expires on its own
     /// and never turns into a ban: after the cooldown the id is eligible
     /// again.
-    pub fn record_model_failure(&self, provider: &str, model: &str, kind: FailureKind, is_local: bool) {
+    pub fn record_model_failure(
+        &self,
+        provider: &str,
+        model: &str,
+        kind: FailureKind,
+        is_local: bool,
+    ) {
         self.record_model_failure_with_retry_after(provider, model, kind, is_local, None);
     }
 
@@ -434,7 +483,7 @@ impl CircuitStore {
         let mut cooldown = match kind {
             FailureKind::RateLimit => cooldown_for(FailureKind::RateLimit, is_local),
             FailureKind::Auth | FailureKind::Payment => cooldown_for(kind, is_local),
-            _ => Duration::from_secs(30),
+            kind => cooldown_for(kind, is_local),
         };
         if let Some(retry_after) = retry_after {
             cooldown = clamp_retry_after(retry_after);
@@ -472,7 +521,13 @@ impl CircuitStore {
     }
 
     /// Record a failure, applying cooldown + backoff + provider-breaker logic.
-    pub fn record_failure(&self, provider: &str, kind: FailureKind, is_local: bool, auth: AuthType) {
+    pub fn record_failure(
+        &self,
+        provider: &str,
+        kind: FailureKind,
+        is_local: bool,
+        auth: AuthType,
+    ) {
         self.record_failure_with_retry_after(provider, kind, is_local, auth, None);
     }
 
@@ -530,7 +585,8 @@ impl CircuitStore {
             h.probe_claim_until = None;
             h.failures.push_back(now);
             while let Some(front) = h.failures.front() {
-                if now.duration_since(*front).as_millis() as u64 > profile.breaker_failure_window_ms {
+                if now.duration_since(*front).as_millis() as u64 > profile.breaker_failure_window_ms
+                {
                     h.failures.pop_front();
                 } else {
                     break;
@@ -544,7 +600,6 @@ impl CircuitStore {
                 h.failures.clear();
             }
         }
-        self.release_probe(provider);
     }
 
     /// Record a success: clears cooldown/backoff, closes an open breaker, and
@@ -580,7 +635,7 @@ impl CircuitStore {
         since: Option<Instant>,
     ) {
         let now = Instant::now();
-        let stale = {
+        let _stale = {
             let mut h = self.entry(provider);
             let penalty_active = h.verdict.is_some()
                 || h.cooldown_until.is_some_and(|u| now < u)
@@ -611,9 +666,7 @@ impl CircuitStore {
                 Self::account_model_cooldown_key(bare, model, provider),
             ] {
                 if let Some(mut entry) = self.map.get_mut(&key) {
-                    let entry_stale = entry
-                        .cooldown_until
-                        .is_some_and(|u| now < u)
+                    let entry_stale = entry.cooldown_until.is_some_and(|u| now < u)
                         && match (since, entry.penalty_at) {
                             (Some(started), Some(penalty_at)) => started < penalty_at,
                             _ => false,
@@ -626,36 +679,50 @@ impl CircuitStore {
                 }
             }
         }
-        if !stale {
-            self.release_probe(provider);
-        }
     }
 
-    /// Atomically claim the single half-open probe slot for a provider.
-    /// One probe per cooldown episode across *all* concurrent requests;
-    /// the claim expires so a probe that never reports cannot wedge it.
-    /// Claim scoped to provider+model: one model's probe must not
-    /// starve a sibling model's (or account's) probe for 60s.
-    pub fn try_claim_probe(&self, provider: &str, model: &str) -> bool {
+    /// Atomically claim the single half-open probe slot for one
+    /// candidate identity (provider+model+restriction, see
+    /// `Candidate::identity`). One probe per identity across *all*
+    /// concurrent requests; the claim expires so a probe that
+    /// never reports cannot wedge it. A sibling pin on the same
+    /// provider/model claims its own slot — and can never spend
+    /// this candidate's.
+    pub fn try_claim_probe(&self, candidate_identity: &str) -> bool {
+        self.try_claim_probe_guard(candidate_identity)
+            .map(std::mem::forget)
+            .is_some()
+    }
+
+    /// Claim with an RAII guard: dropping it (local refusal,
+    /// cancellation, normal outcome) releases exactly this
+    /// claim token, never a sibling's and never a newer claim
+    /// that reclaimed the slot after this one expired.
+    pub fn try_claim_probe_guard(&self, candidate_identity: &str) -> Option<ProbeClaim> {
         let now = Instant::now();
-        let mut h = self.entry(&format!("probe:{provider}|{model}"));
+        let key = format!("probe:{candidate_identity}");
+        let mut h = self.entry(&key);
         if h.probe_claim_until.is_some_and(|u| now < u) {
-            return false;
+            return None;
         }
+        let token = self
+            .probe_claim_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
         h.probe_claim_until = Some(now + Duration::from_secs(60));
-        true
+        h.probe_claim_token = token;
+        Some(ProbeClaim {
+            map: self.map.clone(),
+            key,
+            token,
+        })
     }
 
-    pub fn release_probe(&self, key: &str) {
-        let bare = key.split('#').next().unwrap_or(key);
-        let prefix = format!("probe:{bare}|");
-        for mut e in self.map.iter_mut() {
-            if e.key().starts_with(&prefix) {
-                e.probe_claim_until = None;
-            }
-        }
-        if let Some(mut h) = self.map.get_mut(bare) {
+    /// Release exactly one candidate identity's claim.
+    pub fn release_probe_identity(&self, candidate_identity: &str) {
+        if let Some(mut h) = self.map.get_mut(&format!("probe:{candidate_identity}")) {
             h.probe_claim_until = None;
+            h.probe_claim_token = 0;
         }
     }
 
@@ -678,7 +745,10 @@ impl CircuitStore {
             .unwrap_or(0)
     }
 
-    fn provider_entries<'a>(&'a self, provider: &'a str) -> Vec<(String, i64, i64, Option<Instant>)> {
+    fn provider_entries<'a>(
+        &'a self,
+        provider: &'a str,
+    ) -> Vec<(String, i64, i64, Option<Instant>)> {
         // (key, inflight, blocked_ms, last_success) for the bare key and
         // every managed `provider#connection` key. Dispatch writes the
         // account key; provider-level readers must aggregate both or they
@@ -708,7 +778,10 @@ impl CircuitStore {
 
     /// Total in-flight across the bare key and all managed accounts.
     pub fn inflight_for_provider(&self, provider: &str) -> i64 {
-        self.provider_entries(provider).iter().map(|(_, n, _, _)| *n).sum()
+        self.provider_entries(provider)
+            .iter()
+            .map(|(_, n, _, _)| *n)
+            .sum()
     }
 
     pub fn last_success_for_provider(&self, provider: &str) -> Option<Instant> {
@@ -726,9 +799,9 @@ impl CircuitStore {
             return true;
         }
         let limit = self.concurrency_limit();
-        entries.iter().any(|(_, inflight, blocked, _)| {
-            *blocked <= 0 && (limit <= 0 || *inflight < limit)
-        })
+        entries
+            .iter()
+            .any(|(_, inflight, blocked, _)| *blocked <= 0 && (limit <= 0 || *inflight < limit))
     }
 
     /// True when every account is merely concurrency-saturated (no
@@ -782,8 +855,7 @@ impl CircuitStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        self.entry(provider).last_probe =
-            Some((ok, detail.chars().take(300).collect(), at_ms));
+        self.entry(provider).last_probe = Some((ok, detail.chars().take(300).collect(), at_ms));
     }
 
     pub fn last_probe(&self, provider: &str) -> Option<(bool, String, u128)> {
@@ -816,6 +888,7 @@ impl CircuitStore {
     pub fn begin_request_guard_for_model(&self, provider: &str, model: &str) -> InFlightGuard {
         self.begin_request(provider);
         let model_key = format!("{}|{model}", provider.split('#').next().unwrap_or(provider));
+        self.take_reservation(&model_key);
         *self.model_inflight.entry(model_key.clone()).or_insert(0) += 1;
         InFlightGuard {
             map: self.map.clone(),
@@ -825,11 +898,50 @@ impl CircuitStore {
         }
     }
 
-    pub fn inflight_for_model(&self, provider: &str, model: &str) -> i64 {
-        self.model_inflight
-            .get(&format!("{provider}|{model}"))
-            .map(|v| *v)
+    pub fn reserve_for_ordering(&self, provider: &str, model: &str) {
+        let key = format!("{provider}|{model}");
+        let now = Instant::now();
+        if self.model_reserved.len() >= 4096 && !self.model_reserved.contains_key(&key) {
+            self.model_reserved.retain(|_, (_, expiry)| *expiry > now);
+        }
+        let mut entry = self
+            .model_reserved
+            .entry(key)
+            .or_insert((0, now + Duration::from_secs(2)));
+        if entry.1 <= now {
+            entry.0 = 0;
+        }
+        entry.0 += 1;
+        entry.1 = now + Duration::from_secs(2);
+    }
+
+    fn take_reservation(&self, model_key: &str) {
+        if let Some(mut entry) = self.model_reserved.get_mut(model_key) {
+            if entry.1 > Instant::now() && entry.0 > 0 {
+                entry.0 -= 1;
+            }
+        }
+    }
+
+    pub fn reserved_for_model(&self, provider: &str, model: &str) -> i64 {
+        let key = format!("{provider}|{model}");
+        self.model_reserved
+            .get(&key)
+            .filter(|entry| entry.1 > Instant::now())
+            .map(|entry| entry.0)
             .unwrap_or(0)
+    }
+
+    pub fn inflight_for_model(&self, provider: &str, model: &str) -> i64 {
+        let key = format!("{provider}|{model}");
+        let inflight = self.model_inflight.get(&key).map(|v| *v).unwrap_or(0);
+        let reserved = self
+            .model_reserved
+            .get(&key)
+            .filter(|entry| entry.1 > Instant::now())
+            .map(|entry| entry.0)
+            .unwrap_or(0);
+        inflight + reserved
     }
 
     /// Atomic concurrency-cap claim: `None` when the account is already at
@@ -854,6 +966,7 @@ impl CircuitStore {
         }
         let model_key = model.map(|model| {
             let key = format!("{}|{model}", provider.split('#').next().unwrap_or(provider));
+            self.take_reservation(&key);
             *self.model_inflight.entry(key.clone()).or_insert(0) += 1;
             key
         });
@@ -934,7 +1047,10 @@ impl CircuitStore {
             .iter()
             .filter(|e| {
                 let k = e.key();
-                !k.starts_with("cool:") && !k.starts_with("ban:") && !k.starts_with("mcool-acc:") && !k.starts_with("probe:")
+                !k.starts_with("cool:")
+                    && !k.starts_with("ban:")
+                    && !k.starts_with("mcool-acc:")
+                    && !k.starts_with("probe:")
             })
             .filter_map(|e| {
                 let cooldown_ms = e
@@ -962,9 +1078,7 @@ impl CircuitStore {
                 })
             })
             .collect();
-        out.sort_by(|a, b| {
-            (&a.provider, &a.connection_id).cmp(&(&b.provider, &b.connection_id))
-        });
+        out.sort_by(|a, b| (&a.provider, &a.connection_id).cmp(&(&b.provider, &b.connection_id)));
         out
     }
 
@@ -1006,9 +1120,7 @@ impl CircuitStore {
                         provider: p.to_string(),
                         model: m.to_string(),
                         kind: "account-model-cooldown",
-                        connection_id: circuit
-                            .split_once('#')
-                            .map(|(_, c)| c.to_string()),
+                        connection_id: circuit.split_once('#').map(|(_, c)| c.to_string()),
                         cooldown_remaining_ms: remaining,
                     })
                 })
@@ -1019,9 +1131,7 @@ impl CircuitStore {
                 out.push(row);
             }
         }
-        out.sort_by(|a, b| {
-            (&a.provider, &a.model, a.kind).cmp(&(&b.provider, &b.model, b.kind))
-        });
+        out.sort_by(|a, b| (&a.provider, &a.model, a.kind).cmp(&(&b.provider, &b.model, b.kind)));
         out
     }
 
@@ -1050,8 +1160,9 @@ impl CircuitStore {
                 // (provider, model, connection) — connection is Some
                 // only for account-model rows; provider-wide rows have
                 // none, so a connection-scoped reset cannot match them.
-                let scoped = if let Some(rest) =
-                    key.strip_prefix("cool:").or_else(|| key.strip_prefix("ban:"))
+                let scoped = if let Some(rest) = key
+                    .strip_prefix("cool:")
+                    .or_else(|| key.strip_prefix("ban:"))
                 {
                     rest.split_once('|')
                         .map(|(p, m)| (p.to_string(), m.to_string(), None))
@@ -1142,7 +1253,11 @@ impl CircuitStore {
         let mut out: Vec<(String, i64, i64)> = self
             .map
             .iter()
-            .filter(|e| !e.key().contains('|') && !e.key().starts_with("cool:") && !e.key().starts_with("probe:"))
+            .filter(|e| {
+                !e.key().contains('|')
+                    && !e.key().starts_with("cool:")
+                    && !e.key().starts_with("probe:")
+            })
             .map(|e| {
                 let cd = e
                     .cooldown_until
@@ -1162,11 +1277,44 @@ mod tests {
     use crate::errors::FailureKind;
 
     #[test]
+    fn order_reservation_counts_then_converts_on_dispatch() {
+        let store = CircuitStore::default();
+        assert_eq!(store.inflight_for_model("p", "m"), 0);
+        store.reserve_for_ordering("p", "m");
+        store.reserve_for_ordering("p", "m");
+        assert_eq!(store.inflight_for_model("p", "m"), 2);
+        let _guard = store.begin_request_guard_for_model("p", "m");
+        assert_eq!(store.inflight_for_model("p", "m"), 2);
+        drop(_guard);
+        assert_eq!(store.inflight_for_model("p", "m"), 1);
+    }
+
+    #[test]
+    fn account_model_server_cooldown_is_short() {
+        let store = CircuitStore::default();
+        store.record_account_model_failure("p", "m", "p#a", FailureKind::Server, false);
+        let wait = store.account_model_cooldown_remaining_ms("p", "m", "p#a");
+        assert!(wait > 0 && wait <= 2_000, "wait {wait}");
+    }
+
+    #[test]
     fn cooldown_values_match_constants() {
-        assert_eq!(cooldown_for(FailureKind::Auth, false), Duration::from_secs(120));
-        assert_eq!(cooldown_for(FailureKind::NotFound, false), Duration::from_secs(120));
-        assert_eq!(cooldown_for(FailureKind::NotFound, true), Duration::from_secs(5));
-        assert_eq!(cooldown_for(FailureKind::Server, false), Duration::from_secs(2));
+        assert_eq!(
+            cooldown_for(FailureKind::Auth, false),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            cooldown_for(FailureKind::NotFound, false),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            cooldown_for(FailureKind::NotFound, true),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            cooldown_for(FailureKind::Server, false),
+            Duration::from_secs(2)
+        );
         assert_eq!(cooldown_for(FailureKind::Client, false), Duration::ZERO);
     }
 
@@ -1262,7 +1410,13 @@ mod tests {
         let store = CircuitStore::new();
         store.record_failure("alpha#conn-1", FailureKind::Auth, false, AuthType::ApiKey);
         store.record_model_failure("alpha", "m1", FailureKind::Server, false);
-        store.record_account_model_failure("beta", "m2", "beta#conn-2", FailureKind::RateLimit, false);
+        store.record_account_model_failure(
+            "beta",
+            "m2",
+            "beta#conn-2",
+            FailureKind::RateLimit,
+            false,
+        );
         store.ban_model("beta", "gone");
 
         let providers = store.cooldown_snapshot();
@@ -1273,12 +1427,15 @@ mod tests {
 
         let models = store.model_cooldown_snapshot();
         assert_eq!(models.len(), 3, "{models:?}");
-        assert!(models.iter().any(|r| r.kind == "model-cooldown" && r.model == "m1"));
+        assert!(models
+            .iter()
+            .any(|r| r.kind == "model-cooldown" && r.model == "m1"));
         assert!(models.iter().any(|r| {
-            r.kind == "account-model-cooldown"
-                && r.connection_id.as_deref() == Some("conn-2")
+            r.kind == "account-model-cooldown" && r.connection_id.as_deref() == Some("conn-2")
         }));
-        assert!(models.iter().any(|r| r.kind == "model-ban" && r.model == "gone"));
+        assert!(models
+            .iter()
+            .any(|r| r.kind == "model-ban" && r.model == "gone"));
 
         // Model-scoped reset leaves the provider cooldown alone.
         assert_eq!(store.reset_cooldowns(Some("alpha"), Some("m1"), None), 1);
@@ -1301,8 +1458,20 @@ mod tests {
         let store = CircuitStore::new();
         store.record_failure("alpha#conn-1", FailureKind::Auth, false, AuthType::ApiKey);
         store.record_failure("alpha#conn-2", FailureKind::Auth, false, AuthType::ApiKey);
-        store.record_account_model_failure("alpha", "m1", "alpha#conn-1", FailureKind::RateLimit, false);
-        store.record_account_model_failure("alpha", "m1", "alpha#conn-2", FailureKind::RateLimit, false);
+        store.record_account_model_failure(
+            "alpha",
+            "m1",
+            "alpha#conn-1",
+            FailureKind::RateLimit,
+            false,
+        );
+        store.record_account_model_failure(
+            "alpha",
+            "m1",
+            "alpha#conn-2",
+            FailureKind::RateLimit,
+            false,
+        );
         store.record_model_failure("alpha", "m2", FailureKind::Server, false);
         store.ban_model("alpha", "gone");
 
@@ -1314,14 +1483,17 @@ mod tests {
         let models = store.model_cooldown_snapshot();
         assert_eq!(models.len(), 3, "{models:?}");
         assert!(models.iter().any(|r| {
-            r.kind == "account-model-cooldown"
-                && r.connection_id.as_deref() == Some("conn-2")
+            r.kind == "account-model-cooldown" && r.connection_id.as_deref() == Some("conn-2")
         }));
         assert!(
-            models.iter().any(|r| r.kind == "model-cooldown" && r.model == "m2"),
+            models
+                .iter()
+                .any(|r| r.kind == "model-cooldown" && r.model == "m2"),
             "provider-wide model cooldown is not the connection's to clear"
         );
-        assert!(models.iter().any(|r| r.kind == "model-ban" && r.model == "gone"));
+        assert!(models
+            .iter()
+            .any(|r| r.kind == "model-ban" && r.model == "gone"));
     }
 
     #[test]
@@ -1397,7 +1569,10 @@ mod model_cooldown_tests {
                 h.cooldown_until = Some(Instant::now() - std::time::Duration::from_secs(1));
             }
         }
-        assert!(!store.is_model_banned("p", "m"), "an expired ban must release the id");
+        assert!(
+            !store.is_model_banned("p", "m"),
+            "an expired ban must release the id"
+        );
     }
 
     #[test]
@@ -1459,7 +1634,6 @@ impl Drop for InFlightGuard {
         }
     }
 }
-
 
 #[cfg(test)]
 mod breaker_recovery_tests {
@@ -1588,10 +1762,41 @@ mod breaker_recovery_tests {
     #[test]
     fn half_open_probe_is_single_flight() {
         let store = CircuitStore::new();
-        assert!(store.try_claim_probe("alpha", "m"));
-        assert!(!store.try_claim_probe("alpha", "m"), "second probe must be refused");
+        assert!(store.try_claim_probe("5:alpha;1:m;0:;-"));
+        assert!(
+            !store.try_claim_probe("5:alpha;1:m;0:;-"),
+            "second probe of the same candidate must be refused"
+        );
+        assert!(
+            store.try_claim_probe("5:alpha;1:m;6:conn-2;-"),
+            "a sibling pin claims its own probe slot"
+        );
+        // Provider-scoped outcomes must not release another
+        // candidate's claim: only the claim owner releases, by
+        // exact identity (or guard drop, incl. local refusal /
+        // cancellation paths that never dispatched).
         store.record_success("alpha#conn-1");
-        assert!(store.try_claim_probe("alpha", "m"), "outcome releases the claim");
+        store.record_failure("alpha#conn-1", FailureKind::Server, false, AuthType::ApiKey);
+        assert!(!store.try_claim_probe("5:alpha;1:m;0:;-"), "sibling outcome released claim");
+        assert!(!store.try_claim_probe("5:alpha;1:m;6:conn-2;-"), "sibling outcome released pin claim");
+        store.release_probe_identity("5:alpha;1:m;0:;-");
+        assert!(store.try_claim_probe("5:alpha;1:m;0:;-"));
+        assert!(!store.try_claim_probe("5:alpha;1:m;6:conn-2;-"), "exact release freed sibling");
+        store.release_probe_identity("5:alpha;1:m;0:;-");
+        store.release_probe_identity("5:alpha;1:m;6:conn-2;-");
+        // Guard drop releases only its own token: an expired claim
+        // reclaimed by a new owner survives the old guard's drop.
+        let old = store.try_claim_probe_guard("5:alpha;1:m;0:;-").expect("claim");
+        {
+            let mut h = store.map.get_mut("probe:5:alpha;1:m;0:;-").unwrap();
+            h.probe_claim_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+        let new = store.try_claim_probe_guard("5:alpha;1:m;0:;-").expect("reclaim after expiry");
+        drop(old);
+        assert!(!store.try_claim_probe("5:alpha;1:m;0:;-"), "stale guard cleared new claim");
+        drop(new);
+        assert!(store.try_claim_probe("5:alpha;1:m;0:;-"), "guard drop releases");
+        store.release_probe_identity("5:alpha;1:m;0:;-");
     }
 
     #[test]
@@ -1617,20 +1822,17 @@ mod breaker_recovery_tests {
         let sibling = "p#conn-2";
         for model in ["m1", "m2"] {
             store.record_model_failure("p", model, FailureKind::RateLimit, false);
-            store.record_account_model_failure(
-                "p",
-                model,
-                account,
-                FailureKind::RateLimit,
-                false,
-            );
+            store.record_account_model_failure("p", model, account, FailureKind::RateLimit, false);
         }
         store.record_account_model_failure("p", "m1", sibling, FailureKind::RateLimit, false);
 
         store.record_success_for_model(account, Some("m1"), None);
 
         assert!(!store.is_model_cooling("p", "m1"));
-        assert_eq!(store.account_model_cooldown_remaining_ms("p", "m1", account), 0);
+        assert_eq!(
+            store.account_model_cooldown_remaining_ms("p", "m1", account),
+            0
+        );
         assert!(
             store.is_model_cooling("p", "m2"),
             "a sibling model's provider-wide cooldown must survive"
@@ -1675,8 +1877,14 @@ mod breaker_recovery_tests {
         store.record_success_for_model(account, Some("m1"), None);
         assert_eq!(store.blocked_remaining_ms(account), 0);
         assert!(!store.is_model_cooling("p", "m1"));
-        assert_eq!(store.account_model_cooldown_remaining_ms("p", "m1", account), 0);
-        assert!(store.is_model_cooling("p", "m2"), "sibling model still cools");
+        assert_eq!(
+            store.account_model_cooldown_remaining_ms("p", "m1", account),
+            0
+        );
+        assert!(
+            store.is_model_cooling("p", "m2"),
+            "sibling model still cools"
+        );
     }
 
     /// A success with no model attached (manual test, search,

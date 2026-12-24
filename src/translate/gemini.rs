@@ -710,6 +710,14 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
             message["citations"] = citations.clone();
         }
         let mut choice = json!({"index": index, "message": message, "finish_reason": finish});
+        if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+            if matches!(fr, "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL") {
+                choice["upstream_finish_reason"] = json!(fr);
+                if let Some(msg) = cand.get("finishMessage").and_then(Value::as_str) {
+                    choice["upstream_finish_message"] = json!(msg);
+                }
+            }
+        }
         if let Some(lp) = cand.get("avgLogprobs") {
             choice["logprobs"] = json!({"content": [], "avg_logprobs": lp});
         }
@@ -741,7 +749,12 @@ pub fn map_gemini_finish(fr: &str) -> &'static str {
         | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" => {
             "content_filter"
         }
-        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => "content_filter",
+        // A malformed/unexpected tool call is a model error, not a
+        // policy refusal: content_filter would tell clients (and the
+        // refusal/cooldown logic) the request was blocked. OpenAI's
+        // finish vocabulary has no error value, so this maps to stop
+        // and callers preserve the upstream reason alongside it.
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => "stop",
         // OTHER/UNSPECIFIED and any novel upstream reason are not safety
         // verdicts: mapping them to content_filter invented a refusal
         // for a benign stop (same rule as the Claude/OpenAI mapping).
@@ -879,6 +892,9 @@ pub fn gemini_stream_to_openai_chunks(
             if let Some(grounding) = cand.get("groundingMetadata") {
                 chunk["choices"][0]["delta"]["annotations"] =
                     json!([{"type": "grounding", "grounding": grounding}]);
+            }
+            if matches!(fr, "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL") {
+                chunk["choices"][0]["upstream_finish_reason"] = json!(fr);
             }
             chunks.push(chunk);
         }
@@ -1181,7 +1197,8 @@ mod tests {
         assert_eq!(map_gemini_finish("STOP"), "stop");
         assert_eq!(map_gemini_finish("MAX_TOKENS"), "length");
         assert_eq!(map_gemini_finish("SAFETY"), "content_filter");
-        assert_eq!(map_gemini_finish("MALFORMED_FUNCTION_CALL"), "content_filter");
+        assert_eq!(map_gemini_finish("MALFORMED_FUNCTION_CALL"), "stop");
+        assert_eq!(map_gemini_finish("UNEXPECTED_TOOL_CALL"), "stop");
         assert_eq!(map_gemini_finish("OTHER"), "stop");
         // An unrecognised finish reason must not claim a clean stop.
         assert_eq!(map_gemini_finish("WEIRD"), "stop");

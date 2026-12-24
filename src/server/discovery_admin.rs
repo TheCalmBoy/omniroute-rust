@@ -239,6 +239,7 @@ pub async fn probe(
     }
 
     let client = match reqwest::Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .timeout(std::time::Duration::from_secs(20))

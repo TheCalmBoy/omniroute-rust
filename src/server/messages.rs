@@ -25,6 +25,9 @@ pub async fn messages(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into_response_for(Format::Claude);
     }
+    if let Err(e) = crate::server::body::require_json_content_type(&headers) {
+        return e.into_response_for(Format::Claude);
+    }
     let mut body: Value = match crate::server::body::parse_json_body(&bytes.0) {
         Ok(b) => b,
         Err(e) => return e.into_response_for(Format::Claude),
@@ -67,6 +70,7 @@ pub async fn messages(
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
         require_parameters: false,
         body_tokens: 0,
+        forward_headers: crate::core::chat_core::protocol_headers_from(&headers),
     };
     let response = handle_chat(state, req).await;
     match redaction {
@@ -87,6 +91,9 @@ pub async fn count_tokens(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into_response_for(Format::Claude);
     }
+    if let Err(e) = crate::server::body::require_json_content_type(&headers) {
+        return e.into_response_for(Format::Claude);
+    }
     let body: Value = match crate::server::body::parse_json_body(&bytes.0) {
         Ok(b) => b,
         Err(e) => return e.into_response_for(Format::Claude),
@@ -98,7 +105,13 @@ pub async fn count_tokens(
         return ApiError::invalid_param("model", "model is required")
             .into_response_for(Format::Claude);
     }
-    if state.parse_model(model).provider.is_none() {
+    // A named combo / auto/* / alias has no provider prefix but is
+    // a real target (the old provider-only check made the combo
+    // scope branch below dead code).
+    if state.parse_model(model).provider.is_none()
+        && crate::router::combo::configured_members(&state, model).is_none()
+        && !crate::core::chat_core::scope_target(&state, model).1
+    {
         return ApiError::invalid_param("model", format!("unknown model: {model}"))
             .into_response_for(Format::Claude);
     }
@@ -119,6 +132,10 @@ pub async fn count_tokens(
                 is_combo,
                 explicit_provider.is_some(),
             ) {
+                return crate::errors::ApiError::model_not_allowed(&entry.name, model)
+                    .into_response_for(Format::Claude);
+            }
+            if candidate_outside_scope(&state, &entry, model) {
                 return crate::errors::ApiError::model_not_allowed(&entry.name, model)
                     .into_response_for(Format::Claude);
             }
@@ -146,4 +163,35 @@ pub async fn count_tokens(
         axum::Json(json!({ "input_tokens": tokens, "omniroute_estimated": true })),
     )
         .into_response()
+}
+
+
+fn candidate_outside_scope(
+    state: &AppState,
+    entry: &crate::server::security::ApiKeyEntry,
+    model: &str,
+) -> bool {
+    // Deny-whole on configured members, same verdict as chat:
+    // hidden/schedule/free-lane pruning must not narrow the combo
+    // for a scoped key, and an unprovable tail denies.
+    if let Some(configured) = crate::router::combo::configured_members(state, model) {
+        return configured.unprovable
+            || configured.members.iter().any(|(provider, member)| {
+                !state.api_keys.admits_candidate(entry, provider, member)
+            });
+    }
+    let parsed = state.parse_model(model);
+    match parsed.provider {
+        Some(provider) => !state.api_keys.admits_candidate(entry, &provider, &parsed.model),
+        // Bare model: judged by the providers that would serve it.
+        // No serving candidate means nothing to widen; the target
+        // check above already judged the bare id itself.
+        None => crate::router::combo::resolve_candidates(state, model)
+            .iter()
+            .any(|candidate| {
+                !state
+                    .api_keys
+                    .admits_candidate(entry, &candidate.provider, &candidate.model)
+            }),
+    }
 }

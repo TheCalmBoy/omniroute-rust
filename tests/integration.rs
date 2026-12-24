@@ -577,6 +577,13 @@ async fn zen_accounts_chat(
         .as_ref()
         .and_then(|plan| plan.get(&token).copied());
     if let Some(remaining) = remaining {
+        if remaining == -2 {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"type":"error","error":{"type":"server_error","message":"mock sibling exploded"}})),
+            )
+                .into_response();
+        }
         if remaining == 0 {
             let mut response = (
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -1159,6 +1166,9 @@ async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
             })
             .unwrap();
     }
+    // Production upsert paths refresh the pool; lane truth reads
+    // the pool snapshot, so the direct store writes above must too.
+    omniroute_rust::server::admin::refresh_account_pool(&state, "opencode-go");
     let gw = spawn_gateway(state).await;
 
     let resp = post_json(
@@ -1967,6 +1977,63 @@ async fn opencode_free_lane_rotates_accounts_and_then_skips_locally() {
         .collect();
     assert!(named.contains(&"account conn-alpha-0001"), "{named:?}");
     assert!(named.contains(&"account conn-bravo-0002"), "{named:?}");
+}
+
+/// BLOCK6 L1 free lane: A=quota 429 rotates, B=500 terminal.
+/// Proven quota must survive B and unlock the quota-only reserve.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn block6_free_rotation_quota_then_500_unlocks_reserve() {
+    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_free_lane_state();
+    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
+    let (mock_base, _seen) = spawn_mock().await;
+    install_free_account_plan(&[("acct-a", 0), ("acct-b", -2)], Some(30));
+    let dir = tempfile::tempdir().unwrap();
+    let state = free_lane_pool_state(
+        dir.path(),
+        &mock_base,
+        &[("conn-alpha-0001", "acct-a"), ("conn-bravo-0002", "acct-b")],
+        |cfg| {
+            cfg.opencode_free_session_fallback = false;
+            cfg.opencode_free_learned_min_samples = 0;
+        },
+    );
+    state.combos.upsert(omniroute_rust::server::combos_admin::ManagedCombo {
+        id: "combo_block6_free".into(),
+        name: "block6-free-reserve".into(),
+        strategy: Some("priority".into()),
+        targets: vec![
+            omniroute_rust::server::combos_admin::ComboTarget {
+                target: "opencode-zen/zen-test-free".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            omniroute_rust::server::combos_admin::ComboTarget {
+                target: "openai-compatible-beta/mock-model".into(),
+                enabled: true,
+                fallback_only_on_quota_exhaustion: true,
+                ..Default::default()
+            },
+        ],
+        enabled: true,
+        ..Default::default()
+    });
+    let gw = spawn_gateway(Arc::new(state)).await;
+    let response = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({
+            "model": "block6-free-reserve",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    assert_eq!(free_account_calls(), vec!["acct-a", "acct-b"], "A quota then B 500");
+    assert_eq!(status, 200, "reserve must dispatch and serve: {body}");
 }
 
 /// Two accounts of the same model answering the daily 429 inside the probe
@@ -2890,12 +2957,13 @@ async fn health_endpoints_and_404_and_401() {
     assert_eq!(h["instance_id"], instance_id);
 
     // Undeclared API action: central permission gate default-denies
-    // (403, JSON shape, never HTML). Known path + wrong method stays
-    // the router's 405 (see error_envelope test).
+    // with the stock 404 unknown_route shape (never HTML, never a
+    // misleading 403). Known path + wrong method stays the
+    // router's 405 (see error_envelope test).
     let r = client.get(format!("{gw}/v1/nope")).send().await.unwrap();
-    assert_eq!(r.status(), 403);
+    assert_eq!(r.status(), 404);
     let e = r.json::<Value>().await.unwrap();
-    assert!(e["error"]["message"].as_str().unwrap().contains("undeclared action"), "{e}");
+    assert_eq!(e["error"]["code"], "unknown_route", "{e}");
 
     // 401 without / with wrong key
     let r = client
@@ -3208,21 +3276,26 @@ async fn provider_scoped_key_cannot_route_outside_its_providers() {
     let body = r.json::<Value>().await.unwrap();
     assert_eq!(body["error"]["code"], "provider_not_allowed", "{body}");
 
-    // Combo naming alpha first must skip to beta, never dispatch alpha.
+    // Combo naming alpha first is denied whole (Pedro call: a scoped
+    // key reaching combo members outside its allowlist is refused,
+    // never silently narrowed to the allowed members).
+    let hits_before = seen.lock().unwrap().clone();
     let r = client
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth(&key)
         .json(&json!({"model": "alpha-then-beta",
             "messages": [{"role": "user", "content": "hi"}]}))
         .send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert!(
-        last_mock_path(&seen).contains("/beta/"),
-        "combo fallback left the provider list: {}",
-        last_mock_path(&seen)
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        hits_before,
+        "denied combo must not dispatch any member"
     );
 
-    // /v1/models hides alpha rows for this key, keeps beta + the combo.
+    // /v1/models hides alpha rows for this key and keeps beta.
+    // The combo is not listed: deny-whole means this key cannot
+    // use it at all, so listing it would invite a certain 403.
     let listed: Value = client
         .get(format!("{gw}/v1/models"))
         .bearer_auth(&key)
@@ -3234,7 +3307,7 @@ async fn provider_scoped_key_cannot_route_outside_its_providers() {
         "alpha models leaked: {ids:?}"
     );
     assert!(ids.iter().any(|id| id.starts_with("openai-compatible-beta/")), "{ids:?}");
-    assert!(ids.contains(&"alpha-then-beta"), "{ids:?}");
+    assert!(!ids.contains(&"alpha-then-beta"), "{ids:?}");
 
     // PATCH narrows/widens via snake_case too; response echoes the list,
     // and the stored record persists it.
@@ -3388,18 +3461,32 @@ async fn expired_api_keys_are_refused_everywhere() {
     );
     let past_ms = 1_000u64; // 1970: expired under any clock
 
-    // POST honours expiresAtMs, and the born-expired key cannot infer.
+    // POST refuses a past expiresAtMs (born-expired keys are a 400).
     let r = client
         .post(format!("{gw}/v1/api-keys"))
         .header("authorization", format!("Bearer {token}"))
         .json(&json!({"name": "stillborn", "expiresAtMs": past_ms}))
         .send().await.unwrap();
+    assert_eq!(r.status(), 400, "past expiry refused on create");
+    // Create with a future expiry, then PATCH it into the past: the
+    // expired key cannot infer.
+    let future_ms = 4_102_444_800_000u64; // 2100
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"name": "stillborn", "expiresAtMs": future_ms}))
+        .send().await.unwrap();
     assert_eq!(r.status(), 201);
     let born = r.json::<Value>().await.unwrap();
-    assert_eq!(born["api_key"]["expiresAtMs"], json!(past_ms));
-    assert_eq!(born["api_key"]["status"], "expired");
+    assert_eq!(born["api_key"]["expiresAtMs"], json!(future_ms));
     let born_key = born["api_key"]["key"].as_str().unwrap().to_string();
     let born_id = born["api_key"]["id"].as_str().unwrap().to_string();
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{born_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"expiresAtMs": past_ms}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
     let status = client
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth(&born_key)
@@ -3883,7 +3970,7 @@ async fn cooled_provider_is_probed_instead_of_reporting_zero_attempts() {
     );
     assert!(
         ALPHA_HITS.load(Ordering::SeqCst) > before + 1,
-        "alpha was not re-probed while cooling down"
+        "alpha was not re-probed while cooling down: {second_body}"
     );
 }
 
@@ -4967,9 +5054,11 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert_eq!(acct["cutoffScope"], "account");
     assert!(acct["windowHits"].is_number());
 
-    // Only connected providers may appear. The runtime snapshot enumerates the
-    // whole registry, so an unfiltered page advertised every built-in provider
-    // and buried the ones the operator actually set up.
+    // Only connected or config-credential providers may appear (the
+    // fixture credentials plus the opted-in free lane). The runtime
+    // snapshot enumerates the whole registry, so an unfiltered page
+    // advertised every built-in provider and buried the ones the
+    // operator actually set up.
     let providers: Vec<&str> = q["accounts"]
         .as_array()
         .unwrap()
@@ -4979,8 +5068,15 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert!(!providers.is_empty(), "the connected provider must be listed");
     for p in &providers {
         assert!(
-            p.starts_with("openai-compatible-"),
-            "unconnected built-in provider leaked into the quota page: {p}"
+            matches!(
+                *p,
+                "openai-compatible-alpha"
+                    | "openai-compatible-beta"
+                    | "anthropic-compatible-zai"
+                    | "opencode"
+                    | "opencode-zen"
+            ),
+            "unconnected built-in provider leaked into the quota page: {p} in {providers:?}"
         );
     }
 

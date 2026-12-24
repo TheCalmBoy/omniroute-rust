@@ -71,3 +71,6 @@ Thumbs.db
 
 # One-shot tooling dir (gh CLI + its credentials); never commit
 .tmp-gh/
+
+# Python tooling bytecode (tools/*.py fixture tests)
+__pycache__/

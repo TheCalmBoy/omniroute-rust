@@ -659,6 +659,16 @@ impl ProxyPool {
         }
     }
 
+    /// Every entry/pin URL (secret-redaction seeding: userinfo in
+    /// these URLs is credential material).
+    pub fn entry_urls(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .chain(self.pins.iter())
+            .map(|e| e.url.clone())
+            .collect()
+    }
+
     /// Replace the pool roster (parity: `proxy_assignments` for a scope,
     /// ordered by `position`). Rotation cursors are preserved so a roster
     /// edit does not reset the deterministic sequence.
@@ -1156,6 +1166,7 @@ fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     }
     let proxy = ProxyUrl::parse(&entry.url)?;
     let mut builder = crate::upstream::executor::with_extra_ca(Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
@@ -1193,6 +1204,7 @@ fn build_worker_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     }
     crate::upstream::executor::with_extra_ca(
         Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
@@ -1604,6 +1616,7 @@ impl EgressPlan {
         let mut plan = self.clone();
         plan.compose()?;
         let mut builder = crate::upstream::executor::with_extra_ca(Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)

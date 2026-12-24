@@ -1886,7 +1886,12 @@ async fn run(
                         .unwrap_or(false);
                     if restored_ok {
                         let mut restored = conn.clone();
-                        let _ = crate::server::admin::apply_connection(state, &mut restored);
+                        if let Err(error) =
+                            crate::server::admin::apply_connection(state, &mut restored)
+                        {
+                            tracing::warn!(%error,
+                                "onboarding rollback: failed to re-apply restored connection");
+                        }
                     }
                 }
                 None => {
@@ -1936,7 +1941,8 @@ async fn run(
             installed_provenance.borrow().as_ref()
         {
             // Corrupt/unreadable doc: helper errors, never overwritten.
-            let _ = update_onboarding_provenance(&state.config.data_dir, |provenance_now| {
+            if let Err(error) =
+                update_onboarding_provenance(&state.config.data_dir, |provenance_now| {
                 if provenance_now.get(&planned_id) == Some(installed_entry) {
                     match prior_entry {
                         Some(entry) => {
@@ -1950,7 +1956,11 @@ async fn run(
                 } else {
                     (false, ())
                 }
-            });
+                })
+            {
+                tracing::warn!(%error,
+                    "onboarding rollback: failed to restore provenance");
+            }
         }
         crate::server::admin::refresh_account_pool(state, &connection_provider);
     };
@@ -2287,6 +2297,7 @@ async fn run(
             Err(e) => {
                 let status = match e {
                     crate::server::combos_admin::ComboUpsertError::DuplicateName(_) => 409,
+                    crate::server::combos_admin::ComboUpsertError::Invalid(_) => 400,
                     crate::server::combos_admin::ComboUpsertError::Persist(_) => 500,
                 };
                 rollback(&state);

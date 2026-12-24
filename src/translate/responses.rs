@@ -80,6 +80,27 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
     if let Some(v) = chat.get("top_logprobs") {
         out["top_logprobs"] = v.clone();
     }
+    for key in [
+        "service_tier",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "store",
+    ] {
+        if let Some(v) = chat.get(key) {
+            if !v.is_null() {
+                out[key] = v.clone();
+            }
+        }
+    }
+    if let Some(verbosity) = chat.get("verbosity") {
+        if !verbosity.is_null() {
+            // Merge with any text.format set below.
+            let mut text = out.get("text").cloned().unwrap_or_else(|| json!({}));
+            text["verbosity"] = verbosity.clone();
+            out["text"] = text;
+        }
+    }
     if let Some(reasoning) = chat.get("reasoning") {
         out["reasoning"] = reasoning.clone();
     } else if let Some(effort) = chat.get("reasoning_effort") {
@@ -91,7 +112,9 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
     if let Some(format) = chat.get("response_format") {
         match format.get("type").and_then(Value::as_str) {
             Some("json_object") => {
-                out["text"] = json!({"format": {"type": "json_object"}});
+                let mut text = out.get("text").cloned().unwrap_or_else(|| json!({}));
+                text["format"] = json!({"type": "json_object"});
+                out["text"] = text;
             }
             Some("json_schema") => {
                 let inner = format.get("json_schema").cloned().unwrap_or(json!({}));
@@ -101,7 +124,9 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
                         fmt[key] = v.clone();
                     }
                 }
-                out["text"] = json!({"format": fmt});
+                let mut text = out.get("text").cloned().unwrap_or_else(|| json!({}));
+                text["format"] = fmt;
+                out["text"] = text;
             }
             _ => {}
         }
@@ -232,6 +257,15 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
         "metadata",
         "parallel_tool_calls",
         "top_logprobs",
+        // Chat has native equivalents for these Responses knobs;
+        // dropping them silently changed tier/caching/safety/store
+        // behaviour behind a 200. Wires that cannot honour them
+        // 400 in unsupported_param_for_wire.
+        "service_tier",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "store",
     ] {
         if let Some(v) = body.get(key) {
             if !v.is_null() {
@@ -275,10 +309,21 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
     if body.get("top_logprobs").is_some() {
         out["logprobs"] = json!(true);
     }
-    if let Some(reasoning) = body.get("reasoning") {
-        out["reasoning"] = reasoning.clone();
-        if let Some(effort) = reasoning.get("effort").and_then(Value::as_str) {
-            out["reasoning_effort"] = json!(effort);
+    // One reasoning spelling only: emitting both the Responses
+    // object and reasoning_effort made strict chat upstreams 400
+    // on the unknown object, and lenient ones guess precedence.
+    // Chat's native form is reasoning_effort. (summary is honoured
+    // on the way back: upstream reasoning returns as the summary.)
+    if let Some(effort) = body
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        .filter(|e| !e.is_empty())
+    {
+        out["reasoning_effort"] = json!(effort);
+    }
+    if let Some(verbosity) = body.pointer("/text/verbosity") {
+        if !verbosity.is_null() {
+            out["verbosity"] = verbosity.clone();
         }
     }
     if let Some(format) = body.pointer("/text/format") {
@@ -434,6 +479,7 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
     let mut text = String::new();
     let mut refusal = String::new();
     let mut reasoning = String::new();
+    let mut annotations: Vec<Value> = Vec::new();
     let mut tool_calls: Vec<Value> = Vec::new();
     if let Some(output) = body.get("output").and_then(|v| v.as_array()) {
         for item in output {
@@ -450,6 +496,7 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
                                 if let Some(value) = part.get("text").and_then(|v| v.as_str()) {
                                     text.push_str(value);
                                 }
+                                annotations.extend(message_annotations(part));
                             }
                         }
                     }
@@ -497,6 +544,9 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
     }
     if !tool_calls.is_empty() {
         message["tool_calls"] = Value::Array(tool_calls);
+    }
+    if !annotations.is_empty() {
+        message["annotations"] = Value::Array(annotations);
     }
     let status = body
         .get("status")
@@ -607,6 +657,114 @@ fn item_id(prefix: &str, response_id: &str) -> String {
     format!("{prefix}_{}", response_id.trim_start_matches("resp_"))
 }
 
+
+/// Normalize citation/annotation shapes from every upstream dialect
+/// into OpenAI annotation objects. Anthropic citations
+/// (`web_search_result_location` / `char_location` / `page_location`
+/// / `content_block_location`), Gemini `citationMetadata` sources
+/// (`uri`/`startIndex`/`endIndex`) and OpenAI `url_citation` all
+/// become `{type:"url_citation", url_citation:{url,title,
+/// start_index,end_index,...}}`, preserving dialect extras
+/// (`cited_text`, `encrypted_index`, document indices, license) so
+/// attribution clients lose nothing. Shapes with no URL (Gemini
+/// grounding, file citations) pass through verbatim rather than
+/// being dropped for not fitting the url_citation mould.
+pub fn normalize_annotations(value: &Value) -> Vec<Value> {
+    let items: Vec<Value> = match value {
+        Value::Array(a) => a.clone(),
+        Value::Object(o) => {
+            if let Some(sources) = o
+                .get("citationSources")
+                .or_else(|| o.get("citation_sources"))
+                .and_then(Value::as_array)
+            {
+                sources.clone()
+            } else {
+                vec![value.clone()]
+            }
+        }
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("url_citation")
+            && item.get("url_citation").is_some()
+        {
+            out.push(item);
+            continue;
+        }
+        let url = item
+            .get("url")
+            .or_else(|| item.get("uri"))
+            .or_else(|| item.pointer("/url_citation/url"))
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty());
+        let Some(url) = url else {
+            // Grounding/file/other annotation shapes: keep verbatim.
+            if item.is_object() {
+                out.push(item);
+            }
+            continue;
+        };
+        let mut citation = json!({"url": url});
+        let title = item
+            .get("title")
+            .or_else(|| item.pointer("/url_citation/title"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        citation["title"] = json!(title);
+        for (dst, keys) in [
+            ("start_index", &["start_index", "startIndex", "start_char_index"][..]),
+            ("end_index", &["end_index", "endIndex", "end_char_index"][..]),
+        ] {
+            let v = keys
+                .iter()
+                .find_map(|k| item.get(k).and_then(Value::as_i64))
+                .unwrap_or(0);
+            citation[dst] = json!(v);
+        }
+        for key in [
+            "cited_text",
+            "encrypted_index",
+            "document_index",
+            "document_title",
+            "start_page_number",
+            "end_page_number",
+            "start_block_index",
+            "end_block_index",
+            "license",
+            "publication_date",
+        ] {
+            if let Some(v) = item.get(key) {
+                if !v.is_null() {
+                    citation[key] = v.clone();
+                }
+            }
+        }
+        if let Some(ty) = item.get("type").and_then(Value::as_str) {
+            if ty != "url_citation" {
+                citation["source_type"] = json!(ty);
+            }
+        }
+        out.push(json!({"type": "url_citation", "url_citation": citation}));
+    }
+    out
+}
+
+/// Annotations carried by a Chat message/delta in any dialect:
+/// `annotations` (OpenAI/Gemini grounding) plus `citations`
+/// (Anthropic array or Gemini citationMetadata object).
+pub fn message_annotations(message: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(a) = message.get("annotations") {
+        out.extend(normalize_annotations(a));
+    }
+    if let Some(c) = message.get("citations") {
+        out.extend(normalize_annotations(c));
+    }
+    out
+}
+
 /// Convert a Chat Completions response into an OpenAI Responses object.
 pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
     let choice = chat
@@ -644,13 +802,14 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
             "status": "completed"
         }));
     }
-    if !text.is_empty() {
+    let annotations = message_annotations(&message);
+    if !text.is_empty() || !annotations.is_empty() {
         output.push(json!({
             "type": "message",
             "id": item_id("msg", &response_id),
             "role": "assistant",
             "status": "completed",
-            "content": [{"type": "output_text", "text": text, "annotations": []}]
+            "content": [{"type": "output_text", "text": text, "annotations": annotations}]
         }));
     }
     if let Some(refusal) = message
@@ -764,6 +923,21 @@ impl ResponsesToOpenaiStream {
                         self.created,
                         &self.model,
                         json!({"content": value}),
+                        None,
+                    )]
+                }
+            }
+            "response.output_text.annotation.added" => {
+                let annotation = data.get("annotation").cloned().unwrap_or(Value::Null);
+                let annotations = normalize_annotations(&Value::Array(vec![annotation]));
+                if annotations.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![crate::translate::gemini::openai_chunk(
+                        &id,
+                        self.created,
+                        &self.model,
+                        json!({"annotations": annotations}),
                         None,
                     )]
                 }
@@ -898,6 +1072,7 @@ pub struct ResponsesStreamState {
     reasoning: String,
     reasoning_output_index: Option<i64>,
     message_output_index: Option<i64>,
+    annotations: Vec<Value>,
     next_output_index: i64,
     tools: std::collections::BTreeMap<i64, ResponseToolStream>,
     usage: Option<Value>,
@@ -966,6 +1141,36 @@ impl ResponsesStreamState {
         if let Some(choice) = chunk.pointer("/choices/0") {
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.finish_reason = Some(reason.to_string());
+            }
+            // Citations/annotations ride the delta (OpenAI), the
+            // message (folded chunks), or a citations field
+            // (Anthropic/Gemini dialects): collect all, emit
+            // annotation.added when the message item is open, and
+            // carry the full set on the terminal frames.
+            let mut new_annotations = Vec::new();
+            if let Some(delta) = choice.get("delta") {
+                new_annotations.extend(message_annotations(delta));
+            }
+            if let Some(message) = choice.get("message") {
+                new_annotations.extend(message_annotations(message));
+            }
+            for annotation in new_annotations {
+                if self.annotations.contains(&annotation) {
+                    continue;
+                }
+                let annotation_index = self.annotations.len() as i64;
+                self.annotations.push(annotation.clone());
+                if let Some(output_index) = self.message_output_index {
+                    out.push(json!({
+                        "type": "response.output_text.annotation.added",
+                        "item_id": item_id("msg", response_id),
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "annotation_index": annotation_index,
+                        "sequence_number": seq(),
+                        "annotation": annotation
+                    }));
+                }
             }
             // Thinking precedes content: open the reasoning item on the first
             // reasoning delta and stream its summary text.
@@ -1180,7 +1385,7 @@ impl ResponsesStreamState {
                     "type": "response.output_item.done",
                     "output_index": output_index,
                     "sequence_number": seq(),
-                    "item": {"type": "message", "id": item_id("msg", response_id), "role": "assistant", "status": item_status, "content": [{"type": "output_text", "text": self.text, "annotations": []}]}
+                    "item": {"type": "message", "id": item_id("msg", response_id), "role": "assistant", "status": item_status, "content": [{"type": "output_text", "text": self.text, "annotations": self.annotations}]}
                 }));
             }
             for tool in self.tools.values() {
@@ -1222,10 +1427,10 @@ impl ResponsesStreamState {
                     "summary": [{"type": "summary_text", "text": self.reasoning}]
                 }));
             }
-            if self.message_output_index.is_some() {
+            if self.message_output_index.is_some() || !self.annotations.is_empty() {
                 output.push(json!({
                     "type": "message", "id": item_id("msg", response_id), "role": "assistant", "status": item_status,
-                    "content": [{"type": "output_text", "text": self.text, "annotations": []}]
+                    "content": [{"type": "output_text", "text": self.text, "annotations": self.annotations}]
                 }));
             }
             for tool in self.tools.values() {
@@ -1307,6 +1512,46 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}]
         }));
         assert_eq!(responses["reasoning"]["effort"], "high");
+    }
+
+    #[test]
+    fn responses_params_forward_and_reasoning_single_form() {
+        let chat = responses_request_to_chat(&json!({
+            "model": "m", "input": "hi",
+            "service_tier": "flex", "prompt_cache_key": "k",
+            "safety_identifier": "s", "store": true,
+            "text": {"verbosity": "low"},
+            "reasoning": {"effort": "high", "summary": "auto"}
+        }));
+        assert_eq!(chat["service_tier"], "flex");
+        assert_eq!(chat["prompt_cache_key"], "k");
+        assert_eq!(chat["safety_identifier"], "s");
+        assert_eq!(chat["store"], true);
+        assert_eq!(chat["verbosity"], "low");
+        assert_eq!(chat["reasoning_effort"], "high");
+        assert!(chat.get("reasoning").is_none(), "{chat}");
+    }
+
+    #[test]
+    fn chat_annotations_survive_into_responses_output() {
+        let resp = chat_response_to_responses(
+            &json!({
+                "id": "chatcmpl-1", "created": 1, "model": "m",
+                "choices": [{"message": {"role": "assistant", "content": "fact",
+                    "annotations": [{"type": "url_citation", "url_citation": {
+                        "url": "https://example.com", "title": "Ex",
+                        "start_index": 0, "end_index": 4}}],
+                    "citations": {"citationSources": [{
+                        "uri": "https://gemini.example", "startIndex": 0, "endIndex": 4}]}},
+                    "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }),
+            "m",
+        );
+        let ann = &resp["output"][0]["content"][0]["annotations"];
+        assert_eq!(ann.as_array().unwrap().len(), 2, "{ann}");
+        assert_eq!(ann[0]["url_citation"]["url"], "https://example.com");
+        assert_eq!(ann[1]["url_citation"]["url"], "https://gemini.example");
     }
 
     #[test]

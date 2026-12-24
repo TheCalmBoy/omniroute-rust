@@ -386,7 +386,7 @@ impl OAuthRuntime {
                 ApiError::new(404, format!("connection '{connection_id}' not found"))
             })?;
         let resolved = self.resolve_sign_in(&conn)?;
-        crate::server::providers_admin::validate_base_url(
+        crate::server::providers_admin::validate_token_url(
             &resolved.token_url,
             conn.token_ssrf_policy(),
         )
@@ -646,7 +646,7 @@ impl OAuthRuntime {
                 "connection became operator-tier during sign-in; start sign-in again as operator",
             ));
         }
-        crate::server::providers_admin::validate_base_url(
+        crate::server::providers_admin::validate_token_url(
             &flow.token_url,
             conn.token_ssrf_policy(),
         )
@@ -842,7 +842,7 @@ impl OAuthRuntime {
                 )))
             }
         };
-        crate::server::providers_admin::validate_base_url(&endpoint, conn.token_ssrf_policy())
+        crate::server::providers_admin::validate_token_url(&endpoint, conn.token_ssrf_policy())
             .map_err(|e| {
                 ApiError::new(
                     400,

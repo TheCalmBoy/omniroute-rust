@@ -126,11 +126,9 @@ fn secure_cookie_suffix(
     remote: std::net::SocketAddr,
     headers: &HeaderMap,
 ) -> &'static str {
-    if headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
-        && crate::server::auth::is_trusted_proxy_peer(remote.ip(), &state.config.trusted_proxies)
+    if crate::server::auth::forwarded_proto(remote, headers, &state.config.trusted_proxies)
+        .as_deref()
+        == Some("https")
     {
         "; Secure"
     } else {
@@ -152,7 +150,7 @@ pub async fn login(
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
         Err(e) => {
-            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into()
+            return crate::errors::ApiError::new(400, crate::plain_json_error(&e)).into()
         }
     };
     let Some(object) = body.as_object() else {
@@ -173,12 +171,12 @@ pub async fn login(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let exempt_global =
+    let direct_loopback =
         crate::server::auth::effectively_loopback(remote, &headers);
     // Check-and-count atomically, before verification: a parallel
     // burst must not overshoot the lockout threshold while PBKDF2
     // verifications are in flight. Settled exactly once below.
-    if let Err(retry_after) = state.auth.reserve_login_attempt(client, now, exempt_global) {
+    if let Err(retry_after) = state.auth.reserve_login_attempt(client, now, direct_loopback) {
         // Name the wait in the body too: dashboard/clients that
         // ignore `Retry-After` otherwise retry blindly.
         let mut resp: axum::response::Response = crate::errors::ApiError::new(
@@ -196,7 +194,7 @@ pub async fn login(
         return resp;
     }
     if state.auth.is_redacted_placeholder_password() {
-        state.auth.release_login_attempt(client, exempt_global);
+        state.auth.release_login_attempt(client, direct_loopback);
         return crate::errors::ApiError::new(
             503,
             "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set",
@@ -204,7 +202,7 @@ pub async fn login(
         .into();
     }
     if let Some(load_error) = state.auth.load_error() {
-        state.auth.release_login_attempt(client, exempt_global);
+        state.auth.release_login_attempt(client, direct_loopback);
         return crate::errors::ApiError::new(503, load_error.to_string()).into();
     }
     // CHANGEME restricted: loopback only, proxy-aware (a same-host
@@ -213,7 +211,7 @@ pub async fn login(
         && state.auth.is_default_password()
         && !crate::server::auth::effectively_loopback(remote, &headers)
     {
-        // The reservation already counted this attempt.
+        state.auth.release_login_attempt(client, direct_loopback);
         state.audit("auth.login", "default password refused from non-loopback", false);
         return crate::errors::ApiError::new(
             403,
@@ -222,7 +220,7 @@ pub async fn login(
         .into();
     }
     if !state.auth.try_begin_verify() {
-        state.auth.release_login_attempt(client, exempt_global);
+        state.auth.release_login_attempt(client, direct_loopback);
         let mut resp: axum::response::Response =
             crate::errors::ApiError::new(429, "too many concurrent login attempts").into();
         resp.headers_mut().insert(
@@ -239,19 +237,19 @@ pub async fn login(
             // Correct password, unpersistable session: not a failed
             // login, so refund the reservation instead of counting
             // it toward lockout.
-            state.auth.release_login_attempt(client, exempt_global);
+            state.auth.release_login_attempt(client, direct_loopback);
             state.audit("auth.login", "session persist failed", false);
             return crate::errors::ApiError::new(500, e).into();
         }
     };
     match verified {
         Some(token) => {
-            state.auth.record_successful_login_identity(client, exempt_global);
+            state.auth.record_successful_login_identity(client, direct_loopback);
             let secure = secure_cookie_suffix(&state, remote, &headers);
             let cookie = format!(
                 "omniroute_session={token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Strict{secure}"
             );
-            state.audit("auth.login", "password accepted", true);
+            state.audit_as("operator-session", "auth.login", "password accepted", true);
             (
                 axum::http::StatusCode::OK,
                 [
@@ -370,9 +368,7 @@ pub async fn change_password(
         crate::server::auth::session_token(&headers)
             .filter(|t| state.auth.session_valid(t))
     };
-    let open_dev = state.config.api_key.is_none()
-        && state.api_keys.list().iter().all(|k| !k.enabled)
-        && !state.auth.login_enabled;
+    let open_dev = crate::server::auth::open_dev_default(&state);
     if session.is_none() && !open_dev {
         return crate::errors::ApiError::new(
             403,
@@ -442,6 +438,32 @@ pub async fn change_password(
         }
         state.auth.record_successful_reconfirm();
     }
+    // One gated composite (Eli BLOCK7 minor): password change,
+    // vault force-lock, and admin-key revocation must not let a
+    // restore interleave — ungated, a restore landing between
+    // the change and the revocation had its restored admin
+    // keys revoked by a rotation that predated them, and a
+    // stale vault unlock could land after the change but
+    // before the force-lock. Each step reenters the gate.
+    let _writer_gate = crate::server::backup::restore_writer_gate();
+    // Open-dev sibling (Eli BLOCK8): a session proof is
+    // rechecked with the generation inside change_password,
+    // but the no-session open-dev proof was only checked
+    // before the gate wait. A restore/first-key creation that
+    // closed the unconfigured default while this change queued
+    // must not let it rotate the now-configured password.
+    if session.is_none() && !crate::server::auth::open_dev_default(&state) {
+        state.audit(
+            "auth.change_password",
+            "stale open-dev proof refused; password unchanged",
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "the unconfigured local-dev default no longer applies; log in and retry",
+        )
+        .into();
+    }
     let sessions_degraded = match state
         .auth
         .change_password(new_password, session.as_deref(), generation)
@@ -478,6 +500,7 @@ pub async fn change_password(
         Ok(n) => (n, None),
         Err(e) => (0, Some(e)),
     };
+    drop(_writer_gate);
     let partial = sessions_degraded || revoke_error.is_some();
     state.audit(
         "auth.change_password",
@@ -551,7 +574,10 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
         "dailyUsageLimitUsd": k.daily_usage_limit_usd,
         "weeklyUsageLimitUsd": k.weekly_usage_limit_usd,
         "chaosModeEnabled": k.chaos_mode_enabled,
-        "enabled": k.enabled, "created_at_ms": k.created_at_ms,
+        "enabled": k.enabled,
+        "active": k.is_active_at(crate::server::security::now_ms()),
+        "expired": k.is_expired_at(crate::server::security::now_ms()),
+        "created_at_ms": k.created_at_ms,
         "last_used_at_ms": k.last_used_at_ms, "total_requests": k.total_requests,
         "type": k.key_type, "expiresAtMs": k.expires_at_ms, "cost_usd": k.cost_usd,
         "dailySpentUsd": k.spend_view(crate::server::security::now_ms()).0,
@@ -676,6 +702,8 @@ fn patch_response(
             "ok": true,
             "id": id,
             "enabled": e.enabled,
+            "active": e.is_active_at(crate::server::security::now_ms()),
+            "expired": e.is_expired_at(crate::server::security::now_ms()),
             "role": e.role,
             "type": e.key_type,
             "key": {
@@ -740,6 +768,10 @@ pub async fn api_keys_create(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Proof captured before authorization (Eli BLOCK8): the
+    // writer below waits on the restore gate inside `mutate`, so
+    // the proof is rechecked inside that gate before minting.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -842,9 +874,8 @@ pub async fn api_keys_create(
             .into();
         }
     }
-    // validate name (parity: MAX 200 chars)
-    if name.chars().count() > 200 {
-        return crate::errors::ApiError::new(400, "name too long (max 200)").into();
+    if let Err(e) = crate::validate_stored_name("name", name, 200) {
+        return crate::errors::ApiError::new(400, e).into();
     }
     // Same scoping rules as PATCH: an unknown mode or a malformed list must be
     // rejected here rather than silently create a key that behaves as "all".
@@ -883,6 +914,19 @@ pub async fn api_keys_create(
         ("allowedProviders", "allowed_providers"),
     ] {
         if let Some(arr) = scoping_arr(camel, snake) {
+            if arr.len() > 1024
+                || arr.iter().any(|v| {
+                    v.as_str().is_some_and(|s| {
+                        s.chars().count() > 200 || s.chars().any(|c| c.is_control())
+                    })
+                })
+            {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{snake} accepts at most 1024 entries of 200 characters"),
+                )
+                .into();
+            }
             if arr.iter().any(|v| v.as_str().is_none()) {
                 return crate::errors::ApiError::new(
                     400,
@@ -931,6 +975,13 @@ pub async fn api_keys_create(
         Ok(v) => v,
         Err(e) => return e.into(),
     };
+    if expires_at_ms.is_some_and(|at| at <= crate::server::security::now_ms()) {
+        return crate::errors::ApiError::new(
+            400,
+            "expiresAtMs is in the past; the key would be born expired",
+        )
+        .into();
+    }
     for field in [
         "dailyUsageLimitUsd", "daily_usage_limit_usd",
         "weeklyUsageLimitUsd", "weekly_usage_limit_usd",
@@ -968,6 +1019,27 @@ pub async fn api_keys_create(
             .or_else(|| body.get(snake))
             .and_then(|x| x.as_f64())
     };
+    // Gate + proof recheck (Eli BLOCK8), held across the mint
+    // and the enabled=false follow-up write: a session evicted
+    // or an open-dev default closed by a restore/rotation that
+    // landed while this create queued must not mint a key on
+    // the restored state. (Admin proofs never reach here:
+    // require_not_admin_key above refused them.)
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "api_key.create",
+            "stale credential proof refused; no key created",
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
     let entry = match state.api_keys.try_create_scoped(
         name,
         role,
@@ -997,6 +1069,7 @@ pub async fn api_keys_create(
     } else {
         entry
     };
+    drop(writer_gate);
     state.audit(
         "api_key.create",
         format!(
@@ -1022,6 +1095,9 @@ pub async fn api_keys_update(
     Path(id): Path<String>,
     bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Proof captured before authorization (Eli BLOCK8); see
+    // api_keys_create.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -1075,7 +1151,11 @@ pub async fn api_keys_update(
     }
     if let Some(v) = body.get("name") {
         match v.as_str() {
-            Some(n) if !n.trim().is_empty() && n.chars().count() <= 200 => {}
+            Some(n) if !n.trim().is_empty() => {
+                if let Err(e) = crate::validate_stored_name("name", n, 200) {
+                    return crate::errors::ApiError::new(400, e).into();
+                }
+            }
             _ => {
                 return crate::errors::ApiError::new(
                     400,
@@ -1192,9 +1272,15 @@ pub async fn api_keys_update(
         }
         for field in ["allowed_models", "allowed_combos", "allowed_providers"] {
             if let Some(list) = body.get(field) {
-                let valid = list
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(|v| v.is_string()));
+                let valid = list.as_array().is_some_and(|items| {
+                    items.len() <= 1024
+                        && items.iter().all(|v| {
+                            v.as_str().is_some_and(|s| {
+                                s.chars().count() <= 200
+                                    && !s.chars().any(|c| c.is_control())
+                            })
+                        })
+                });
                 if !valid {
                     return crate::errors::ApiError::new(
                         400,
@@ -1218,13 +1304,35 @@ pub async fn api_keys_update(
     if let Err(e) = parse_expires_at_ms(&body) {
         return e.into();
     }
+    // Gate + proof recheck (Eli BLOCK8), held across the
+    // checked patch: a queued PATCH must not land after a
+    // restore/rotation revoked the session or admin key that
+    // authorized it. The admin classification comes from the
+    // rechecked proof, never a bool captured before the gate
+    // wait — a revoked admin key must not fall through to the
+    // operator widening allowance, and a still-current admin
+    // key keeps the tighten-only check below.
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "api_key.update",
+            format!("id={id} stale credential proof refused; key unchanged"),
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
+    let admin_credential = proof.as_ref().is_some_and(|proof| proof.is_admin());
     // Check-and-apply atomically in the store: every stateful
     // gate below judges the exact entry the patch lands on.
     // Separate reveal-then-write let a stale admin no-op
     // (enabled:true on an enabled key) land after an operator
     // tightening and silently undo it.
-    let admin_credential =
-        crate::server::auth::is_admin_key_credential(&state, &headers);
     let body_for_check = body.clone();
     let checked = state.api_keys.update_fields_checked(&id, &body, |existing| {
         let body = &body_for_check;
@@ -1253,7 +1361,17 @@ pub async fn api_keys_update(
         }
         if admin_credential {
             let existing = Some(existing);
-            let widens = body.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+            // Renaming is an identity change (audit/requester
+            // attribution follows the name): an admin key must not
+            // rename any key, operator's included — same ownership
+            // split as reveal/rotate/delete.
+            let widens = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|name| {
+                    existing.as_ref().is_none_or(|e| e.name != name)
+                })
+                || body.get("enabled").and_then(|v| v.as_bool()) == Some(true)
                 && existing.as_ref().is_some_and(|e| !e.enabled)
                 || body.get("model_access_mode").and_then(|v| v.as_str()) == Some("all")
                     && existing
@@ -1337,6 +1455,7 @@ pub async fn api_keys_update(
             return crate::errors::ApiError::new(500, e).into();
         }
     };
+    drop(writer_gate);
     if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
         state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true);
     }
@@ -1382,20 +1501,35 @@ pub async fn api_keys_revoke(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    // Proof captured before authorization (Eli BLOCK8); see
+    // api_keys_create.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    if state
-        .api_keys
-        .reveal(&id)
-        .is_some_and(|entry| entry.role == "admin")
+    if let Err(e) =
+        crate::server::auth::require_not_admin_key(&state, &headers, "revoking an API key")
     {
-        if let Err(e) =
-            crate::server::auth::require_not_admin_key(&state, &headers, "revoking an admin API key")
-        {
-            return e.into();
-        }
+        return e.into();
     }
+    // Gate + proof recheck (Eli BLOCK8): a queued revoke must
+    // not delete a restored key after the authorizing session
+    // was evicted by the restore/rotation it waited out.
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "api_key.revoke",
+            format!("id={id} stale credential proof refused; key unchanged"),
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
     let revoked = match state.api_keys.revoke(&id) {
         Ok(revoked) => revoked,
         Err(e) => {
@@ -1403,6 +1537,7 @@ pub async fn api_keys_revoke(
             return crate::errors::ApiError::new(500, e).into();
         }
     };
+    drop(writer_gate);
     if revoked {
         state.audit("api_key.revoke", format!("id={id}"), true);
         (
@@ -1430,6 +1565,9 @@ fn conn_json_reveal(c: &ProviderConnection, reveal_key: bool) -> Value {
             None => Value::Null,
         },
         "apiKeyFull": reveal_key && c.api_key.as_ref().is_some_and(|k| !k.trim().is_empty()),
+        "credentialConfigured": c.api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
+            || c.oauth.access_token.as_ref().is_some_and(|t| !t.trim().is_empty())
+            || c.oauth.refresh_token.as_ref().is_some_and(|t| !t.trim().is_empty()),
         "baseUrl": c.base_url, "allowInternal": c.allow_internal_effective(),
         "allowInternalInferred": c.allow_internal_inferred,
         "allowInternalTokenUrl": c.allow_internal_token_url, "apiType": c.api_type,
@@ -1991,23 +2129,22 @@ fn spec_bare(spec: &str) -> String {
 }
 
 pub(crate) fn model_spec_touches_internal(state: &AppState, spec: &str) -> bool {
-    model_spec_touches_internal_seen(state, spec, &mut Vec::new())
+    model_spec_touches_internal_seen(state, spec, &mut std::collections::HashSet::new())
 }
 
 fn model_spec_touches_internal_seen(
     state: &AppState,
     spec: &str,
-    seen: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
 ) -> bool {
     // Seen is keyed by the raw spelling, tagged by kind: the same
     // normalized name can be a public alias key and an internal
     // combo name, and each identity must be judged on its own.
     let raw = spec.trim().to_string();
     let seen_key = format!("spec:{raw}");
-    if raw.is_empty() || seen.iter().any(|s| s == &seen_key) {
+    if raw.is_empty() || !seen.insert(seen_key) {
         return false;
     }
-    seen.push(seen_key);
     let normalized = normalize_model_spec(&raw);
     let spec = normalized.as_str();
     let spellings = spec_spellings(&raw);
@@ -2035,8 +2172,14 @@ fn model_spec_touches_internal_seen(
     // so declared identities are judged too.
     let combo_name = bare;
     let declares = |models: &[String], providers: &[String]| {
-        models.iter().any(|m| spellings.iter().any(|sp| sp == m))
-            || providers.iter().any(|spec| {
+        models
+            .iter()
+            .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+            .any(|m| spellings.iter().any(|sp| sp == m))
+            || providers
+                .iter()
+                .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+                .any(|spec| {
                 crate::router::combo::parse_provider_spec(spec)
                     .1
                     .is_some_and(|m| spellings.iter().any(|sp| sp == &m))
@@ -2063,6 +2206,7 @@ fn model_spec_touches_internal_seen(
                 .providers
                 .iter()
                 .chain(combo.models.iter())
+                .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
                 .cloned()
                 .collect::<Vec<_>>();
             if specs
@@ -2122,20 +2266,23 @@ pub(crate) fn combo_touches_internal(
     state: &AppState,
     combo: &crate::server::combos_admin::ManagedCombo,
 ) -> bool {
-    combo_touches_internal_seen(state, combo, &mut Vec::new())
+    combo_touches_internal_seen(state, combo, &mut std::collections::HashSet::new())
 }
 
 fn combo_touches_internal_seen(
     state: &AppState,
     combo: &crate::server::combos_admin::ManagedCombo,
-    seen: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
 ) -> bool {
     let combo_name = format!("combo:{}:{}", combo.id, combo.name);
-    if seen.iter().any(|s| s == &combo_name) {
+    if !seen.insert(combo_name) {
         return false;
     }
-    seen.push(combo_name);
-    for target in &combo.targets {
+    for target in combo
+        .targets
+        .iter()
+        .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+    {
         if target
             .connection_id
             .as_deref()
@@ -2153,6 +2300,7 @@ fn combo_touches_internal_seen(
         .providers
         .iter()
         .chain(combo.models.iter())
+        .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
         .any(|spec| model_spec_touches_internal_seen(state, spec, seen))
 }
 
@@ -2515,11 +2663,17 @@ pub async fn provider_connections_create(
     }
     let raw: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(e) => return crate::errors::ApiError::new(400, format!("invalid body: {e}")).into(),
+        Err(e) => return crate::errors::ApiError::new(400, crate::plain_json_error(&e)).into(),
     };
     let mut conn = match serde_json::from_value::<ProviderConnection>(raw.clone()) {
         Ok(c) => c,
-        Err(e) => return crate::errors::ApiError::new(400, format!("invalid body: {e}")).into(),
+        Err(_) => {
+            return crate::errors::ApiError::new(
+                400,
+                "provider-connection body has a field with the wrong type",
+            )
+            .into()
+        }
     };
     if conn.provider.is_empty() {
         return crate::errors::ApiError::new(400, "missing required field: provider").into();
@@ -2587,6 +2741,10 @@ pub async fn provider_connections_create(
     if conn.name.is_empty() {
         conn.name = conn.provider.clone();
     }
+    if let Err(e) = crate::validate_stored_name("name", &conn.name, 200) {
+        return crate::errors::ApiError::new(400, e).into();
+    }
+    let provider_was_known = state.registry.get(&conn.provider).is_some();
     // Distinguish "field absent" (a new account, inherit) from "explicit []"
     // (the operator cleared the mask) — serde alone cannot tell them apart.
     let requested_hidden = raw
@@ -2760,9 +2918,27 @@ pub async fn provider_connections_create(
         }
     }
     spawn_connection_sync(&state, &headers, conn.clone());
+    let mut warnings: Vec<String> = Vec::new();
+    if !provider_was_known && conn.effective_custom_kind().is_some() {
+        warnings.push(format!(
+            "provider '{}' is not in the registry; it was registered as a custom {}-compatible provider",
+            conn.provider,
+            conn.effective_custom_kind().map(|k| k.as_str()).unwrap_or("")
+        ));
+    }
+    if conn.enabled
+        && conn.api_key.as_ref().is_none_or(|k| k.trim().is_empty())
+        && conn.oauth.access_token.as_ref().is_none_or(|t| t.trim().is_empty())
+        && conn.oauth.refresh_token.as_ref().is_none_or(|t| t.trim().is_empty())
+    {
+        warnings.push(
+            "this connection is enabled with no credential configured; it will only work for keyless providers"
+                .to_string(),
+        );
+    }
     (
         axum::http::StatusCode::CREATED,
-        axum::Json(json!({ "connection": conn_json(&conn) })),
+        axum::Json(json!({ "connection": conn_json(&conn), "warnings": warnings })),
     )
         .into_response()
 }
@@ -2807,6 +2983,9 @@ pub async fn provider_connections_update(
             .map(str::to_string);
     }
     if let Some(n) = body.get("name").and_then(|x| x.as_str()) {
+        if let Err(e) = crate::validate_stored_name("name", n, 200) {
+            return crate::errors::ApiError::new(400, e).into();
+        }
         conn.name = n.to_string();
     }
     // Wrong-typed fields are 400s: `enabled:"false"` must not enable,
@@ -3065,7 +3244,10 @@ pub async fn provider_connections_update(
         let mut extras = state.provider_connections.extras(&conn.id);
         if extras.probe_model.is_some() {
             extras.probe_model = None;
-            let _ = state.provider_connections.set_extras(&conn.id, extras);
+            if let Err(error) = state.provider_connections.set_extras(&conn.id, extras) {
+                tracing::warn!(%error, connection = %conn.id,
+                    "failed to clear stale probe model from connection extras");
+            }
         }
     }
     refresh_account_pool(&state, &conn.provider);
@@ -3302,7 +3484,7 @@ pub fn apply_connection(
         } else {
             crate::server::providers_admin::SsrfPolicy::AllowInternal
         };
-        crate::server::providers_admin::validate_base_url(token_url, policy)
+        crate::server::providers_admin::validate_token_url(token_url, policy)
         .map_err(|e| format!("connection '{}' has an invalid oauth tokenUrl: {e}", conn.id))?;
     }
     if let Some(method) = conn
@@ -3741,7 +3923,7 @@ pub async fn provider_connections_batch_models_visibility(
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(body) => body,
         Err(e) => {
-            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into();
+            return crate::errors::ApiError::new(400, crate::plain_json_error(&e)).into();
         }
     };
     let request = match parse_batch_visibility(&body) {
@@ -4279,7 +4461,8 @@ fn metadata_from_model(
     value: &serde_json::Value,
 ) -> crate::registry::ModelMetadata {
     let limit = value.get("limit");
-    let context_window = positive_i64(value.get("contextWindow"))
+    let context_window = positive_i64(value.get("contextLength"))
+        .or_else(|| positive_i64(value.get("contextWindow")))
         .or_else(|| positive_i64(value.get("context_window")))
         .or_else(|| positive_i64(value.get("context_length")))
         .or_else(|| positive_i64(value.get("max_input_tokens")))
@@ -4723,7 +4906,7 @@ pub async fn probe_connection_with_model_budget(
     // a canonical `ses_*` session. A probe that skips that contract gets
     // `403 FreeTierError`, a false alarm about the operator's connection.
     let free_lane = crate::opencode_free::is_free_lane_provider(&conn.provider)
-        && crate::opencode_free::decide(&model, &conn.provider).allowed;
+        && crate::opencode_free::free_lane_eligible(&model, &conn.provider);
     if free_lane && !state.free_lane_enabled() {
         // A test message is egress like any other: the built-in lane does
         // not dial opencode.ai until the operator opts in.
@@ -5767,7 +5950,12 @@ pub async fn provider_connections_test(
                 if verdict == "proven" {
                     let mut extras = state.provider_connections.extras(&conn.id);
                     extras.probe_model = Some(model.clone());
-                    let _ = state.provider_connections.set_extras(&conn.id, extras);
+                    if let Err(error) =
+                        state.provider_connections.set_extras(&conn.id, extras)
+                    {
+                        tracing::warn!(%error, connection = %conn.id,
+                            "failed to persist proven probe model");
+                    }
                 }
                 (
                     ok || verdict == "valid_quota",
@@ -5798,8 +5986,15 @@ pub async fn provider_connections_test(
         json!(classify_test_failure(status, &detail))
     };
     let default_message_model = candidates.first().map(|c| c.model.clone());
+    let detail = if conn.enabled {
+        detail
+    } else {
+        format!(
+            "{detail}; note: this account is disabled and will not serve traffic until enabled"
+        )
+    };
     // Classify on the full detail; display a bounded copy.
-    let detail: String = detail.chars().take(300).collect();
+    let detail: String = detail.chars().take(400).collect();
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
@@ -5814,6 +6009,7 @@ pub async fn provider_connections_test(
             "verdict": verdict,
             "messageCandidates": message_candidates_json(&candidates),
             "defaultMessageModel": default_message_model,
+            "enabled": conn.enabled,
         })),
     )
         .into_response()
@@ -6478,6 +6674,9 @@ pub async fn api_keys_rotate(
     Path(id): Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
+    // Proof captured before authorization (Eli BLOCK8); see
+    // api_keys_create.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -6486,7 +6685,27 @@ pub async fn api_keys_rotate(
     {
         return e.into();
     }
-    match state.api_keys.rotate(&id) {
+    // Gate + proof recheck (Eli BLOCK8), before rotate marks
+    // the key in flight: a queued rotate must not mint a fresh
+    // secret for a restored key under an evicted session.
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "api_key.rotate",
+            format!("id={id} stale credential proof refused; key unchanged"),
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
+    let rotated = state.api_keys.rotate(&id);
+    drop(writer_gate);
+    match rotated {
         Ok(Some(entry)) => {
             state.audit("api_key.rotate", format!("id={id}"), true);
             (
@@ -6501,7 +6720,7 @@ pub async fn api_keys_rotate(
             state.audit("api_key.rotate", format!("id={id} conflict"), false);
             crate::errors::ApiError::new(
                 409,
-                "another rotate of this API key is in flight; retry to get the live secret",
+                "this API key was just rotated or a rotate is in flight; retry shortly to get the live secret",
             )
             .into()
         }
@@ -8243,5 +8462,269 @@ mod tests {
         assert!(!errors.contains_key("b"), "later success clears the error");
         assert!(!errors.contains_key("c") && !errors.contains_key("d"),
             "a shared display name is not attributed to either connection");
+    }
+
+    fn block8_headers(bearer: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(bearer) = bearer {
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {bearer}").parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    /// Run one handler on a thread behind the held writer
+    /// gate, assert it queues, run `inside` in the gated
+    /// section, release, and return the handler status.
+    fn block8_queued_writer(
+        gate: crate::server::backup::RestoreWriterGuard,
+        handler: impl FnOnce() -> u16 + Send + 'static,
+        inside: impl FnOnce(),
+    ) -> u16 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued = std::thread::spawn(move || {
+            let _ = tx.send(handler());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "writer must wait out the gated section"
+        );
+        inside();
+        drop(gate);
+        let status = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+        queued.join().unwrap();
+        status
+    }
+
+    fn block8_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn block8_api_key_writers_recheck_proof_after_gate_wait() {
+        // Writers x gate x proof matrix (Eli BLOCK8): create /
+        // update / revoke / rotate authorized by a session that
+        // a rotation evicts during the gate wait all refuse
+        // 401 and write nothing; an admin-authorized update
+        // refuses after the admin key is revoked in the gate;
+        // a master-authorized create still lands after a
+        // rotation; open-dev create and change-password refuse
+        // after the first key closes the default in the gate.
+        for writer in ["create", "update", "revoke", "rotate"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::for_tests(
+                Vec::new(),
+                Some(dir.path().to_path_buf()),
+            ));
+            state
+                .auth
+                .change_password("first-password", None, state.auth.record_generation())
+                .unwrap();
+            let keeper = state.auth.login("first-password").unwrap();
+            let stale = state.auth.login("first-password").unwrap();
+            let target = state
+                .api_keys
+                .try_create("target", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+                .unwrap();
+            let gate = crate::server::backup::restore_writer_gate();
+            let queued_state = state.clone();
+            let target_id = target.id.clone();
+            let status = block8_queued_writer(
+                gate,
+                move || {
+                    let runtime = block8_runtime();
+                    let headers = block8_headers(Some(&stale));
+                    runtime.block_on(async move {
+                        match writer {
+                            "create" => api_keys_create(
+                                State(queued_state),
+                                headers,
+                                axum::body::Bytes::from(r#"{"name":"queued"}"#),
+                            )
+                            .await
+                            .into_response()
+                            .status()
+                            .as_u16(),
+                            "update" => api_keys_update(
+                                State(queued_state),
+                                headers,
+                                Path(target_id),
+                                axum::body::Bytes::from(r#"{"enabled":false}"#),
+                            )
+                            .await
+                            .into_response()
+                            .status()
+                            .as_u16(),
+                            "revoke" => api_keys_revoke(
+                                State(queued_state),
+                                headers,
+                                Path(target_id),
+                            )
+                            .await
+                            .into_response()
+                            .status()
+                            .as_u16(),
+                            _ => api_keys_rotate(
+                                State(queued_state),
+                                headers,
+                                Path(target_id),
+                            )
+                            .await
+                            .status()
+                            .as_u16(),
+                        }
+                    })
+                },
+                || {
+                    state
+                        .auth
+                        .change_password(
+                            "second-password",
+                            Some(&keeper),
+                            state.auth.record_generation(),
+                        )
+                        .unwrap();
+                },
+            );
+            assert_eq!(status, 401, "{writer} with stale session proof refused");
+            let keys = state.api_keys.list();
+            assert_eq!(keys.len(), 1, "{writer} wrote nothing: {keys:?}");
+            assert_eq!(keys[0].id, target.id);
+            assert_eq!(keys[0].key, target.key, "{writer} did not rotate");
+            assert!(keys[0].enabled, "{writer} did not patch");
+        }
+
+        // Admin-authorized tighten-only update, admin revoked
+        // inside the gate: 401, target untouched (no fall
+        // through to the operator allowance).
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let target = state
+            .api_keys
+            .try_create("target", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let (admin_id, admin_key, target_id) =
+            (admin.id.clone(), admin.key.clone(), target.id.clone());
+        let status = block8_queued_writer(
+            gate,
+            move || {
+                block8_runtime().block_on(async move {
+                    api_keys_update(
+                        State(queued_state),
+                        block8_headers(Some(&admin_key)),
+                        Path(target_id),
+                        axum::body::Bytes::from(r#"{"enabled":false}"#),
+                    )
+                    .await
+                    .into_response()
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                state.api_keys.revoke(&admin_id).unwrap();
+            },
+        );
+        assert_eq!(status, 401, "revoked admin proof refused");
+        assert!(state.api_keys.reveal(&target.id).unwrap().enabled);
+
+        // Master-authorized create queued behind a rotation
+        // still lands: the master proof is config-static.
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        raw.config.api_key = Some("master-secret".into());
+        let state = Arc::new(raw);
+        let gate = crate::server::backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let status = block8_queued_writer(
+            gate,
+            move || {
+                block8_runtime().block_on(async move {
+                    api_keys_create(
+                        State(queued_state),
+                        block8_headers(Some("master-secret")),
+                        axum::body::Bytes::from(r#"{"name":"by-master"}"#),
+                    )
+                    .await
+                    .into_response()
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                state
+                    .auth
+                    .change_password(
+                        "rotated-password",
+                        None,
+                        state.auth.record_generation(),
+                    )
+                    .unwrap();
+            },
+        );
+        assert_eq!(status, 201, "master proof still current after rotation");
+        assert_eq!(state.api_keys.list().len(), 1);
+
+        // Open-dev create + change-password queued behind the
+        // first key creation: both refuse, nothing written.
+        for writer in ["create", "change-password"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+            raw.auth.login_enabled = false;
+            let state = Arc::new(raw);
+            let gate = crate::server::backup::restore_writer_gate();
+            let queued_state = state.clone();
+            let status = block8_queued_writer(
+                gate,
+                move || {
+                    block8_runtime().block_on(async move {
+                        match writer {
+                            "create" => api_keys_create(
+                                State(queued_state),
+                                block8_headers(None),
+                                axum::body::Bytes::from(r#"{"name":"queued"}"#),
+                            )
+                            .await
+                            .into_response()
+                            .status()
+                            .as_u16(),
+                            _ => change_password(
+                                State(queued_state),
+                                block8_headers(None),
+                                axum::body::Bytes::from(
+                                    r#"{"current_password":"CHANGEME","new_password":"new-password"}"#,
+                                ),
+                            )
+                            .await
+                            .status()
+                            .as_u16(),
+                        }
+                    })
+                },
+                || {
+                    state
+                        .api_keys
+                        .try_create("first", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+                        .unwrap();
+                },
+            );
+            assert_eq!(status, 401, "open-dev {writer} refused after default closed");
+            assert_eq!(state.api_keys.list().len(), 1, "only the direct key exists");
+            assert!(state.auth.is_default_password(), "password unchanged");
+        }
     }
 }

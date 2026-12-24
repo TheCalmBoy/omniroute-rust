@@ -64,23 +64,26 @@ fn candidates_capabilities(
 /// Callers used to resolve 4x per combo (vision, pdf, contextLength,
 /// contextWindow), and each `auto/*` resolve is a full catalog scan —
 /// 72 full scans per /v1/models at imported scale.
-pub fn combo_summary(state: &AppState, name: &str) -> (bool, bool, i64) {
+pub fn combo_summary(state: &AppState, name: &str) -> (bool, bool, Option<i64>) {
     let caps = combo_capabilities(state, name);
     (
         caps.iter().any(|c| c.supports_vision),
         caps.iter().any(|c| c.supports_pdf),
-        caps.iter().map(|c| c.context_window).max().unwrap_or(262_144),
+        caps.iter()
+            .filter(|c| c.context_known)
+            .map(|c| c.context_window)
+            .max(),
     )
 }
 
 /// Advertise the largest context window available in a combo. Dispatch filters
 /// candidates against the actual request size before trying the chain.
-pub fn combo_context_length(state: &AppState, name: &str) -> i64 {
+pub fn combo_context_length(state: &AppState, name: &str) -> Option<i64> {
     combo_capabilities(state, name)
         .iter()
+        .filter(|c| c.context_known)
         .map(|c| c.context_window)
         .max()
-        .unwrap_or(262_144)
 }
 
 /// Output modalities as the APIs render them: the list when a source
@@ -197,7 +200,12 @@ pub struct ModelsCacheEntry {
     etag: String,
     index: std::collections::HashMap<String, (u32, u32)>,
     index_bytes: usize,
-    variants: tokio::sync::Mutex<std::collections::HashMap<&'static str, bytes::Bytes>>,
+    variants: tokio::sync::Mutex<
+        std::collections::HashMap<
+            &'static str,
+            Arc<tokio::sync::Mutex<Option<bytes::Bytes>>>,
+        >,
+    >,
 }
 
 impl ModelsCacheEntry {
@@ -224,7 +232,15 @@ impl ModelsCacheEntry {
         let variants = self
             .variants
             .try_lock()
-            .map(|v| v.values().map(|b| b.len()).sum::<usize>())
+            .map(|v| {
+                v.values()
+                    .filter_map(|cell| {
+                        cell.try_lock()
+                            .ok()
+                            .and_then(|slot| slot.as_ref().map(|b| b.len()))
+                    })
+                    .sum::<usize>()
+            })
             .unwrap_or(0);
         self.body.len() + self.index_bytes + variants
     }
@@ -566,13 +582,32 @@ fn models_cache_key(
     access: &Option<crate::server::security::ApiKeyEntry>,
 ) -> String {
     match access {
+        // Role and access mode decide what the allow lists mean
+        // (`admits_model`: admin bypasses, mode "all" bypasses,
+        // unknown mode fails closed). Omitting them served the
+        // pre-edit scope from cache after a role/mode change that
+        // left id+lists untouched — a demoted key kept the admin
+        // listing (and a promoted key kept the restricted one).
         Some(entry) => format!(
-            "models:{}|{:?}|{:?}|{:?}",
-            entry.id, entry.allowed_models, entry.allowed_combos, entry.allowed_providers
+            "models:{}|{}|{}|{:?}|{:?}|{:?}",
+            entry.id,
+            entry.role,
+            entry.model_access_mode,
+            entry.allowed_models,
+            entry.allowed_combos,
+            entry.allowed_providers
         ),
         None => "models:all".to_string(),
     }
 }
+
+/// How long past the TTL a stale entry may be served while a rebuild
+/// runs (stale-while-revalidate bound). Unbounded SWR meant a scope
+/// whose rebuild kept losing the single-flight lock (or kept
+/// panicking) served arbitrarily old scope/catalogue bytes forever;
+/// past this bound the caller waits for the rebuild like a cold
+/// miss, so staleness is capped at TTL + this window.
+const MODELS_CACHE_MAX_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Fresh cached entry for a scope, rebuilding single-flight on
 /// expiry: one rebuild runs on a blocking thread (the ~0.5 s CPU
@@ -595,10 +630,57 @@ async fn models_entry(
     if let Some(entry) = fresh(state) {
         return entry;
     }
-    let _guard = state.models_rebuild_lock.lock().await;
+    let stale = state
+        .models_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned();
+    if let Some(stale) = stale.filter(|entry| {
+        entry.stored_at.elapsed() < MODELS_CACHE_TTL + MODELS_CACHE_MAX_STALE
+    }) {
+        if let Ok(guard) = state.models_rebuild_lock.clone().try_lock_owned() {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                rebuild_models_entry(&st, access, cache_key).await;
+            });
+        }
+        return stale;
+    }
+    let guard = state.models_rebuild_lock.clone().lock_owned().await;
     if let Some(entry) = fresh(state) {
         return entry;
     }
+    // Detached: if this caller disconnects while waiting, the
+    // rebuild still finishes and populates the cache instead of
+    // orphaning the blocking compute and forcing the next waiter
+    // to redo it (single-flight holder cancellation).
+    let st = state.clone();
+    let task_cache_key = cache_key.clone();
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        rebuild_models_entry(&st, access, task_cache_key).await
+    });
+    match task.await {
+        Ok(entry) => entry,
+        Err(e) => {
+            tracing::warn!(error = %e, "models rebuild task failed");
+            fresh(state).unwrap_or_else(|| {
+                Arc::new(ModelsCacheEntry::new(
+                    bytes::Bytes::from_static(br#"{"object":"list","data":[]}"#),
+                    std::collections::HashMap::new(),
+                ))
+            })
+        }
+    }
+}
+
+async fn rebuild_models_entry(
+    state: &Arc<AppState>,
+    access: Option<crate::server::security::ApiKeyEntry>,
+    cache_key: String,
+) -> Arc<ModelsCacheEntry> {
     let generation = state
         .models_cache_generation
         .load(std::sync::atomic::Ordering::SeqCst);
@@ -619,6 +701,15 @@ async fn models_entry(
         Ok(built) => built,
         Err(e) => {
             tracing::warn!(error = %e, "models rebuild panicked");
+            if let Some(existing) = state
+                .models_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cache_key)
+                .cloned()
+            {
+                return existing;
+            }
             (
                 bytes::Bytes::from_static(br#"{"object":"list","data":[]}"#),
                 std::collections::HashMap::new(),
@@ -655,25 +746,30 @@ async fn models_entry_response(
     let encoding = negotiate_encoding(headers);
     if let Some(name) = encoding.name() {
         if entry.body.len() >= 16 * 1024 {
-            // Single-flight per entry: concurrent first-gzip/brotli
-            // clients used to each compress the whole body.
-            let mut variants = entry.variants.lock().await;
-            let variant = match variants.get(name) {
-                Some(variant) => Some(variant.clone()),
-                None => {
-                    let body = entry.body.clone();
-                    let compressed =
-                        tokio::task::spawn_blocking(move || compress_models_body(&body, encoding))
-                            .await
-                            .ok()
-                            .flatten();
-                    if let Some(compressed) = &compressed {
-                        variants.insert(name, compressed.clone());
-                    }
-                    compressed
-                }
+            // Single-flight per entry *and encoding*: one shared
+            // lock held across compression made gzip waiters queue
+            // behind a brotli build (and vice versa). Each encoding
+            // has its own cell; the map lock is only held to fetch
+            // or create it.
+            let cell = {
+                let mut variants = entry.variants.lock().await;
+                variants
+                    .entry(name)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+                    .clone()
             };
-            drop(variants);
+            let mut slot = cell.lock().await;
+            if slot.is_none() {
+                let body = entry.body.clone();
+                *slot = tokio::task::spawn_blocking(move || {
+                    compress_models_body(&body, encoding)
+                })
+                .await
+                .ok()
+                .flatten();
+            }
+            let variant = slot.clone();
+            drop(slot);
             if let Some(variant) = variant {
                 let etag = format!("\"{}-{name}\"", entry.etag.trim_matches('"'));
                 return models_response(headers, variant, &etag, Some(name));
@@ -683,16 +779,113 @@ async fn models_entry_response(
     models_response(headers, entry.body.clone(), &entry.etag, None)
 }
 
-pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+#[allow(clippy::result_large_err)]
+fn paginate_models_body(
+    body: &[u8],
+    query: &str,
+) -> Result<Option<Value>, crate::errors::ApiError> {
+    let mut limit: Option<usize> = None;
+    let mut after: Option<String> = None;
+    let mut order_desc = false;
+    let mut seen = false;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = crate::percent_decode(value, true);
+        match key {
+            "limit" => {
+                seen = true;
+                let parsed = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=1000).contains(n));
+                limit = Some(parsed.ok_or_else(|| {
+                    crate::errors::ApiError::invalid_param(
+                        "limit",
+                        "limit must be an integer between 1 and 1000".to_string(),
+                    )
+                })?);
+            }
+            "after" => {
+                seen = true;
+                after = Some(value);
+            }
+            "order" => {
+                seen = true;
+                order_desc = match value.as_str() {
+                    "asc" => false,
+                    "desc" => true,
+                    _ => {
+                        return Err(crate::errors::ApiError::invalid_param(
+                            "order",
+                            "order must be asc or desc".to_string(),
+                        ))
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    if !seen {
+        return Ok(None);
+    }
+    let parsed: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({"data": []}));
+    let mut rows: Vec<Value> = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if order_desc {
+        rows.reverse();
+    }
+    let start = match &after {
+        Some(cursor) => rows
+            .iter()
+            .position(|row| row.get("id").and_then(Value::as_str) == Some(cursor.as_str()))
+            .map(|at| at + 1)
+            .ok_or_else(|| {
+                crate::errors::ApiError::invalid_param(
+                    "after",
+                    "after must be the id of a model in this list".to_string(),
+                )
+            })?,
+        None => 0,
+    };
+    let limit = limit.unwrap_or(usize::MAX);
+    let page: Vec<Value> = rows.iter().skip(start).take(limit).cloned().collect();
+    let has_more = start + page.len() < rows.len();
+    let first_id = page
+        .first()
+        .and_then(|row| row.get("id").cloned())
+        .unwrap_or(Value::Null);
+    let last_id = page
+        .last()
+        .and_then(|row| row.get("id").cloned())
+        .unwrap_or(Value::Null);
+    Ok(Some(json!({
+        "object": "list",
+        "data": page,
+        "has_more": has_more,
+        "first_id": first_id,
+        "last_id": last_id,
+    })))
+}
+
+pub async fn list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
     if let Err(resp) = models_auth(&state, &headers) {
         return resp;
     }
-    // A restricted key sees only its allow lists — the same verdict the request
-    // path applies, so what a picker shows matches what it can actually call.
     let access = crate::server::auth::model_access_entry(&state, &headers);
     let cache_key = models_cache_key(&access);
     let entry = models_entry(&state, access, cache_key).await;
-    models_entry_response(&headers, &entry).await
+    match paginate_models_body(&entry.body, uri.query().unwrap_or("")) {
+        Ok(Some(page)) => axum::Json(page).into_response(),
+        Ok(None) => models_entry_response(&headers, &entry).await,
+        Err(error) => error.into(),
+    }
 }
 
 /// Build the serialised list body + row index for one scope.
@@ -884,9 +1077,9 @@ fn build_models_body(
                 "opencode-zen".to_string(),
             ];
             let extra_filter = |m: &str| -> bool {
-                if model_filter(m) {
-                    return true;
-                }
+                // No bare-model verdict: a slash model id judged
+                // alone re-parses its namespace as a provider. Only
+                // qualified lane-spelling identities count.
                 spellings.iter().any(|p| {
                     access
                         .as_ref()
@@ -909,7 +1102,7 @@ fn build_models_body(
                     // `extra_filter` already proved the allow list admits this
                     // model under some lane spelling; do not re-judge it here on
                     // the single presented id.
-                    extra_filter(full.rsplit_once('/').map(|(_, m)| m).unwrap_or(full))
+                    extra_filter(full.split_once('/').map(|(_, m)| m).unwrap_or(full))
                 },
             );
         } else {
@@ -938,13 +1131,24 @@ fn build_models_body(
             if candidates.is_empty() {
                 continue;
             }
-            // A combo whose every candidate sits on a provider outside
-            // this key's list would 403 at call time; don't list it.
+            // Deny-whole listing: a combo with ANY configured
+            // member outside this key's scope would 403 at call
+            // time; don't list it as callable.
             if let Some(entry) = access {
-                if !entry.allowed_providers.is_empty()
-                    && !candidates
-                        .iter()
-                        .any(|c| entry.provider_access_allows(&c.provider))
+                let configured_outside =
+                    crate::router::combo::configured_members(state, &name)
+                        .is_some_and(|configured| {
+                            configured.unprovable
+                                || configured.members.iter().any(|(provider, model)| {
+                                    !state.api_keys.admits_candidate(entry, provider, model)
+                                })
+                        });
+                if configured_outside
+                    || candidates.iter().any(|c| {
+                        !state
+                            .api_keys
+                            .admits_candidate(entry, &c.provider, &c.model)
+                    })
                 {
                     continue;
                 }
@@ -1144,6 +1348,11 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         return e.into();
     }
     let mut data: Vec<Value> = Vec::new();
+    let runtimes: std::collections::HashMap<String, crate::state::ProviderRuntime> = state
+        .provider_runtime_snapshot()
+        .into_iter()
+        .map(|runtime| (runtime.id.clone(), runtime))
+        .collect();
     for id in state.providers_with_keys() {
         let Some(entry) = state.registry.get(&id) else { continue };
         let keyless = crate::opencode_free::is_free_lane_provider(&id)
@@ -1167,11 +1376,7 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
                 .and_then(|tuning| tuning.base_url.as_ref())
                 .is_some_and(|url| crate::config::is_usable_base_url(url));
         let base = state.base_url_for(&state.registry, &id).unwrap_or_default();
-        let snapshot = state
-            .circuits
-            .snapshot()
-            .into_iter()
-            .find(|(k, _, _)| k == &id);
+        let runtime = runtimes.get(&id);
         data.push(json!({
             "id": id,
             "format": entry.format.as_str(),
@@ -1189,8 +1394,12 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
             "seedClassification": entry.seed_classification(),
             "seedLabel": entry.seed_label(),
             "connected": connected,
-            "inFlight": snapshot.as_ref().map(|(_, i, _)| *i).unwrap_or(0),
-            "cooldownMs": snapshot.as_ref().map(|(_, _, c)| *c).unwrap_or(0),
+            "inFlight": runtime.as_ref().map(|r| r.in_flight).unwrap_or(0),
+            "cooldownMs": runtime.as_ref().map(|r| r.cooldown_ms).unwrap_or(0),
+            "cooldownReason": runtime.as_ref().and_then(|r| r.cooldown_reason.clone()),
+            "coolingAccounts": runtime.as_ref().map(|r| r.cooling_accounts).unwrap_or(0),
+            "accountCount": runtime.as_ref().map(|r| r.account_count).unwrap_or(0),
+            "comboUsage": crate::server::dashboard::combo_usage_json(&state, &id, None),
         }));
     }
     (axum::http::StatusCode::OK, axum::Json(json!({ "providers": data }))).into_response()
@@ -1260,17 +1469,44 @@ pub async fn quotas(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let rows: Vec<Value> = state
-        .circuits
-        .snapshot()
+    let now = now_ms() as u64;
+    let runtime: std::collections::HashMap<String, crate::state::ProviderRuntime> = state
+        .provider_runtime_snapshot()
         .into_iter()
-        .map(|(id, inflight, cooldown)| {
+        .map(|runtime| (runtime.id.clone(), runtime))
+        .collect();
+    let mut provider_ids = state.providers_with_keys();
+    for id in runtime.keys() {
+        if state.ratelimit.has_learned(id) && !provider_ids.contains(id) {
+            provider_ids.push(id.clone());
+        }
+    }
+    provider_ids.sort();
+    provider_ids.dedup();
+    let rows: Vec<Value> = provider_ids
+        .iter()
+        .map(|id| {
+            let windows = state.ratelimit.observed_windows(id, now);
+            let rpm = windows.iter().find(|window| window["name"] == "rpm");
+            let learned_limit = rpm.and_then(|window| window["limit"].as_u64());
+            let observed_hits = rpm
+                .and_then(|window| window["used"].as_u64())
+                .unwrap_or(0);
+            let live = runtime.get(id);
             json!({
                 "provider": id,
-                "rpmBudget": crate::router::circuit::DEFAULT_RPM,
-                "rpmWindowHits": state.rate.hit_count(&id),
-                "concurrent": inflight,
-                "cooldownMs": cooldown,
+                "rpmBudget": state.effective_runtime_limits().rate_rpm,
+                "rpmBudgetSource": "configured-gateway-limit",
+                "learnedRpmLimit": learned_limit,
+                "rpmWindowHits": observed_hits,
+                "rpmWindowHitsSource": "observed-success-events",
+                "dispatchWindowHits": state.rate.hit_count(id),
+                "concurrent": live.map(|r| r.in_flight).unwrap_or(0),
+                "cooldownMs": live.map(|r| r.cooldown_ms).unwrap_or(0),
+                "cooldownReason": live.and_then(|r| r.cooldown_reason.clone()),
+                "coolingAccounts": live.map(|r| r.cooling_accounts).unwrap_or(0),
+                "accountCount": live.map(|r| r.account_count).unwrap_or(0),
+                "windows": windows,
             })
         })
         .collect();
@@ -1495,9 +1731,10 @@ pub async fn opencode_free_status(State(state): State<Arc<AppState>>, headers: H
             "scope": budget.scope.as_str(),
             "credentials": credentials,
         },
-        "baseUrl": state
-            .base_url_for(&state.registry, "opencode")
-            .unwrap_or_else(|| crate::opencode_free::ZEN_BASE_URL.to_string()),
+        // The configured free-lane URL is the dial target (chat,
+        // directory refresh and this display must agree); the static
+        // registry base is only the default value of that setting.
+        "baseUrl": state.config.opencode_free_url,
         "status": crate::opencode_free::status_for(opt_in).as_str(),
         "autoUpdate": state.config.opencode_free_auto_update && opt_in.enabled,
         "ttlSeconds": state.config.opencode_free_ttl_seconds,
@@ -1538,9 +1775,10 @@ pub async fn opencode_free_refresh(State(state): State<Arc<AppState>>, headers: 
         )
             .into_response();
     }
-    let base = state
-        .base_url_for(&state.registry, "opencode")
-        .unwrap_or_else(|| state.config.opencode_free_url.clone());
+    // Dial the configured URL, exactly like chat: using the static
+    // registry base here leaked directory traffic to the real
+    // opencode.ai when the operator pinned a mirror/mock.
+    let base = state.config.opencode_free_url.clone();
     if crate::server::providers_admin::url_host_is_internal(&base)
         || crate::server::admin::free_lane_dial_is_internal(&state, "opencode")
     {
@@ -1555,7 +1793,20 @@ pub async fn opencode_free_refresh(State(state): State<Arc<AppState>>, headers: 
     let client = crate::upstream::executor::explicit_egress_client();
     match crate::opencode_free::refresh(&client, &base).await {
         Ok(count) => {
-            let _ = crate::opencode_free::save_disk(&state.config.data_dir);
+            let data_dir = state.config.data_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::opencode_free::save_disk(&data_dir)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "failed to persist opencode free directory");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "opencode free directory persist task failed");
+                }
+            }
             state.audit("opencode_free.refresh", format!("ids={count}"), true);
             (
                 axum::http::StatusCode::OK,
@@ -1865,6 +2116,38 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
                 "provider": conn.provider,
                 "accounts": [{"account": if conn.name.is_empty() { conn.id.clone() } else { conn.name.clone() }, "connectionId": conn.id, "provider": conn.provider}],
                 "providers": [conn.provider],
+                "providerCount": 1,
+                "source": if learned { "learned" } else if observed { "observed" } else { "unknown" },
+                "error": "",
+                "windows": windows,
+                "shape": "learned",
+                "balance": Value::Null,
+                "currency": Value::Null,
+            }));
+        }
+        let connected_providers: std::collections::HashSet<String> = state
+            .provider_connections
+            .all_unmasked()
+            .iter()
+            .map(|conn| conn.provider.clone())
+            .collect();
+        for provider in state.providers_with_keys() {
+            if connected_providers.contains(&provider)
+                || probed_providers.contains(&provider)
+            {
+                continue;
+            }
+            let windows = state
+                .ratelimit
+                .observed_windows_for_account(&provider, &provider, now_ms() as u64);
+            let learned = windows.iter().any(|w| w["learned"] == true);
+            let observed = windows.iter().any(|w| w["limitLower"].is_number());
+            rows.push(json!({
+                "credential": Value::Null,
+                "connectionId": Value::Null,
+                "provider": provider,
+                "accounts": [{"account": provider, "connectionId": Value::Null, "provider": provider}],
+                "providers": [provider],
                 "providerCount": 1,
                 "source": if learned { "learned" } else if observed { "observed" } else { "unknown" },
                 "error": "",
@@ -2617,7 +2900,7 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             "compression_default_mode": state.compression_config.read().map(|c| c.default_mode.as_str()).unwrap_or("off"),
             "thinking_mode": state.effective_runtime_limits().thinking_mode,
             "thinking_budget": state.effective_runtime_limits().thinking_budget,
-            "api_auth": if state.config.api_key.is_some() || !state.api_keys.list().iter().all(|k| !k.enabled) { "key-required" } else { "open" },
+            "api_auth": crate::server::auth::api_auth_label(&state),
             "timeouts_ms": {
                 "request": state.effective_timeouts().request_ms,
                 "connect": state.effective_timeouts().connect_ms,
@@ -2634,7 +2917,29 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{json, Value};
+    use super::{json, paginate_models_body, ModelsCacheEntry, Value};
+
+    #[test]
+    fn models_pagination_limit_after_order() {
+        let body = json!({"object": "list", "data": [
+            {"id": "a/m1"}, {"id": "a/m2"}, {"id": "b/m3"}
+        ]})
+        .to_string();
+        let page = paginate_models_body(body.as_bytes(), "limit=2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(page["data"].as_array().unwrap().len(), 2);
+        assert_eq!(page["has_more"], true);
+        assert_eq!(page["last_id"], "a/m2");
+        let page = paginate_models_body(body.as_bytes(), "limit=2&after=a%2Fm2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(page["data"][0]["id"], "b/m3");
+        assert_eq!(page["has_more"], false);
+        assert!(paginate_models_body(body.as_bytes(), "limit=0").is_err());
+        assert!(paginate_models_body(body.as_bytes(), "after=nope").is_err());
+        assert!(paginate_models_body(body.as_bytes(), "").unwrap().is_none());
+    }
 
     /// Oracle for the pre-G5 row path: `json!` Value, drop top-level
     /// nulls, serialise. Typed rows must match it byte for byte —
@@ -2852,6 +3157,27 @@ mod tests {
     }
 
     #[test]
+    fn models_cache_key_covers_role_and_access_mode() {
+        use super::models_cache_key;
+        let entry = |role: &str, mode: &str| {
+            let e: crate::server::security::ApiKeyEntry = serde_json::from_value(
+                serde_json::json!({
+                    "id": "k1", "name": "k", "key": "secret",
+                    "role": role, "model_access_mode": mode,
+                    "allowed_models": ["m"], "allowed_providers": ["p"]
+                }),
+            )
+            .unwrap();
+            Some(e)
+        };
+        let base = models_cache_key(&entry("api", "restricted"));
+        assert_ne!(base, models_cache_key(&entry("admin", "restricted")));
+        assert_ne!(base, models_cache_key(&entry("api", "all")));
+        assert_ne!(base, models_cache_key(&entry("api", "")));
+        assert_eq!(base, models_cache_key(&entry("api", "restricted")));
+    }
+
+    #[test]
     fn b2g5_models_cache_byte_bound_evicts_oldest_scope_not_newest() {
         use super::{evict_models_cache, ModelsCacheEntry};
         let mut cache: std::collections::HashMap<String, std::sync::Arc<ModelsCacheEntry>> =
@@ -2885,6 +3211,68 @@ mod tests {
         );
         evict_models_cache(&mut single, "models:all", 1024, 64);
         assert_eq!(single.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_models_entry_serves_while_one_rebuild_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let mut stale = ModelsCacheEntry::new(
+            bytes::Bytes::from_static(br#"{"object":"list","data":[{"id":"stale"}]}"#),
+            std::collections::HashMap::new(),
+        );
+        // Past the 2s TTL but inside the bounded stale window
+        // (TTL + MODELS_CACHE_MAX_STALE): older than that, callers
+        // wait for the rebuild instead of serving stale.
+        stale.stored_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        state
+            .models_cache
+            .lock()
+            .unwrap()
+            .insert("models:all".to_string(), std::sync::Arc::new(stale));
+        let before = state
+            .models_build_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let held = state.models_rebuild_lock.lock().await;
+        for _ in 0..8 {
+            let entry = super::models_entry(&state, None, "models:all".to_string()).await;
+            assert!(
+                entry.body.windows(5).any(|w| w == b"stale"),
+                "waiters get the stale body, not a rebuild wait"
+            );
+        }
+        assert_eq!(
+            state
+                .models_build_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "no second rebuild while one is in flight"
+        );
+        drop(held);
+        let entry = super::models_entry(&state, None, "models:all".to_string()).await;
+        assert!(entry.body.windows(5).any(|w| w == b"stale"));
+        for _ in 0..200 {
+            let fresh = state
+                .models_cache
+                .lock()
+                .unwrap()
+                .get("models:all")
+                .is_some_and(|entry| entry.is_fresh());
+            if fresh {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let builds = state
+            .models_build_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+        assert_eq!(builds, 1, "one background rebuild after stale hits");
+        let entry = super::models_entry(&state, None, "models:all".to_string()).await;
+        assert!(!entry.body.windows(5).any(|w| w == b"stale"));
     }
 
     #[tokio::test]

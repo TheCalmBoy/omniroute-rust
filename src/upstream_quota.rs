@@ -743,13 +743,53 @@ pub fn init(data_dir: &std::path::Path) {
     cap_anchors(&mut guard);
 }
 
+/// Reload anchors from disk after a restore, replacing live state.
+/// `init` only inserts missing entries (boot semantics), so a
+/// restored file would otherwise be overwritten by the next
+/// `save_anchors` from stale in-memory anchors. A missing file
+/// (restore deleted it) clears the store and its reading cache.
+pub fn reload(data_dir: &std::path::Path) {
+    let path = data_dir.join("upstream-quota-anchors.json");
+    {
+        let mut guard = persist_path().write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(path.clone());
+    }
+    let loaded = load_anchor_file(&path).unwrap_or_default();
+    let now = crate::usage_probe::now_ms();
+    let today = utc_date_string(now);
+    let mut guard = anchors().write().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    {
+        let mut readings = cache().write().unwrap_or_else(|e| e.into_inner());
+        readings.clear();
+        for (cred, anchor) in loaded {
+            if anchor.day != today {
+                continue;
+            }
+            readings.insert(
+                anchor.credential.clone(),
+                Arc::new(reading_from_anchor(&anchor)),
+            );
+            guard.insert(cred, anchor);
+        }
+    }
+    cap_anchors(&mut guard);
+}
+
 /// Load persisted anchors. Missing file = first run. A corrupt file is
 /// quarantined byte-for-byte and the store starts empty (fail-open),
 /// matching quota-usage / learned-limits / aggregates / affinity: the
 /// old behaviour ignored the corrupt file in place, so the next save
 /// silently overwrote the only evidence of what was lost.
 fn load_anchor_file(path: &std::path::Path) -> Option<BTreeMap<String, Anchor>> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "upstream quota anchors unreadable; starting fresh");
+            return None;
+        }
+    };
     match serde_json::from_str::<BTreeMap<String, Anchor>>(&text) {
         Ok(loaded) => Some(loaded),
         Err(error) => {
@@ -950,6 +990,13 @@ fn save_anchors(force: bool) {
             return;
         }
     }
+    // Same stale-writer gate as aggregates: while a restore +
+    // reload owns the file, skip rather than resurrect pre-restore
+    // anchors over it. LAST_SAVE_MS is untouched, so the next
+    // record/forced save retries against the reloaded state.
+    let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+        return;
+    };
     let Some(path) = persist_path().read().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;
     };

@@ -51,6 +51,10 @@ fn identity_headers() -> HeaderMap {
         "x-omniroute-version",
         HeaderValue::from_static(crate::VERSION),
     );
+    headers.insert(
+        "x-omniroute-build",
+        HeaderValue::from_static(crate::BUILD_ID),
+    );
     if let Ok(v) = HeaderValue::from_str(instance_id()) {
         headers.insert("x-omniroute-instance-id", v);
     }
@@ -281,6 +285,7 @@ mod tests {
         let headers = identity_headers();
         assert_eq!(headers["x-omniroute-service"], SERVICE);
         assert_eq!(headers["x-omniroute-version"], crate::VERSION);
+        assert_eq!(headers["x-omniroute-build"], crate::BUILD_ID);
         assert_eq!(headers["x-omniroute-instance-id"], instance_id());
     }
 }

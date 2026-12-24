@@ -116,10 +116,21 @@ pub struct SyncState {
 }
 
 pub fn load_state(data_dir: &Path) -> SyncState {
-    std::fs::read_to_string(data_dir.join(STATE_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    let path = data_dir.join(STATE_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(state) => state,
+            Err(e) => {
+                crate::quarantine_corrupt_state(&path, &e.to_string());
+                SyncState::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SyncState::default(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "free catalog sync state unreadable; starting fresh");
+            SyncState::default()
+        }
+    }
 }
 
 fn save_state(data_dir: &Path, state: &SyncState) -> Result<(), String> {
@@ -163,9 +174,21 @@ pub struct PendingPreview {
 }
 
 pub fn load_pending(data_dir: &Path) -> Option<PendingPreview> {
-    std::fs::read_to_string(data_dir.join(PENDING_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+    let path = data_dir.join(PENDING_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(pending) => Some(pending),
+            Err(e) => {
+                crate::quarantine_corrupt_state(&path, &e.to_string());
+                None
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "free catalog pending preview unreadable");
+            None
+        }
+    }
 }
 
 /// Stable id for a candidate overlay: applying requires the id from
@@ -1214,7 +1237,9 @@ pub async fn preview(data_dir: &Path, source_url: &str) -> Result<PendingPreview
             state.last_error_at = Some(today_iso());
         }
     }
-    let _ = save_state(data_dir, &state);
+    if let Err(error) = save_state(data_dir, &state) {
+        tracing::warn!(%error, "failed to persist free-catalog sync state");
+    }
     result
 }
 
@@ -1421,6 +1446,25 @@ pub fn spawn_background(data_dir: std::path::PathBuf, source_url: String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn corrupt_sync_state_and_pending_are_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(super::STATE_FILE), "garbage").unwrap();
+        std::fs::write(dir.path().join(super::PENDING_FILE), "garbage").unwrap();
+        assert!(!super::load_state(dir.path()).enabled);
+        assert!(super::load_pending(dir.path()).is_none());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".corrupt-")
+            })
+            .count();
+        assert_eq!(quarantined, 2);
+    }
     use super::*;
     use crate::free_catalog::merge;
 

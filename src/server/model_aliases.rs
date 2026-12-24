@@ -74,16 +74,16 @@ pub fn validate_alias(alias: &str, target: &str) -> Result<(), String> {
 pub struct ModelAliasStore {
     aliases: RwLock<BTreeMap<String, String>>,
     path: PathBuf,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
 }
 
 impl ModelAliasStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join(FILE_NAME);
         let (raw, load_error, write_blocked) =
-            crate::load_json_or_quarantine::<BTreeMap<String, String>>(&path);
-        let raw = raw.unwrap_or_default();
+            crate::load_json_map_salvage::<String, _>(&path, |alias, target| {
+                validate_alias(alias.trim(), target.trim()).is_ok()
+            });
         // A hand-edited or stale file must not poison routing: keep only
         // entries that would pass today's validation.
         let mut aliases = BTreeMap::new();
@@ -99,24 +99,28 @@ impl ModelAliasStore {
         Self {
             aliases: RwLock::new(aliases),
             path,
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
         }
     }
 
     pub fn reload(&self) {
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => {
-                if let Ok(value) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
+            Ok(text) => match serde_json::from_str::<BTreeMap<String, String>>(&text) {
+                Ok(value) => {
                     *self.aliases.write().unwrap_or_else(|e| e.into_inner()) = value;
-                    
+                    self.health.clear_after_reload();
                 }
-            }
+                Err(e) => self.health.block_after_reload(format!(
+                    "model-aliases.json is corrupt ({e}); writes blocked"
+                )),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.aliases.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
-                
+                self.health.clear_after_reload();
             }
-            Err(_) => {}
+            Err(e) => self.health.block_after_reload(format!(
+                "model-aliases.json cannot be read ({e}); writes blocked"
+            )),
         }
     }
 
@@ -141,15 +145,22 @@ impl ModelAliasStore {
         let mut seen: Vec<String> = vec![input.trim().to_string()];
         for _ in 0..MAX_HOPS {
             if seen.contains(&current) {
-                break;
+                // Stored cycle: fail honestly instead of routing an
+                // intermediate name that may hit an unrelated model.
+                return None;
             }
             seen.push(current.clone());
             match aliases.get(&current) {
                 Some(next) => current = next.clone(),
-                None => break,
+                None => return Some(current),
             }
         }
-        Some(current)
+        // Chain longer than MAX_HOPS: same honest failure.
+        if aliases.contains_key(&current) {
+            None
+        } else {
+            Some(current)
+        }
     }
 
     /// Apply a batch of sets/deletes atomically: validate everything,
@@ -171,6 +182,23 @@ impl ModelAliasStore {
                 }
             }
         }
+        // Whole-map validation: no cycles, no chain over MAX_HOPS.
+        for alias in next.keys() {
+            let mut seen: Vec<String> = vec![alias.clone()];
+            let mut current = alias.clone();
+            while let Some(target) = next.get(&current) {
+                if seen.contains(target) {
+                    return Err(format!("alias '{alias}' forms a cycle"));
+                }
+                seen.push(target.clone());
+                if seen.len() - 1 > MAX_HOPS {
+                    return Err(format!(
+                        "alias '{alias}' chain is longer than {MAX_HOPS} hops"
+                    ));
+                }
+                current = target.clone();
+            }
+        }
         self.persist(&next)?;
         let count = next.len();
         *self.aliases.write().unwrap_or_else(|e| e.into_inner()) = next;
@@ -178,12 +206,7 @@ impl ModelAliasStore {
     }
 
     fn persist(&self, aliases: &BTreeMap<String, String>) -> Result<(), String> {
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(self
-                .load_error
-                .clone()
-                .unwrap_or_else(|| "model alias store is read-only".to_string()));
-        }
+        self.health.check_persist("model alias store is read-only")?;
         let text = serde_json::to_string_pretty(aliases).map_err(|e| e.to_string())?;
         crate::write_secret_file(&self.path, &text).map_err(|e| e.to_string())
     }
@@ -325,17 +348,24 @@ mod tests {
             .apply(&[
                 ("fast".into(), Some("cheap".into())),
                 ("cheap".into(), Some("acme/acme-large".into())),
-                ("loop-a".into(), Some("loop-b".into())),
-                ("loop-b".into(), Some("loop-a".into())),
             ])
             .unwrap();
         assert_eq!(store.resolve("fast").as_deref(), Some("acme/acme-large"));
         assert_eq!(store.resolve("acme/acme-large"), None);
-        // Cycle: terminates instead of looping the request forever.
-        assert!(store.resolve("loop-a").is_some());
+        // Cycles and over-long chains are write errors.
+        assert!(store
+            .apply(&[
+                ("loop-a".into(), Some("loop-b".into())),
+                ("loop-b".into(), Some("loop-a".into())),
+            ])
+            .is_err());
+        let long: Vec<(String, Option<String>)> = (0..10)
+            .map(|i| (format!("hop{i}"), Some(format!("hop{}", i + 1))))
+            .collect();
+        assert!(store.apply(&long).is_err());
         // Persisted + reloaded.
         let reloaded = ModelAliasStore::new(dir.path());
-        assert_eq!(reloaded.len(), 4);
+        assert_eq!(reloaded.len(), 2);
         // Delete + validation.
         reloaded.apply(&[("fast".into(), None)]).unwrap();
         assert_eq!(reloaded.resolve("fast"), None);
@@ -353,5 +383,4 @@ mod tests {
         assert!(validate_alias("fast", "my-combo").is_ok());
         assert!(validate_alias("fast", "auto/best-free").is_ok());
     }
-
 }

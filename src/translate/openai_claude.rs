@@ -1262,6 +1262,7 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
 // ---------- responses: claude (JSON) → openai (JSON) ----------
 
 pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
+    let mut annotations: Vec<Value> = Vec::new();
     let mut text_parts: Vec<String> = Vec::new();
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<Value> = Vec::new();
@@ -1269,12 +1270,29 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
     if let Some(blocks) = cl.get("content").and_then(|c| c.as_array()) {
         for b in blocks {
             match b.get("type").and_then(|t| t.as_str()) {
-                Some("text") => text_parts.push(
-                    b.get("text")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                ),
+                Some("text") => {
+                    let text = b.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                    if let Some(citations) = b.get("citations").and_then(Value::as_array) {
+                        let start: usize =
+                            text_parts.iter().map(|p| p.chars().count()).sum();
+                        let end = start + text.chars().count();
+                        for citation in citations {
+                            let mut citation = citation.clone();
+                            if let Some(obj) = citation.as_object_mut() {
+                                obj.entry("start_index".to_string())
+                                    .or_insert_with(|| json!(start));
+                                obj.entry("end_index".to_string())
+                                    .or_insert_with(|| json!(end));
+                            }
+                            annotations.extend(
+                                crate::translate::responses::normalize_annotations(
+                                    &Value::Array(vec![citation]),
+                                ),
+                            );
+                        }
+                    }
+                    text_parts.push(text.to_string());
+                }
                 Some("thinking") => reasoning_parts.push(
                     b.get("thinking")
                         .and_then(|t| t.as_str())
@@ -1325,6 +1343,9 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
     }
     if has_tool_calls {
         message["tool_calls"] = Value::Array(tool_calls);
+    }
+    if !annotations.is_empty() {
+        message["annotations"] = Value::Array(annotations);
     }
     if !reasoning_parts.is_empty() {
         message["reasoning_content"] = json!(reasoning_parts.join(""));

@@ -71,8 +71,22 @@ impl SettingsStore {
     /// the operator had configured, with no trace of why it vanished.
     pub fn load(&self) -> Settings {
         let mut settings: Settings = match std::fs::read_to_string(&self.path) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(settings) => settings,
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(value) if value.is_object() => match serde_json::from_value(value) {
+                    Ok(settings) => settings,
+                    Err(e) => {
+                        self.quarantine_corrupt(&e);
+                        Settings::default()
+                    }
+                },
+                Ok(_) => {
+                    let e = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                        &text,
+                    )
+                    .unwrap_err();
+                    self.quarantine_corrupt(&e);
+                    Settings::default()
+                }
                 Err(e) => {
                     self.quarantine_corrupt(&e);
                     Settings::default()
@@ -105,12 +119,14 @@ impl SettingsStore {
                 "settings.json schema is newer than this build understands; saves are refused so future fields are not dropped"
             );
         }
+        // English-only migration: a stored zh (or en-*) preference
+        // becomes en silently once; the next write persists it. Any
+        // other stored value is unsupported and also falls back, but
+        // loudly, since it was never a shipped locale.
         let locale = settings.ui.locale.to_ascii_lowercase();
-        if locale.starts_with("zh") {
-            settings.ui.locale = "zh".into();
-        } else if locale.starts_with("en") {
+        if locale.starts_with("zh") || locale.starts_with("en") || locale.is_empty() {
             settings.ui.locale = "en".into();
-        } else if !locale.is_empty() {
+        } else {
             tracing::warn!(locale = %settings.ui.locale, "stored ui.locale is unsupported; falling back to en");
             settings.ui.locale = "en".into();
         }
@@ -392,6 +408,22 @@ mod store_tests {
     use crate::server::settings::{self, ProviderDefaults, ProxyDefaults};
 
 
+
+    #[test]
+    fn non_object_settings_document_is_quarantined() {
+        for body in ["[]", "null", "\"text\"", "7"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("settings.json"), body).unwrap();
+            let loaded = SettingsStore::new(dir.path()).load();
+            assert_eq!(loaded, Settings::default(), "{body}");
+            assert!(!dir.path().join("settings.json").exists(), "{body}");
+            assert!(std::fs::read_dir(dir.path()).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt-")));
+        }
+    }
     #[test]
     fn future_schema_refuses_save_and_unknown_fields_survive() {
         let dir = tempfile::tempdir().unwrap();
@@ -403,7 +435,7 @@ mod store_tests {
         .unwrap();
         let loaded = store.load();
         assert_eq!(loaded.schema_version, 2);
-        assert_eq!(loaded.ui.locale, "zh");
+        assert_eq!(loaded.ui.locale, "en", "stored zh-CN migrates to en (English-only)");
         assert!(store.save(&loaded).is_err());
         let text = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
         assert!(text.contains("future_group"), "{text}");
@@ -612,6 +644,13 @@ mod store_tests {
         assert!(settings::validate(&doc)
             .iter()
             .any(|e| e.contains("request_timeout_ms")));
+
+        let mut doc = Settings::default();
+        doc.ui.locale = "zh".into();
+        assert!(
+            settings::validate(&doc).iter().any(|e| e.contains("locale")),
+            "new zh writes are rejected (English-only); stored zh migrates at load"
+        );
 
         let mut doc = Settings::default();
         doc.ui.locale = "fr".into();

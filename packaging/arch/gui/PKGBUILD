@@ -2,10 +2,10 @@
 # OmniRoute desktop shell (Tauri). CI-internal recipe: builds from
 # the repo checkout, no source=() of its own (not an AUR package).
 #   cd packaging/arch/gui && makepkg -si
-# The gateway itself comes from either channel, at least this
-# version: shell and gateway ship as a pair, and a mismatched
-# gateway is a tray warning at best. (OMNIROUTE_BINARY can still
-# point the shell at a dev build.) This package is only the shell.
+# The gateway itself comes from either channel at exactly this
+# pkgver-pkgrel: shell and gateway ship as a matched pair.
+# (OMNIROUTE_BINARY can still point the shell at a dev build.)
+# This package is only the shell.
 pkgname=omniroute-rust-gui
 pkgver=1.2.3
 pkgrel=1
@@ -16,17 +16,20 @@ license=('MIT')
 # Direct ELF dependencies listed explicitly, not just the umbrella
 # packages that happen to pull them in today: if upstream splits a
 # package, pacman must see the breakage, not the dynamic loader.
-# Gateway: versioned virtual 'omniroute' floor, provided by both
-# channels (omniroute-rust in the binary repo, omniroute-rust-bin
-# here), so this GUI installs against either. The floor is the
-# version floor only: the other channel provides omniroute=$pkgver
-# without pkgrel, so an exact dep would make the GUI uninstallable
-# against it. Matched pkgrel is a publishing rule, not a dep.
+# Gateway: exact virtual 'omniroute=$pkgver-$pkgrel', provided by
+# both channels (omniroute-rust in the binary repo,
+# omniroute-rust-bin here), so this GUI installs against either
+# channel's gateway at the same pkgrel and no other build.
 depends=('webkit2gtk-4.1' 'gtk3' 'glib2' 'cairo'
          'gdk-pixbuf2' 'libayatana-appindicator' 'dbus' 'libsoup3'
-         'gcc-libs' 'glibc' 'hicolor-icon-theme' "omniroute>=$pkgver")
+         'gcc-libs' 'glibc' 'hicolor-icon-theme' "omniroute=$pkgver-$pkgrel")
 install=omniroute-rust-gui.install
-makedepends=('rust' 'cargo')
+# Pinned compiler, same version as rust-toolchain.toml/CI
+# (tools/check_toolchain_pins.py fails on drift). Arch's floating
+# rust/cargo packages are NOT used: build() goes through rustup
+# with this exact toolchain, installing it via rustup if absent.
+_rust_toolchain=1.100.1
+makedepends=('rustup')
 options=('!lto')
 
 _repo_root() {
@@ -41,6 +44,13 @@ _repo_root() {
 
 build() {
   cd "$(_repo_root)/src-tauri"
+  # Exact toolchain or fail: RUSTUP_TOOLCHAIN also overrides the
+  # repo rust-toolchain.toml, so the compiler that builds the
+  # shipped shell is the pinned one, never Arch's floating rust.
+  # CI pre-installs it and sets RUSTUP_AUTO_INSTALL=0; a local
+  # makepkg lets rustup fetch the pinned toolchain on first use.
+  export RUSTUP_TOOLCHAIN="$_rust_toolchain"
+  rustc --version | grep -q "^rustc $_rust_toolchain "
   # --locked with the committed src-tauri/Cargo.lock: no silent
   # fallback to floating dependency resolution.
   cargo build --release --locked
@@ -59,4 +69,17 @@ package() {
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$root/THIRD-PARTY-NOTICES.md" \
     "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md"
+  # CycloneDX SBOM from src-tauri/Cargo.lock, generated before
+  # makepkg (CI does this; locally run from the repo root:
+  #   python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock
+  #     --name omniroute-gui --version <pkgver>
+  #     --pkgbuild packaging/arch/gui/PKGBUILD
+  #     --output dist/sbom/omniroute-gui-<pkgver>.cdx.json
+  # ). Missing SBOM fails the build instead of shipping without one.
+  if [[ ! -s "$root/dist/sbom/omniroute-gui-$pkgver.cdx.json" ]]; then
+    echo "missing dist/sbom/omniroute-gui-$pkgver.cdx.json; generate it with tools/generate_sbom.py (see comment above)" >&2
+    return 1
+  fi
+  install -Dm644 "$root/dist/sbom/omniroute-gui-$pkgver.cdx.json" \
+    "$pkgdir/usr/share/doc/$pkgname/omniroute-gui-$pkgver.cdx.json"
 }

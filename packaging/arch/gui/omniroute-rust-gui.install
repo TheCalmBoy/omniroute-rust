@@ -9,6 +9,11 @@ post_install() {
 }
 
 post_upgrade() {
+  if [ -n "$2" ] && [ "$(vercmp "$1" "$2")" -lt 0 ]; then
+    echo "==> omniroute-rust-gui downgraded. Downgrade omniroute-rust"
+    echo "    to the same version too; the GUI exact-pins its"
+    echo "    gateway build."
+  fi
   echo "==> omniroute-rust-gui upgraded. Quit and relaunch the GUI so"
   echo "    it supervises the gateway with the new shell; restart the"
   echo "    gateway itself if it was also upgraded."
@@ -20,4 +25,6 @@ post_upgrade() {
 post_remove() {
   echo "==> omniroute-rust-gui removed. Gateway data remains in"
   echo "    ~/.omniroute-rust; the gateway package is unaffected."
+  echo "    Autostart/webview leftovers may remain under"
+  echo "    ~/.config/autostart and ~/.local/share; remove manually."
 }

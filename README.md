@@ -2,7 +2,9 @@
 
 A Rust rewrite of the **gateway core** of [OmniRoute](https://github.com/diegosouzapw/OmniRoute)
 (the TypeScript/Next.js original, v3.8.x): one local endpoint that routes
-OpenAI-, Anthropic- and Gemini-shaped requests across many providers, with
+OpenAI- and Anthropic-shaped requests (routed to OpenAI-, Anthropic- and
+Gemini-speaking upstreams; there is no Gemini-native inbound route) across
+many providers, with
 quota-aware fallback, streaming format translation, and an embedded web
 dashboard. No Node.js runtime is needed to run it.
 
@@ -66,6 +68,11 @@ it later with `./target/release/omniroute stop`). `<PROVIDER>_API_KEY`
 environment variables (above: `OPENAI_API_KEY`) are read at boot, so set a
 real key before starting — or add the connection in the dashboard instead.
 State lives in `~/.omniroute-rust` by default.
+
+Run `./target/release/omniroute doctor` as a post-install checkup
+(config, credentials, exposed files) before relying on it. The desktop
+shell reads `OMNIROUTE_BINARY` (gateway binary override) and
+`OMNIROUTE_PORT`/`PORT`; see [src-tauri/README.md](src-tauri/README.md).
 
 Then open <http://127.0.0.1:20129/dashboard>. **The first-login dashboard
 password is `CHANGEME`** (inherited from the original); change it immediately,
@@ -231,16 +238,19 @@ Full matrix: [docs/PARITY.md](docs/PARITY.md); page-by-page audit:
 
 **171 providers are statically registered**: 122 bulk-extracted plain-HTTP
 API-key entries (OpenAI/OpenAI-Responses/Claude/Gemini wire formats) plus
-hand-written entries, the `ollama`/`lmstudio` local lanes and 12
-operator-supplied local gateways (`9router`, `vllm`, `llama-cpp`, … — base
-URL required upfront, no guessed target; normal providers that serve once
-you add a connection pointing at your local server), the
+hand-written entries, the `ollama`/`lmstudio` local lanes and 14
+operator-supplied providers (12 local gateways such as `9router`,
+`vllm`, `llama-cpp`, plus `snowflake` and `databricks` — base URL
+required upfront, no guessed target; normal providers that serve once
+you add a connection pointing at your server), the
 `codex`/`antigravity` subscription OAuth executors, and 7 search providers
 (`tavily`, `exa`, `brave`, `serper`, `firecrawl`, `jina`, `tinyfish`).
 Dynamic `openai-compatible-*` / `anthropic-compatible-*` families cover
 arbitrary compatible endpoints. A registered provider does nothing until you
-give it a credential; the dashboard's 352-entry catalog is a directory of
-what *could* be connected, not 352 working integrations. Providers with no
+give it a credential; the dashboard's 364-entry catalog is a directory of
+what *could* be connected, not 364 working integrations. Every
+registered provider id appears in it under its canonical id
+(`canonicalId` names the registry id for alias rows). Providers with no
 seeded models are labelled as such (`seedClassification: "probeable-hint"`,
 or `"operator-supplied"` for local gateways, in `/v1/provider-catalog` and
 `/v1/providers`): add a key and probe/sync discovers the real roster —
@@ -269,9 +279,10 @@ cannot substitute a sibling; name the combo for its full chain), and
 never probe a guessed model: providers with no known model are asked for
 their models listing first, and an inconclusive test says "not proven"
 instead of reporting a healthy key as broken. A spend-capped key refuses
-unpriced models rather than treating unknown price as free; on a fresh or
-offline install whose price catalog has never refreshed, the refusal says
-so and names the fix.
+unpriced models rather than treating unknown price as free; free-named
+and local models carry explicit zero pricing in the bundled snapshot, so
+they work offline, and the refusal names the fix (refresh the catalog or
+remove the limit).
 
 **Free-provider catalog:** an embedded baseline (123 providers / 782 models
 at last generation, of which 95 providers / 460 models are active and the
@@ -325,8 +336,11 @@ routes answer not-found instead of showing mock data. See
 Two locale packs are served: **English (`en`) and Simplified Chinese
 (`zh-CN`)**, with browser-language detection and English fallback. The
 other 64 packs inherited from the original were never served and were
-deleted in 2026-12; zh-CN still has 94 keys rendering in English (16
-missing + 78 marked untranslated). There is no RTL layout.
+deleted in 2026-12. Measured against `en` (13,309 keys), zh-CN
+(13,293 keys) is missing 16 keys, which render in English; 469 values
+are byte-identical to English (many legitimately: names and numbers),
+and the pack carries no untranslated marker, so no larger
+untranslated count is claimed. There is no RTL layout.
 
 The desktop shell is **Tauri** (`src-tauri/`, OS webview — WebKitGTK on
 Linux): window + tray + gateway supervisor + autostart; it reuses an
@@ -352,10 +366,15 @@ omniroute mcp                 # read-only MCP over stdio
 omniroute doctor [--host ADDR]  # config/credentials checkup
 omniroute reset-password [--password X | --password-stdin]
 # Global flags: --output json|table, --api-key, --base-url
+# (--base-url: status/models/providers only; a flag a command does not
+# consume is refused with exit 2 instead of silently ignored)
 ```
 
-`status`/`models`/`providers` find the running gateway by `--port`, then
-the pidfile's recorded port, then `PORT`, then 20129. `providers` needs
+`status`/`models`/`providers` find the running gateway by `--base-url`
+(when given), else `--port`, then the pidfile's recorded port, then
+`PORT`, then 20129. `status` reports the gateway build
+(`gatewayBuild`, including `.pkgrelN` on packaged builds) so
+GUI/gateway skew is visible without pacman. `providers` needs
 management auth: set `OMNIROUTE_API_KEY` to the master key (or pass an
 admin key); a dashboard login session cannot be used from the CLI.
 `doctor` exits non-zero on real problems — including a non-loopback bind
@@ -546,7 +565,7 @@ variables the code actually reads are listed.
 | `OMNIROUTE_HISTORY_RETENTION_DAYS` | 30 | Request-history retention window in days (process environment only; clamped 1-3650) |
 | `OMNIROUTE_HISTORY_MAX_MB` | 4096 | Size backstop for `history.db` in MiB (0 = unlimited; imported history is exempt from size pruning) |
 | `OPENCODE_GO_API_KEY` | unset | Fallback OpenCode Go credential for subscription-usage discovery when no managed connection exists |
-| `CODEX_CLIENT_VERSION` / `ANTIGRAVITY_CLIENT_VERSION` | bundled | Client-version strings sent by the Codex / Antigravity subscription adapters |
+| `CODEX_CLIENT_VERSION` / `ANTIGRAVITY_CLIENT_VERSION` / `ANTIGRAVITY_CLI_VERSION` | bundled | Client-version strings sent by the subscription adapters: Codex, Antigravity IDE profile, and Antigravity CLI profile respectively (the two Antigravity vars are distinct; each profile reads only its own) |
 | `OMNIROUTE_SHUTDOWN_GRACE_SECONDS` | 10 | Grace period for in-flight requests on shutdown (0–60) |
 | `CODEX_OAUTH_CLIENT_ID` | unset | Operator-supplied OAuth client for the Codex subscription adapter (required only if that adapter is enabled; none bundled) |
 | `ANTIGRAVITY_OAUTH_CLIENT_ID` / `ANTIGRAVITY_OAUTH_CLIENT_SECRET` | unset | Operator-supplied OAuth client for the Antigravity subscription adapter (required only if enabled; none bundled) |
@@ -567,6 +586,59 @@ cargo clippy --all-targets    # exits 0; pre-existing warnings remain (not -D wa
 
 CI (`.github/workflows/ci.yml`) runs `cargo test --locked` on
 every push and pull request; that run is the authoritative result.
+Test count is not coverage evidence: there is currently no coverage,
+fuzz, or mutation gate, and many dashboard tests assert on source
+strings rather than rendered behaviour — treat a green suite as
+regression evidence for what it exercises, not proof of the rest.
+User-facing changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+
+## SBOM
+
+Each release ships a CycloneDX SBOM per binary
+(`omniroute-rust-<version>.cdx.json`,
+`omniroute-gui-<version>.cdx.json`), generated deterministically
+from the committed `Cargo.lock` files by
+`tools/generate_sbom.py` (Python standard library only) and
+installed by the Arch packages under
+`/usr/share/doc/<package>/`. Honest scope: a lockfile records the
+full resolved dependency set, including dev-dependencies and
+packages for other platforms, so the SBOM is a superset of what is
+linked into the binary; and a lockfile carries no license data, so
+the SBOM invents none — see `THIRD-PARTY-NOTICES.md` for licenses.
+The gateway SBOM also carries the vendored dashboard JS
+(preact/hooks/htm, hash-verified from the vendor `SHA256SUMS`) and
+the embedded Material Symbols subset font as a hash-pinned
+component (its upstream version is not recorded, so none is
+invented). System libraries — the full `depends=()` list from
+each Arch recipe, derived from the recipe at generation time —
+and native code inside crates (SQLite, ring, mimalloc) are
+disclosed in the SBOM's scope properties, not listed as
+components with invented versions. CI checks SBOM *content*
+(root, vendored JS, font, system-lib scope), not mere existence,
+on every PR and again at publish. The root `pkg:cargo/...` purl is an identity only: the
+root package is not published on crates.io. `cargo-deny`/`cargo-vet`
+are deliberately not part of this yet (SBOM + SHA-pinned actions
+first).
+
+No build-provenance or SBOM attestation is created or claimed
+for these assets; that label is deferred until it can be bound
+and verified end to end. The trust anchors that do exist are
+the Arch binary repo's signed packages and repo database
+(`SigLevel = Required`, see `packaging/arch/README.md`), the
+release `.sha256` checksums, and the exact-pin pair install
+proof below. An SBOM file here is a generated inventory with
+the scope stated above, not a provenance statement.
+
+Before uploading a tagged release, the publish gate proves the
+exact-pin pair actually installs
+(`tools/prove_package_pair_install.sh`: `pacman -U` of both
+packages in an Arch container with no `-dd`, plus mismatched,
+single-move and removal negatives and a pair downgrade) and
+verifies both SBOM contents and every checksum. That publish
+gate runs only on version tags and is separate from the merge
+gate (tests/supply chain on every PR, including fixture tests
+for the pair/SBOM gates); a manual workflow dispatch exercises
+the package builds and pair install proof, not publishing.
 
 ## License
 
