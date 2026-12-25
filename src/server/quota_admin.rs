@@ -2386,6 +2386,7 @@ mod tests {
 
     #[test]
     fn block9_provider_selection_put_rechecks_proof_and_merges_onto_restored() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Eli BLOCK9 sibling: provider_selection_put writes the
         // settings document, so it crosses the same choke as
         // settings PATCH/POST — proof captured before auth,

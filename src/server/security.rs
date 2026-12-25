@@ -3530,6 +3530,7 @@ mod auth_tests {
 
     #[test]
     fn block6_auth_writers_wait_for_restore_gate() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // B2: change_password blocks on the restore writer gate (a
         // rotation mid-restore must not be overwritten/resurrected by
         // the restore), and the KDF upgrade skips while it is held.
@@ -3588,16 +3589,27 @@ mod auth_tests {
         .unwrap();
         assert_eq!(on_disk.kdf, None, "KDF upgrade skipped under restore gate");
         drop(gate);
-        assert!(auth2.verify("legacy-password"));
-        let upgraded: DashboardAuth = serde_json::from_str(
-            &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
-        )
-        .unwrap();
+        // A transient gate holder from a parallel test can still
+        // make one verify skip the upgrade; poll until it lands.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let upgraded = loop {
+            assert!(auth2.verify("legacy-password"));
+            let on_disk: DashboardAuth = serde_json::from_str(
+                &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
+            )
+            .unwrap();
+            if on_disk.kdf.as_deref() == Some(PASSWORD_KDF) || std::time::Instant::now() >= deadline
+            {
+                break on_disk;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        };
         assert_eq!(upgraded.kdf.as_deref(), Some(PASSWORD_KDF));
     }
 
     #[test]
     fn block7_adoption_waits_for_restore_gate_env_pin() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Eli BLOCK7 major: a login/session check landing
         // between a restore's auth-document write and its reload
         // adopted the restored record first — the reload then
@@ -3646,6 +3658,7 @@ mod auth_tests {
 
     #[test]
     fn block7_session_writers_wait_for_gate_and_mint_rechecks_generation() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Writers x {restore, password change}: logout and the
         // login mint persist the sessions document, so both
         // cross the gate; a mint that waited out a password
@@ -3700,6 +3713,7 @@ mod auth_tests {
 
     #[test]
     fn block7_proof_recheck_inside_gate_after_password_change() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // The vault unlock/rekey choke: a proof captured before
         // a password-change/force-lock composite is rechecked
         // inside the gate, so the stale session's writer never
@@ -4851,6 +4865,7 @@ mod auth_tests {
 
     #[test]
     fn block4_spend_touch_flush_wait_for_restore_writer_gate() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // B2: spend/touch/flush snapshots must not land between a
         // restore's file write and its reload. While the gate is
         // held they wait; after it they apply to the restored set.

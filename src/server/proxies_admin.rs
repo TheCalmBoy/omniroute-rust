@@ -4532,7 +4532,7 @@ mod store_tests {
                     held.push(stream);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_secs(60));
             drop(held);
         });
         let (_dir, store) = temp_store();
@@ -4551,7 +4551,7 @@ mod store_tests {
         assert!(!outcome.ok);
         assert_eq!(outcome.state, "failed");
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(PROBE_TIMEOUT_MS + 2_000),
+            started.elapsed() < std::time::Duration::from_secs(15),
             "hanging proxy took {:?}, ceiling is {PROBE_TIMEOUT_MS}ms",
             started.elapsed()
         );

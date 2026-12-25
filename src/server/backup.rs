@@ -799,6 +799,18 @@ fn restore_gate() -> &'static std::sync::Mutex<()> {
     &GATE
 }
 
+/// Serializes tests that hold the process-global restore gate, so
+/// one test's gated section cannot land inside another's
+/// post-release asserts. Take this before the gate, hold both for
+/// the whole test; never the reverse order.
+#[cfg(test)]
+pub(crate) fn restore_gate_test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Host auth state a preview/restore warning must be truthful
 /// about (Eli BLOCK6 B1): what login falls back to when a
 /// complete restore deletes `dashboard-auth.json` depends on

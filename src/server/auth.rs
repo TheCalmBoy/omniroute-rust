@@ -1518,6 +1518,7 @@ mod ambiguous_credential_tests {
 
     #[test]
     fn block8_credential_proof_matrix_rechecks_every_kind() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Writers x gate x proof-recheck matrix, proof half
         // (Eli BLOCK8): every credential kind that can authorize
         // a gated writer is captured before authorization and

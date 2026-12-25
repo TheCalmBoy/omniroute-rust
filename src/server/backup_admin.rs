@@ -2301,6 +2301,7 @@ mod block6_tests {
 
     #[test]
     fn block7_early_generation_capture_locks_vault_despite_adoption_attempt() {
+        let _serial = backup::restore_gate_test_serial();
         // Eli BLOCK7 major: generation captured at reload time
         // missed a request that adopted the restored record
         // between the document write and the reload, leaving
@@ -2355,6 +2356,7 @@ mod block6_tests {
 
     #[test]
     fn block7_stale_session_cannot_reunlock_after_force_lock() {
+        let _serial = backup::restore_gate_test_serial();
         // Eli BLOCK7 major: vault unlock was ungated with no
         // proof recheck, so a session evicted by a password
         // change re-unlocked the vault after the force-lock.
@@ -2474,6 +2476,7 @@ mod block6_tests {
 
     #[test]
     fn block6_pre_restore_snapshot_flushes_dirty_counters() {
+        let _serial = backup::restore_gate_test_serial();
         // Major: the undo snapshot must carry counters that only
         // exist in memory (throttled spend), flushed under the
         // restore writer gate without deadlocking.
@@ -2518,6 +2521,7 @@ mod block6_tests {
 
     #[test]
     fn block8_backup_writers_recheck_operator_proof_after_gate_wait() {
+        let _serial = backup::restore_gate_test_serial();
         // Writers x gate x proof matrix (Eli BLOCK8): restore
         // upload (JSON + sqlite), restore saved, snapshot
         // create/export/delete authorized by a session that a
@@ -2680,6 +2684,7 @@ mod block6_tests {
 
     #[test]
     fn block8_redaction_writers_recheck_none_proofs_after_gate_wait() {
+        let _serial = backup::restore_gate_test_serial();
         // Writers x gate x proof matrix (Eli BLOCK8): the
         // None-session proofs (master / admin / open-dev) on
         // the secret-redaction config + vault writers were

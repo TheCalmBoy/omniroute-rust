@@ -2688,6 +2688,7 @@ mod live_group_tests {
 
     #[test]
     fn block8_open_dev_cors_proof_rechecked_inside_gate() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Eli BLOCK8 sibling: a CORS widening authorized by
         // the open-dev default queued behind the writer gate
         // must refuse when the first key closes the default
@@ -2791,6 +2792,7 @@ mod live_group_tests {
 
     #[test]
     fn block9_settings_patch_refuses_admin_revoked_during_gate_wait() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Eli BLOCK9: a non-CORS PATCH authorized by an admin
         // key queued behind the writer gate (its auth touch
         // waits there) must refuse when the key is revoked
@@ -2835,6 +2837,7 @@ mod live_group_tests {
 
     #[test]
     fn block9_settings_replace_refuses_session_evicted_during_gate_wait() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Eli BLOCK9: a full-document POST authorized by a
         // session queued behind the writer gate must refuse
         // when the session is evicted inside the gate.
@@ -2878,6 +2881,7 @@ mod live_group_tests {
 
     #[test]
     fn block9_settings_patch_merges_onto_restored_document() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Eli BLOCK9 stale-merge: a PATCH queued behind the
         // writer gate must merge onto the document the gated
         // section (a restore) leaves behind, not overwrite it

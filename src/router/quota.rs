@@ -3043,6 +3043,7 @@ mod tests {
 
     #[test]
     fn pools_and_units_persist_and_disabled_pools_do_not_enforce() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         let dir = tempfile::tempdir().unwrap();
         let mut limits = QuotaLimits::default();
         let set = LimitSet {
@@ -3957,6 +3958,7 @@ mod tests {
 
     #[test]
     fn usage_counters_survive_restart_and_expire() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         let dir = tempfile::tempdir().unwrap();
         let mut set = LimitSet::default();
         set.rpm = Some(5);
@@ -4012,6 +4014,7 @@ mod tests {
     /// and the final flush snapshots every settled charge.
     #[test]
     fn concurrent_flush_and_settlement_never_tear_usage_file() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         let dir = tempfile::tempdir().unwrap();
         let mut set = LimitSet::default();
         set.tpm = Some(10_000_000);
@@ -4322,6 +4325,7 @@ mod tests {
     }
     #[test]
     fn usage_save_skips_while_a_restore_holds_the_writer_gate() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         let dir = tempfile::tempdir().unwrap();
         let tracker = QuotaTracker::load(dir.path());
         {
