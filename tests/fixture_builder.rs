@@ -119,3 +119,36 @@ fn wipe_unlinks_symlink_entries_without_touching_targets() {
     run(Tier::Empty, 42, &out, true).unwrap();
     assert!(target.join("keep.txt").exists(), "wipe followed a symlink");
 }
+
+#[test]
+fn parent_dir_component_refused_even_with_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let innocent = dir.path().join("innocent");
+    std::fs::create_dir_all(&innocent).unwrap();
+    std::fs::write(dir.path().join("keep.txt"), "x").unwrap();
+
+    // `innocent/..` is the parent dir itself: wipe would empty it.
+    let err = run(Tier::Empty, 42, &innocent.join(".."), true).unwrap_err();
+    assert!(err.contains(".. component"), "{err}");
+    assert!(dir.path().join("keep.txt").exists(), "wipe must not run");
+
+    // Traversal into the live dir and back out to an innocent name.
+    for out in [
+        innocent.join("../.omniroute-rust"),
+        innocent.join("../../fixture"),
+        std::path::PathBuf::from("../fixture"),
+        std::path::PathBuf::from("a/b/../../fixture"),
+    ] {
+        let err = run(Tier::Empty, 42, &out, true).unwrap_err();
+        assert!(err.contains(".. component"), "{}: {err}", out.display());
+    }
+    assert!(dir.path().join("keep.txt").exists());
+}
+
+#[test]
+fn bare_dot_and_root_refused() {
+    for out in [".", "./", "/"] {
+        let err = run(Tier::Empty, 42, std::path::Path::new(out), true).unwrap_err();
+        assert!(err.contains("no directory name"), "{out}: {err}");
+    }
+}

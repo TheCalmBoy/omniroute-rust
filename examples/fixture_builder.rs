@@ -24,7 +24,7 @@ use omniroute_rust::server::settings::Settings;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const EPOCH_MS: u128 = 1_766_707_200_000; // frozen fixture epoch
 const DAY_MS: u128 = 86_400_000;
@@ -686,6 +686,32 @@ fn guard_output(out: &Path) -> Result<(), String> {
             out.display()
         ))
     };
+    // A `..` component makes the lexical path lie about where seeding
+    // (and --wipe) actually lands: `innocent/..` is the parent dir,
+    // `link/../x` resolves through the link target's parent, and the
+    // ancestor walk below cannot reconstruct a suffix across `..`.
+    // Refuse it outright instead of trying to normalize safely.
+    if out
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing output path with .. component: {}",
+            out.display()
+        ));
+    }
+    // Bare `.` / `./` is the current dir and `/` is the filesystem
+    // root: wiping either is never a fixture. (A leading `./fixture`
+    // is fine; only a path with no normal component is refused.)
+    if !out
+        .components()
+        .any(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(format!(
+            "refusing output path with no directory name: {}",
+            out.display()
+        ));
+    }
     if has_live_component(out) {
         return refuse();
     }
@@ -716,6 +742,20 @@ fn guard_output(out: &Path) -> Result<(), String> {
             }
             if has_live_component(&full) {
                 return refuse();
+            }
+            // Resolved root or home dir (e.g. via a symlinked parent
+            // plus an innocent name that canonicalizes back) is never
+            // a fixture target either.
+            if full.parent().is_none()
+                || std::env::var_os("HOME")
+                    .and_then(|h| std::fs::canonicalize(h).ok())
+                    .map(|h| h == full)
+                    .unwrap_or(false)
+            {
+                return Err(format!(
+                    "refusing output path resolving to root or home: {}",
+                    out.display()
+                ));
             }
             break;
         }
