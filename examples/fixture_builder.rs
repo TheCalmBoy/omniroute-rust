@@ -691,10 +691,7 @@ fn guard_output(out: &Path) -> Result<(), String> {
     // `link/../x` resolves through the link target's parent, and the
     // ancestor walk below cannot reconstruct a suffix across `..`.
     // Refuse it outright instead of trying to normalize safely.
-    if out
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if out.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!(
             "refusing output path with .. component: {}",
             out.display()
@@ -703,10 +700,7 @@ fn guard_output(out: &Path) -> Result<(), String> {
     // Bare `.` / `./` is the current dir and `/` is the filesystem
     // root: wiping either is never a fixture. (A leading `./fixture`
     // is fine; only a path with no normal component is refused.)
-    if !out
-        .components()
-        .any(|c| matches!(c, Component::Normal(_)))
-    {
+    if !out.components().any(|c| matches!(c, Component::Normal(_))) {
         return Err(format!(
             "refusing output path with no directory name: {}",
             out.display()
