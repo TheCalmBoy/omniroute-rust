@@ -969,9 +969,13 @@ async fn connect_tunnel_send(
             body: UpstreamBody::Stream(deadline_stream(decoded, body_deadline)),
         })
     };
+    // Work timeout, not setup: `work` includes send_request, so the
+    // origin may already have processed a non-idempotent create.
+    // The message must stay absent from is_connect_phase prefixes,
+    // or sibling replay can duplicate that create.
     tokio::time::timeout(timeout, work)
         .await
-        .map_err(|_| UpstreamError::Transport("proxy CONNECT timed out".into()))?
+        .map_err(|_| UpstreamError::Transport("tunnel request timed out".into()))?
 }
 
 /// Redirect policy for credentialed upstream dispatch. Requests carry API
@@ -2272,6 +2276,7 @@ mod tests {
         }
         for msg in [
             "tunnel request failed: connection reset",
+            "tunnel request timed out",
             "upstream body is not valid UTF-8",
             "upstream sent unsupported content-encoding 'zstd' through CONNECT tunnel",
             "upstream headers timed out",
@@ -2282,6 +2287,20 @@ mod tests {
             );
         }
         assert!(!UpstreamError::BodyTooLarge { limit: 1 }.is_connect_phase());
+    }
+
+    #[test]
+    fn tunnel_work_timeout_is_not_connect_phase_but_setup_timeout_is() {
+        // Setup timeout fires before dispatch: replay is safe.
+        assert!(
+            UpstreamError::Transport("proxy CONNECT timed out".to_string()).is_connect_phase()
+        );
+        // Work timeout wraps send_request: the origin may already
+        // have processed the request, so replay could duplicate a
+        // non-idempotent create. It must never classify connect-phase.
+        assert!(
+            !UpstreamError::Transport("tunnel request timed out".to_string()).is_connect_phase()
+        );
     }
 
     fn cfg() -> Config {
