@@ -2,8 +2,10 @@ name: Phase 3 baselines (suspect-only)
 
 # PLAN.md Phase 3/3b automated baselines. Output is candidate/suspect
 # only, never confirmed findings, never reading credit. SARIF and raw
-# output stay in private workflow artifacts: no code-scanning upload,
-# so no public alerts on this public fork.
+# output go to workflow artifacts with no code-scanning upload, so
+# findings are unlisted (no public alerts) -- but NOT private: this
+# is a public fork, so anyone can download the artifacts and read
+# unfixed findings in them. Treat artifact contents as public.
 on:
   workflow_dispatch:
   pull_request:
@@ -41,7 +43,7 @@ jobs:
           upload: never
           output: sarif-results
           category: phase3-baseline
-      - name: Upload SARIF private artifact
+      - name: Upload SARIF artifact (public, unlisted)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -72,7 +74,7 @@ jobs:
             --metrics=off --disable-version-check \
             src/ src-tauri/src/ || true
           test -s semgrep.sarif
-      - name: Upload SARIF private artifact
+      - name: Upload SARIF artifact (public, unlisted)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -100,7 +102,7 @@ jobs:
         run: |
           cargo deny --locked check licenses bans sources \
             2>&1 | tee cargo-deny.txt
-      - name: Upload report private artifact
+      - name: Upload report artifact (public, unlisted)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
