@@ -1967,6 +1967,7 @@ mod tests {
         // used the non-blocking restore gate, so a gate held by
         // another thread (a restore, or a parallel test) made the
         // flush silently no-op and the file never landed.
+        let _serial = crate::server::backup::restore_gate_test_serial();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
         let config = SelectionConfig::default();
