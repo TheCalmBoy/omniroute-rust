@@ -3960,8 +3960,11 @@ impl Backup {
 }
 
 /// Upload cap: JSON documents are kilobytes, but a full backup carries a
-/// base64 history.db snapshot (tens of MB at the retention window).
-pub const MAX_UPLOAD_BYTES: usize = 96 * 1024 * 1024;
+/// base64 history.db snapshot (hundreds of MB at the retention window).
+/// Restore/inspect are operator-session-only, and every read of an
+/// uploaded or stored backup is bounded by this cap, so peak memory
+/// stays a small multiple of it. Streaming parse is the later step.
+pub const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 /// Parse an uploaded backup document, rejecting anything that is not one
 /// before the handler reaches the filesystem.
@@ -3974,7 +3977,7 @@ pub fn parse_upload(bytes: &[u8]) -> Result<Backup, String> {
     }
     let raw: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("not a valid backup document: {e}"))?;
-    let mut backup: Backup = serde_json::from_value(raw.clone())
+    let mut backup: Backup = Backup::deserialize(&raw)
         .map_err(|e| format!("not a valid backup document: {e}"))?;
     // Envelope blindness (GAP6 G8): unknown top-level / per-file
     // fields from a newer build were dropped by serde with no
@@ -4931,9 +4934,16 @@ mod backup_tests {
 
     #[test]
     fn upload_size_limit_is_enforced() {
+        assert_eq!(MAX_UPLOAD_BYTES, 512 * 1024 * 1024);
         let huge = vec![b' '; MAX_UPLOAD_BYTES + 1];
         let err = parse_upload(&huge).unwrap_err();
         assert!(err.contains("over the"), "unexpected error: {err}");
+        // A backup larger than the old 96 MiB cap is no longer refused
+        // for size: it fails (or passes) on content alone.
+        let mut over_old_cap = vec![b' '; 96 * 1024 * 1024 + 1];
+        over_old_cap[0] = b'{';
+        let err = parse_upload(&over_old_cap).unwrap_err();
+        assert!(!err.contains("over the"), "size must not refuse: {err}");
     }
 
     #[test]

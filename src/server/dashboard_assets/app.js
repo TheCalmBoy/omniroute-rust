@@ -3667,8 +3667,8 @@ PAGES.storage = {
         sqlInvalidate();
         return;
       }
-      if (f.size > 96 * 1024 * 1024) {
-        $('st2-summary').innerHTML = `<span class="s-err">${esc(f.name)} is ${esc(fmtBytes(f.size))} and is not a SQLite database — JSON backups are limited to 96 MB. Check the file; a TypeScript storage.sqlite is detected automatically.</span>`;
+      if (f.size > 512 * 1024 * 1024) {
+        $('st2-summary').innerHTML = `<span class="s-err">${esc(f.name)} is ${esc(fmtBytes(f.size))} and is not a SQLite database — JSON backups are limited to 512 MB. Check the file; a TypeScript storage.sqlite is detected automatically.</span>`;
         return;
       }
       const fileEl = $('st2-file');

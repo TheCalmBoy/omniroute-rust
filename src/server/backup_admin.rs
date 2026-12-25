@@ -456,18 +456,45 @@ fn new_snapshot_id(created_at_ms: u128) -> String {
     format!("omniroute-backup-{stamp}-{short}.json")
 }
 
+/// Read a backup file with memory bounded by the upload cap: refuse
+/// from metadata before allocating, and cap the read itself so a file
+/// that grows between stat and read still cannot exceed the bound.
+fn read_backup_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let cap = backup::MAX_UPLOAD_BYTES as u64;
+    if std::fs::metadata(path)?.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("backup file is over the {cap}-byte limit"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(cap + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("backup file is over the {cap}-byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
 #[allow(clippy::result_large_err)]
 fn load_snapshot(data_dir: &Path, id: &str) -> Result<Backup, ApiError> {
     let id = sanitize_id(id)?;
     let path = snapshot_path(data_dir, &id);
-    let text = std::fs::read_to_string(&path).map_err(|e| {
+    let bytes = read_backup_capped(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ApiError::new(404, format!("backup '{id}' not found"))
+        } else if e.kind() == std::io::ErrorKind::InvalidData {
+            ApiError::new(413, format!("backup '{id}': {e}"))
         } else {
             ApiError::new(500, format!("read backup '{id}': {e}"))
         }
     })?;
-    let backup = backup::parse_upload(text.as_bytes()).map_err(bad_request)?;
+    let backup = backup::parse_upload(&bytes).map_err(bad_request)?;
     // Same provenance gate as list/restore, at the shared load:
     // a provenance-invalid snapshot (unknown mode, future
     // format, unknown/duplicate/inconsistent documents) must
@@ -590,8 +617,8 @@ fn list_snapshots_detailed(data_dir: &Path) -> (Vec<Snapshot>, Vec<InvalidSnapsh
             });
             continue;
         }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
+        let bytes = match read_backup_capped(&path) {
+            Ok(bytes) => bytes,
             Err(e) => {
                 invalid.push(InvalidSnapshot { id, bytes: meta.len(), error: format!("unreadable: {e}") });
                 continue;
@@ -601,7 +628,7 @@ fn list_snapshots_detailed(data_dir: &Path) -> (Vec<Snapshot>, Vec<InvalidSnapsh
         // documents, inconsistent present/absent, unknown mode
         // and future format list as invalid, not as restorable
         // snapshots that only fail when clicked.
-        match backup::parse_upload(text.as_bytes())
+        match backup::parse_upload(&bytes)
             .and_then(|backup| backup.check_provenance().map(|_| backup))
         {
             Ok(backup) => out.push(snapshot_of(id, &backup, meta.len())),
@@ -1171,7 +1198,7 @@ fn json_upload_bytes(upload: &UploadTemp) -> Result<Vec<u8>, ApiError> {
              check the file (a TypeScript storage.sqlite is detected automatically)",
         ));
     }
-    std::fs::read(&upload.path)
+    read_backup_capped(&upload.path)
         .map_err(|e| internal(format_args!("read upload temp file: {e}")))
 }
 
@@ -1924,6 +1951,23 @@ mod corrupt_snapshot_tests {
         assert!(!backups.join("omniroute-backup-bad.json").exists());
         #[cfg(unix)]
         assert!(std::path::Path::new("/etc/passwd").exists(), "symlink target untouched");
+    }
+
+    #[test]
+    fn capped_read_refuses_over_cap_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.json");
+        std::fs::write(&small, b"{}").unwrap();
+        assert_eq!(read_backup_capped(&small).unwrap(), b"{}");
+        // Sparse file over the cap: refused from metadata, so the
+        // test itself never allocates the oversized body.
+        let huge = dir.path().join("huge.json");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(backup::MAX_UPLOAD_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let err = read_backup_capped(&huge).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("over the"), "{err}");
     }
 }
 
