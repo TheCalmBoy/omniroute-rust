@@ -8495,6 +8495,7 @@ mod tests {
 
     #[test]
     fn block8_api_key_writers_recheck_proof_after_gate_wait() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Writers x gate x proof matrix (Eli BLOCK8): create /
         // update / revoke / rotate authorized by a session that
         // a rotation evicts during the gate wait all refuse

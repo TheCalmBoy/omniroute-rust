@@ -5828,6 +5828,7 @@ mod tests {
 
     #[test]
     fn vault_entries_expire_and_are_bounded() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         let _gate = crate::server::backup::restore_writer_gate();
         let dir = tempfile::tempdir().unwrap();
         let mut vault = PersistentVault::open(
@@ -6073,6 +6074,7 @@ mod tests {
 
     #[test]
     fn block4_counters_wait_for_restore_writer_gate() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // B2: counter persist writes the whole config document;
         // ungated it resurrects the pre-restore config over a
         // restore in flight.
@@ -6117,6 +6119,7 @@ mod tests {
 
     #[test]
     fn block7_replace_merged_checked_waits_for_gate_and_merges_on_restored() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Eli BLOCK7 major: the production PUT writer was
         // ungated (only the test-used `replace` was gated), so
         // it merged onto the pre-restore document and persisted
@@ -6176,6 +6179,7 @@ mod tests {
 
     #[test]
     fn block7_vault_writers_wait_for_restore_gate() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Writers x {restore, force-lock}: unlock, rekey, and
         // lock serialize with the gated section; a force-lock
         // inside it lands before a waiting unlock is judged
@@ -6230,6 +6234,7 @@ mod tests {
 
     #[test]
     fn block7_vault_entry_persist_defers_across_gated_section() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         // Entry seal/prune x {restore, force-lock}: while a
         // gated section runs, minted entries do not seal and a
         // prune does not rewrite the vault file; both land on
