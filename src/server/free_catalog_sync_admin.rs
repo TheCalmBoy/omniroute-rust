@@ -10,10 +10,14 @@
 //!   stage a candidate overlay, return its diff. Nothing is applied.
 //! * `POST /v1/free-catalog/sync/apply` `{previewId}` — apply exactly
 //!   the previewed candidate. A stale id is refused (409).
+//!   Operator-tier: applying rewrites the catalog overlay in one
+//!   shot (provider base URLs included), so an admin API key may
+//!   preview and discard but never apply.
 //! * `POST /v1/free-catalog/sync/discard` `{previewId?}` — drop the
 //!   pending preview.
 //!
-//! Management-gated like the catalog read API. A failed preview is a
+//! Management-gated like the catalog read API, with apply
+//! operator-tier on top. A failed preview is a
 //! 502 with the last good overlay still serving (offline-safe); sync
 //! being off is a 409 naming the opt-in, not a silent no-op.
 
@@ -161,6 +165,19 @@ pub async fn sync_apply(
     if let Err(e) = gate(&state, &headers) {
         return e;
     }
+    // Blanket operator-tier, before parse: applying a preview
+    // rewrites the whole catalog overlay at once — provider
+    // identity/base URLs for existing credentialed rows included —
+    // so it is mass retarget, not everyday management automation.
+    // This subsumes the internal-source gate for apply (preview and
+    // settings keep theirs); preview/discard stay admin-reachable.
+    if let Err(e) = crate::server::auth::require_not_admin_key(
+        &state,
+        &headers,
+        "applying a free-catalog sync preview",
+    ) {
+        return e.into();
+    }
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => return ApiError::new(400, "invalid JSON body").into(),
@@ -172,9 +189,6 @@ pub async fn sync_apply(
     else {
         return ApiError::new(400, "expected {\"previewId\": \"<id from preview>\"}").into();
     };
-    if let Err(e) = internal_source_gate(&state, &headers) {
-        return e;
-    }
     let _gate = crate::server::admin::gate_apply_lock();
     match free_catalog_sync::apply(&state.config.data_dir, preview_id) {
         Ok(pending) => {
@@ -233,5 +247,166 @@ pub async fn sync_discard(
             .into_response()
         }
         Err(error) => ApiError::new(409, error).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+
+    fn bearer(key: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {key}").parse().unwrap(),
+        );
+        headers
+    }
+
+    /// Stage a pending preview from the committed mnfst fixture via
+    /// the fixture seam (no fetch), exactly as a preview would leave
+    /// it on disk. Returns the preview id.
+    fn stage_pending(data_dir: &std::path::Path) -> String {
+        let data: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/mnfst-data.json")).unwrap();
+        let pending = free_catalog_sync::stage_preview(
+            data_dir,
+            free_catalog_sync::MNFST_DATA_URL,
+            &data,
+            None,
+            vec![],
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join(free_catalog_sync::PENDING_FILE),
+            serde_json::to_string_pretty(&pending).unwrap(),
+        )
+        .unwrap();
+        pending.preview_id
+    }
+
+    #[tokio::test]
+    async fn admin_catalog_sync_apply_is_operator_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Public source: the internal-source gate must not be what
+        // stops the admin key below — the blanket apply gate is.
+        raw.config.free_catalog_sync_url = free_catalog_sync::MNFST_DATA_URL.into();
+        raw.config.api_key = Some("master-test-key-0123456789".into());
+        let state = Arc::new(raw);
+        let admin = state
+            .api_keys
+            .try_create(
+                "automation",
+                "admin",
+                None,
+                vec![],
+                vec![],
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        let admin_headers = bearer(&admin.key);
+        let op_headers = bearer(&state.auth.login("CHANGEME").unwrap());
+        let master_headers = bearer("master-test-key-0123456789");
+        let overlay = dir.path().join(crate::free_catalog::OVERLAY_FILE);
+        let pending_file = dir.path().join(free_catalog_sync::PENDING_FILE);
+
+        // Preview stays admin-reachable: while sync is off the admin
+        // key is refused by the opt-in (409), not by tier (403).
+        let resp = sync_preview(State(state.clone()), admin_headers.clone()).await;
+        assert_eq!(resp.status().as_u16(), 409, "admin preview while off");
+
+        // Operator opts in; a preview is staged for review.
+        let resp = sync_settings(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":true}"#),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200, "operator enables sync");
+        let preview_id = stage_pending(dir.path());
+
+        // Discard stays admin-reachable.
+        let resp = sync_discard(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(format!(r#"{{"previewId":"{preview_id}"}}"#)),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200, "admin discard");
+        assert!(!pending_file.exists(), "discard drops the pending preview");
+
+        // Apply is operator-tier: the admin key is refused and
+        // nothing lands — pending preview intact for the operator.
+        let preview_id = stage_pending(dir.path());
+        let resp = sync_apply(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(format!(r#"{{"previewId":"{preview_id}"}}"#)),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 403, "admin apply");
+        assert!(!overlay.exists(), "admin apply must not write the overlay");
+        assert!(pending_file.exists(), "admin apply must not consume the preview");
+
+        // Tier is judged before the body is parsed: a malformed
+        // admin body is still 403, while operator and master
+        // malformed bodies reach the parser and are 400. None of
+        // the three mutates anything.
+        let resp = sync_apply(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from("not-json"),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 403, "admin apply malformed body");
+        let resp = sync_apply(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from("not-json"),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 400, "operator apply malformed body");
+        let resp = sync_apply(
+            State(state.clone()),
+            master_headers.clone(),
+            axum::body::Bytes::from("not-json"),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 400, "master apply malformed body");
+        assert!(!overlay.exists(), "malformed apply must not write the overlay");
+        assert!(pending_file.exists(), "malformed apply must not consume the preview");
+
+        // The master key applies exactly that preview: scoped
+        // automation's operator-tier leg, same as a session.
+        let resp = sync_apply(
+            State(state.clone()),
+            master_headers.clone(),
+            axum::body::Bytes::from(format!(r#"{{"previewId":"{preview_id}"}}"#)),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200, "master apply");
+        assert!(overlay.exists(), "master apply writes the overlay");
+        assert!(!pending_file.exists(), "master apply consumes the preview");
+
+        // The operator session applies a fresh preview too.
+        std::fs::remove_file(&overlay).unwrap();
+        let preview_id = stage_pending(dir.path());
+        let resp = sync_apply(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(format!(r#"{{"previewId":"{preview_id}"}}"#)),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200, "operator apply");
+        assert!(overlay.exists(), "operator apply writes the overlay");
+        assert!(!pending_file.exists(), "operator apply consumes the preview");
     }
 }
