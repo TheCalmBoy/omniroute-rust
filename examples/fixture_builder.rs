@@ -17,7 +17,9 @@ use omniroute_rust::history::HistoryWriter;
 use omniroute_rust::server::combos_admin::ManagedCombo;
 use omniroute_rust::server::providers_admin::ProviderConnection;
 use omniroute_rust::server::proxies_admin::{Proxy, ProxyKind};
-use omniroute_rust::server::security::{ApiKeyEntry, DashboardAuth, PASSWORD_KDF, PASSWORD_PBKDF2_ITERATIONS};
+use omniroute_rust::server::security::{
+    ApiKeyEntry, DashboardAuth, PASSWORD_KDF, PASSWORD_PBKDF2_ITERATIONS,
+};
 use omniroute_rust::server::settings::Settings;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -52,9 +54,39 @@ struct Counts {
 
 fn counts(tier: Tier) -> Counts {
     match tier {
-        Tier::Realistic => Counts { accounts: 174, models: 2_000, combos: 20, history: 283_000, keys: 40, proxies: 60, aliases: 50, prefixes: 30, audit: 20_000 },
-        Tier::Gate => Counts { accounts: 250, models: 10_000, combos: 35, history: 400_000, keys: 60, proxies: 100, aliases: 80, prefixes: 50, audit: 30_000 },
-        _ => Counts { accounts: 0, models: 0, combos: 0, history: 0, keys: 0, proxies: 0, aliases: 0, prefixes: 0, audit: 0 },
+        Tier::Realistic => Counts {
+            accounts: 174,
+            models: 2_000,
+            combos: 20,
+            history: 283_000,
+            keys: 40,
+            proxies: 60,
+            aliases: 50,
+            prefixes: 30,
+            audit: 20_000,
+        },
+        Tier::Gate => Counts {
+            accounts: 250,
+            models: 10_000,
+            combos: 35,
+            history: 400_000,
+            keys: 60,
+            proxies: 100,
+            aliases: 80,
+            prefixes: 50,
+            audit: 30_000,
+        },
+        _ => Counts {
+            accounts: 0,
+            models: 0,
+            combos: 0,
+            history: 0,
+            keys: 0,
+            proxies: 0,
+            aliases: 0,
+            prefixes: 0,
+            audit: 0,
+        },
     }
 }
 
@@ -69,7 +101,11 @@ impl Rng {
         x
     }
     fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { self.next() % n }
+        if n == 0 {
+            0
+        } else {
+            self.next() % n
+        }
     }
 }
 
@@ -94,8 +130,12 @@ impl Builder {
     fn canary(&mut self, kind: &str) -> String {
         let n = self.canaries.len() + 1;
         let marker = format!("FIXTURE-CANARY-{n}");
-        let value = format!("sk-{marker}-{}", &sha256_hex(&format!("{}-{n}", self.seed))[..16]);
-        self.canaries.push(json!({"marker": marker, "kind": kind, "sha256": sha256_hex(&value)}));
+        let value = format!(
+            "sk-{marker}-{}",
+            &sha256_hex(&format!("{}-{n}", self.seed))[..16]
+        );
+        self.canaries
+            .push(json!({"marker": marker, "kind": kind, "sha256": sha256_hex(&value)}));
         value
     }
     fn tag(&mut self, category: &str) {
@@ -240,21 +280,31 @@ fn build_keys(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
     let mut rows = Vec::with_capacity(c.keys);
     for i in 0..c.keys {
         let (role, key_type) = match i % 8 {
-            0 => ("admin", "admin"),       // legacy full, marked dangerous in manifest
+            0 => ("admin", "admin"), // legacy full, marked dangerous in manifest
             1 => ("operator", "standard"),
             2 => ("helper", "restricted"),
             3 => ("read-only", "restricted"),
             4 => ("full", "standard"),
             _ => ("", "standard"),
         };
-        if i % 8 == 0 { b.tag("key_legacy_full"); }
-        if i % 8 == 2 { b.tag("key_helper"); }
-        if i % 8 == 3 { b.tag("key_read_only"); }
+        if i % 8 == 0 {
+            b.tag("key_legacy_full");
+        }
+        if i % 8 == 2 {
+            b.tag("key_helper");
+        }
+        if i % 8 == 3 {
+            b.tag("key_read_only");
+        }
         let entry = ApiKeyEntry {
             id: format!("key-{i:03}"),
             name: format!("fixture key {i}"),
             key: b.canary("gateway_key"),
-            model_access_mode: if i % 8 == 2 || i % 8 == 3 { "restricted".into() } else { "all".into() },
+            model_access_mode: if i % 8 == 2 || i % 8 == 3 {
+                "restricted".into()
+            } else {
+                "all".into()
+            },
             allowed_models: vec![],
             allowed_combos: vec![],
             allowed_providers: vec![],
@@ -268,9 +318,9 @@ fn build_keys(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
             chaos_mode_enabled: false,
             key_type: key_type.into(),
             expires_at_ms: match i % 11 {
-                4 => Some(EPOCH_MS - DAY_MS),          // expired
-                6 => Some(EPOCH_MS + 12 * 3_600_000),  // expiring <24h
-                7 => Some(EPOCH_MS + 90 * DAY_MS),     // 90-day preselect shape
+                4 => Some(EPOCH_MS - DAY_MS),         // expired
+                6 => Some(EPOCH_MS + 12 * 3_600_000), // expiring <24h
+                7 => Some(EPOCH_MS + 90 * DAY_MS),    // 90-day preselect shape
                 _ => None,
             },
             cost_usd: (i % 7) as f64,
@@ -283,15 +333,30 @@ fn build_keys(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
             last_used_at_ms: None,
             total_requests: (i * 10) as u64,
         };
-        if i % 11 == 4 { b.tag("key_expired"); }
-        if i % 13 == 5 { b.tag("key_revoked"); }
+        if i % 11 == 4 {
+            b.tag("key_expired");
+        }
+        if i % 13 == 5 {
+            b.tag("key_revoked");
+        }
         rows.push(serde_json::to_value(&entry).map_err(|e| e.to_string())?);
     }
     Ok(rows)
 }
 
 fn build_combos(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
-    let strategies = ["priority", "round-robin", "weighted", "random", "least-used", "p2c", "cost-optimized", "context-optimized", "lkgp", "smart"];
+    let strategies = [
+        "priority",
+        "round-robin",
+        "weighted",
+        "random",
+        "least-used",
+        "p2c",
+        "cost-optimized",
+        "context-optimized",
+        "lkgp",
+        "smart",
+    ];
     let mut rows = Vec::with_capacity(c.combos);
     for i in 0..c.combos {
         let members = match i {
@@ -299,15 +364,25 @@ fn build_combos(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
             1 => 12,
             _ => 2 + (i % 5),
         };
-        if i == 0 { b.tag("combo_single_member"); }
-        if i == 1 { b.tag("combo_many_members"); }
-        if i == 2 { b.tag("combo_dead_member"); }
+        if i == 0 {
+            b.tag("combo_single_member");
+        }
+        if i == 1 {
+            b.tag("combo_many_members");
+        }
+        if i == 2 {
+            b.tag("combo_dead_member");
+        }
         let providers: Vec<String> = (0..members)
             .map(|j| {
                 if i == 2 && j == 0 {
                     "fx00/model-00002".into() // stale-404 member
                 } else {
-                    format!("{}/model-{:05}", provider_id((i + j) % PROVIDERS), (i * 13 + j) % 2000)
+                    format!(
+                        "{}/model-{:05}",
+                        provider_id((i + j) % PROVIDERS),
+                        (i * 13 + j) % 2000
+                    )
                 }
             })
             .collect();
@@ -337,12 +412,25 @@ fn build_proxies(b: &mut Builder, c: &Counts) -> Value {
     for i in 0..c.proxies {
         let (kind, url) = match i % 4 {
             0 => (ProxyKind::Http, format!("http://127.0.0.1:{}", 18080 + i)),
-            1 => (ProxyKind::Socks5, format!("socks5h://127.0.0.1:{}", 19080 + i)),
-            2 => (ProxyKind::Http, format!("http://proxy-{i}.fixture.test:8080")),
-            _ => (ProxyKind::CfRelay, format!("https://relay-{i}.fixture.test")),
+            1 => (
+                ProxyKind::Socks5,
+                format!("socks5h://127.0.0.1:{}", 19080 + i),
+            ),
+            2 => (
+                ProxyKind::Http,
+                format!("http://proxy-{i}.fixture.test:8080"),
+            ),
+            _ => (
+                ProxyKind::CfRelay,
+                format!("https://relay-{i}.fixture.test"),
+            ),
         };
-        if i % 7 == 3 { b.tag("proxy_dead"); }
-        if i % 6 == 5 { b.tag("proxy_hanging_shaped"); }
+        if i % 7 == 3 {
+            b.tag("proxy_dead");
+        }
+        if i % 6 == 5 {
+            b.tag("proxy_hanging_shaped");
+        }
         proxies.push(Proxy {
             id: format!("proxy-{i:03}"),
             name: format!("fixture proxy {i}"),
@@ -352,15 +440,26 @@ fn build_proxies(b: &mut Builder, c: &Counts) -> Value {
             password: Some(b.canary("proxy_password")),
             relay_token: None,
             enabled: i % 7 != 3,
-            last_ok_ms: if i % 7 == 3 { None } else { Some(EPOCH_MS as u64) },
-            last_error: if i % 7 == 3 { Some("connection refused (fixture)".into()) } else { None },
+            last_ok_ms: if i % 7 == 3 {
+                None
+            } else {
+                Some(EPOCH_MS as u64)
+            },
+            last_error: if i % 7 == 3 {
+                Some("connection refused (fixture)".into())
+            } else {
+                None
+            },
             latency_ms: Some(10 + (i % 90) as u64),
         });
     }
     let mut account_proxies = Map::new();
     for i in 0..c.accounts.min(c.proxies) {
         if i % 3 == 0 {
-            account_proxies.insert(format!("conn-{i:04}"), json!(format!("proxy-{:03}", i % c.proxies.max(1))));
+            account_proxies.insert(
+                format!("conn-{i:04}"),
+                json!(format!("proxy-{:03}", i % c.proxies.max(1))),
+            );
             b.tag("proxy_pinned");
         }
     }
@@ -402,15 +501,27 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
     let db = b.out.join("history.db");
     let mut conn = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
     let columns: Vec<String> = {
-        let mut stmt = conn.prepare("PRAGMA table_info(history)").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(history)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
     };
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     {
-        let cols: Vec<&str> = columns.iter().map(|s| s.as_str()).filter(|c| *c != "id").collect();
+        let cols: Vec<&str> = columns
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|c| *c != "id")
+            .collect();
         let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
-        let sql = format!("INSERT INTO history ({}) VALUES ({})", cols.join(","), placeholders.join(","));
+        let sql = format!(
+            "INSERT INTO history ({}) VALUES ({})",
+            cols.join(","),
+            placeholders.join(",")
+        );
         let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
         for i in 0..c.history {
             let day = (b.rng.below(90)) as u128;
@@ -430,7 +541,9 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
                 3 => 401,
                 _ => 200,
             };
-            if status != 200 { b.tag("history_failed"); }
+            if status != 200 {
+                b.tag("history_failed");
+            }
             let provider = provider_id(i % PROVIDERS);
             let model = format!("model-{:05}", i % c.models.max(1));
             let values: Vec<rusqlite::types::Value> = cols
@@ -441,7 +554,13 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
                     "boot" => (EPOCH_MS as i64).into(),
                     "ts_ms" => (ts as i64).into(),
                     "model" => model.clone().into(),
-                    "combo" => if i % 3 == 0 { format!("fixture-combo-{}", i % c.combos.max(1)).into() } else { rusqlite::types::Value::Null },
+                    "combo" => {
+                        if i % 3 == 0 {
+                            format!("fixture-combo-{}", i % c.combos.max(1)).into()
+                        } else {
+                            rusqlite::types::Value::Null
+                        }
+                    }
                     "combo_known" => 1i64.into(),
                     "routed_model" => format!("{provider}/{model}").into(),
                     "provider" => provider.clone().into(),
@@ -450,7 +569,13 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
                     "endpoint" => "/v1/chat/completions".to_string().into(),
                     "status" => (status as i64).into(),
                     "latency_ms" => (50 + b.rng.below(2000) as i64).into(),
-                    "tokens_saved" => if i % 4 == 0 { 100i64.into() } else { 0i64.into() },
+                    "tokens_saved" => {
+                        if i % 4 == 0 {
+                            100i64.into()
+                        } else {
+                            0i64.into()
+                        }
+                    }
                     "compressed" => ((i % 4 == 0) as i64).into(),
                     "prompt_tokens" => (100 + b.rng.below(4000) as i64).into(),
                     "completion_tokens" => (50 + b.rng.below(2000) as i64).into(),
@@ -458,12 +583,21 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
                     "cache_read_tokens" | "cache_write_tokens" | "reasoning_tokens" => 0i64.into(),
                     "neurons" => 0.0f64.into(),
                     "request_id" => format!("fixture-req-{i}").into(),
-                    "is_fallback" => if i % 9 == 0 { 1i64.into() } else { rusqlite::types::Value::Null },
+                    "is_fallback" => {
+                        if i % 9 == 0 {
+                            1i64.into()
+                        } else {
+                            rusqlite::types::Value::Null
+                        }
+                    }
                     _ => rusqlite::types::Value::Null,
                 })
                 .collect();
-            stmt.execute(rusqlite::params_from_iter(values.iter())).map_err(|e| e.to_string())?;
-            if i % 5 == 0 { b.tag("history_tool_call_shaped"); }
+            stmt.execute(rusqlite::params_from_iter(values.iter()))
+                .map_err(|e| e.to_string())?;
+            if i % 5 == 0 {
+                b.tag("history_tool_call_shaped");
+            }
         }
     }
     {
@@ -484,10 +618,17 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    let history_rows: i64 = conn.query_row("SELECT count(*) FROM history", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    let audit_rows: i64 = conn.query_row("SELECT count(*) FROM audit", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let history_rows: i64 = conn
+        .query_row("SELECT count(*) FROM history", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let audit_rows: i64 = conn
+        .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
     if history_rows as usize != c.history || audit_rows as usize != c.audit {
-        return Err(format!("history count mismatch: {history_rows}/{} audit {audit_rows}/{}", c.history, c.audit));
+        return Err(format!(
+            "history count mismatch: {history_rows}/{} audit {audit_rows}/{}",
+            c.history, c.audit
+        ));
     }
     Ok(())
 }
@@ -513,23 +654,99 @@ fn assert_floors(b: &Builder, c: &Counts) -> Result<(), String> {
         }
     }
     for shape in [401, 403, 404, 429, 402] {
-        if b.categories.get(&format!("probe_{shape}")).copied().unwrap_or(0) == 0 {
+        if b.categories
+            .get(&format!("probe_{shape}"))
+            .copied()
+            .unwrap_or(0)
+            == 0
+        {
             return Err(format!("probe shape {shape} missing"));
         }
     }
     Ok(())
 }
 
+fn has_live_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == ".omniroute-rust")
+}
+
+/// Refuse any output that is, is inside, or resolves through a symlink
+/// into a live gateway data dir. Checks the lexical path (any
+/// `.omniroute-rust` component, not just the final one) and the
+/// canonicalized existing ancestor plus the not-yet-existing suffix, so
+/// `link-to-live/sub`, `link-to-live` itself, and `.omniroute-rust/sub`
+/// are all refused before anything is wiped or written. A symlinked
+/// output dir is refused outright: seeding through it would write (and
+/// --wipe would delete) wherever it points.
+fn guard_output(out: &Path) -> Result<(), String> {
+    let refuse = || {
+        Err(format!(
+            "refusing to seed a live gateway data dir: {}",
+            out.display()
+        ))
+    };
+    if has_live_component(out) {
+        return refuse();
+    }
+    if std::fs::symlink_metadata(out)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!("refusing symlinked output dir {}", out.display()));
+    }
+    let absolute = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(out)
+    };
+    if has_live_component(&absolute) {
+        return refuse();
+    }
+    let mut ancestor: &Path = &absolute;
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if ancestor.exists() {
+            let resolved = std::fs::canonicalize(ancestor).map_err(|e| e.to_string())?;
+            let mut full = resolved;
+            for part in suffix.iter().rev() {
+                full.push(part);
+            }
+            if has_live_component(&full) {
+                return refuse();
+            }
+            break;
+        }
+        match ancestor.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                ancestor = ancestor.parent().unwrap_or(Path::new("/"));
+            }
+            None => break,
+        }
+    }
+    Ok(())
+}
+
 pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, String> {
+    guard_output(out)?;
     if out.exists() {
-        let non_empty = std::fs::read_dir(out).map(|mut d| d.next().is_some()).unwrap_or(false);
+        let non_empty = std::fs::read_dir(out)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
         if non_empty && !wipe {
-            return Err(format!("refusing non-empty dir {} without --wipe", out.display()));
+            return Err(format!(
+                "refusing non-empty dir {} without --wipe",
+                out.display()
+            ));
         }
         if non_empty && wipe {
             for entry in std::fs::read_dir(out).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
-                if entry.path().is_dir() {
+                let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+                if !is_symlink && entry.path().is_dir() {
                     std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
                 } else {
                     std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
@@ -553,7 +770,8 @@ pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, Strin
         Tier::Corrupt => {
             write_0600(&out.join("history.db"), "not-a-sqlite-database-truncated")?;
             b.write_doc("provider-connections.json", &json!([{"id": "x"}]))?;
-            b.rejected.push(json!({"row": "history.db", "reason": "truncated/corrupt companion seed"}));
+            b.rejected
+                .push(json!({"row": "history.db", "reason": "truncated/corrupt companion seed"}));
         }
         Tier::Malformed => {
             let rows = json!([
@@ -587,7 +805,16 @@ pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, Strin
             let proxies = build_proxies(&mut b, &c);
             b.write_doc("proxies.json", &proxies)?;
             let aliases: Map<String, Value> = (0..c.aliases)
-                .map(|i| (format!("alias-{i}"), json!(format!("{}/model-{:05}", provider_id(i % PROVIDERS), i % c.models))))
+                .map(|i| {
+                    (
+                        format!("alias-{i}"),
+                        json!(format!(
+                            "{}/model-{:05}",
+                            provider_id(i % PROVIDERS),
+                            i % c.models
+                        )),
+                    )
+                })
                 .collect();
             b.write_doc("model-aliases.json", &Value::Object(aliases))?;
             let prefixes: Map<String, Value> = (0..c.prefixes)
@@ -597,7 +824,10 @@ pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, Strin
             let mut settings = Settings::default();
             settings.ui.default_combo = Some("fixture-combo-0".into());
             settings.ui.theme = "dark".into();
-            b.write_doc("settings.json", &serde_json::to_value(&settings).map_err(|e| e.to_string())?)?;
+            b.write_doc(
+                "settings.json",
+                &serde_json::to_value(&settings).map_err(|e| e.to_string())?,
+            )?;
             b.write_doc("dashboard-auth.json", &dashboard_auth(seed))?;
             // quota records: 1 per account + 1 per key, partial/at/over/zero cap
             let quota_rows: Vec<Value> = (0..c.accounts + c.keys)
@@ -693,16 +923,18 @@ fn main() {
         eprintln!("--out DIR is required");
         std::process::exit(2);
     };
-    if out.ends_with(".omniroute-rust") {
-        eprintln!("refusing to seed a live gateway data dir");
-        std::process::exit(2);
-    }
     match run(tier, seed, &out, wipe) {
         Ok(manifest) => {
             println!(
                 "fixture ready: tier={} seed={} accounts={} history={} canaries={} out={}",
-                manifest["tier"], seed, manifest["counts"]["accounts"], manifest["counts"]["history"],
-                manifest["canaries"].as_array().map(|a| a.len()).unwrap_or(0),
+                manifest["tier"],
+                seed,
+                manifest["counts"]["accounts"],
+                manifest["counts"]["history"],
+                manifest["canaries"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(0),
                 out.display()
             );
         }

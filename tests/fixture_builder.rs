@@ -57,3 +57,65 @@ fn double_seed_empty_is_deterministic() {
     let auth_b = std::fs::read_to_string(b.path().join("f/dashboard-auth.json")).unwrap();
     assert_eq!(auth_a, auth_b, "fixture login must be deterministic");
 }
+
+#[test]
+fn live_data_dir_subdir_refused_even_with_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join(".omniroute-rust");
+    let out = live.join("fixture");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("keep.txt"), "x").unwrap();
+    let err = run(Tier::Empty, 42, &out, true).unwrap_err();
+    assert!(err.contains("live gateway data dir"), "{err}");
+    assert!(out.join("keep.txt").exists(), "wipe must not run");
+    let err = run(Tier::Empty, 42, &live, true).unwrap_err();
+    assert!(err.contains("live gateway data dir"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_paths_into_live_data_dir_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join(".omniroute-rust");
+    std::fs::create_dir_all(live.join("sub")).unwrap();
+    std::fs::write(live.join("sub/keep.txt"), "x").unwrap();
+
+    // Symlink whose target is the live dir: out itself is a symlink.
+    let link = dir.path().join("innocent");
+    std::os::unix::fs::symlink(&live, &link).unwrap();
+    let err = run(Tier::Empty, 42, &link, true).unwrap_err();
+    assert!(err.contains("refusing"), "{err}");
+    assert!(live.join("sub/keep.txt").exists());
+
+    // Symlinked parent into the live dir, innocent final component.
+    let err = run(Tier::Empty, 42, &link.join("sub"), true).unwrap_err();
+    assert!(err.contains("live gateway data dir"), "{err}");
+    assert!(live.join("sub/keep.txt").exists(), "wipe must not run");
+
+    // Not-yet-existing child under a symlinked parent into live.
+    let err = run(Tier::Empty, 42, &link.join("new-fixture"), false).unwrap_err();
+    assert!(err.contains("live gateway data dir"), "{err}");
+    assert!(!live.join("new-fixture").exists());
+
+    // Symlinked output dir is refused even when the target is innocent.
+    let innocent = dir.path().join("real");
+    std::fs::create_dir_all(&innocent).unwrap();
+    let link2 = dir.path().join("link2");
+    std::os::unix::fs::symlink(&innocent, &link2).unwrap();
+    let err = run(Tier::Empty, 42, &link2, false).unwrap_err();
+    assert!(err.contains("symlinked output"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn wipe_unlinks_symlink_entries_without_touching_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("keep.txt"), "x").unwrap();
+    let out = dir.path().join("fixture");
+    std::fs::create_dir_all(&out).unwrap();
+    std::os::unix::fs::symlink(&target, out.join("link")).unwrap();
+    run(Tier::Empty, 42, &out, true).unwrap();
+    assert!(target.join("keep.txt").exists(), "wipe followed a symlink");
+}
