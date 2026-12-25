@@ -2209,6 +2209,26 @@ mod tests {
         guard
     }
 
+    /// `save_disk` skips with `WouldBlock` while any parallel test's
+    /// restore-gated section holds the writer gate; that is the
+    /// documented production behaviour, so wait it out (bounded)
+    /// instead of unwrapping the first attempt.
+    fn save_disk_eventually(dir: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match save_disk(dir) {
+                Ok(()) => return,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("save_disk failed: {error}"),
+            }
+        }
+    }
+
     fn limits() -> BudgetLimits {
         BudgetLimits {
             per_account: 200,
@@ -2594,7 +2614,7 @@ mod tests {
             note_quota_429("conn:a", "flint-40b-free", now, 0, &limits);
             now += limits.short_quota_cooldown_ms + 1;
         }
-        save_disk(dir.path()).unwrap();
+        save_disk_eventually(dir.path());
         reset();
         assert_eq!(bootstrap(dir.path()), 1);
         let restored = snapshot(now, &limits);
@@ -2617,7 +2637,7 @@ mod tests {
         let creds = credentials(&["conn:a"]);
         drop(reserve(&creds, &limits, &[], now));
         note_quota_429("conn:a", "flint-40b-free", now, 0, &limits);
-        save_disk(dir.path()).unwrap();
+        save_disk_eventually(dir.path());
         let next_day = window_reset_at(now) + 1_000;
         let snapshot = snapshot(next_day, &limits);
         assert!(!snapshot.session_admission_suspected);
@@ -2933,7 +2953,7 @@ mod tests {
         let creds = credentials(&["conn:a"]);
         drop(reserve(&creds, &limits, &[], now));
         note_quota_429("conn:a", "flint-40b-free", now + 1_000, 0, &limits);
-        save_disk(dir.path()).unwrap();
+        save_disk_eventually(dir.path());
         let before = snapshot(now + 2_000, &limits);
 
         reset();
