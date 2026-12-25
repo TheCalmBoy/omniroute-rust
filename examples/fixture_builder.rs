@@ -26,7 +26,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-const EPOCH_MS: u128 = 1_766_707_200_000; // frozen fixture epoch
+// Epoch anchors to generation time (see run_at): a frozen epoch ages
+// past the 30-day history retention window and boot prune cuts the
+// seeded history. History/audit spread stays inside 29 days.
+const HISTORY_SPREAD_DAYS: u128 = 29;
 const DAY_MS: u128 = 86_400_000;
 pub const FIXTURE_PASSWORD: &str = "fixture-only-password-2026";
 
@@ -119,6 +122,7 @@ fn sha256_hex(text: &str) -> String {
 
 struct Builder {
     seed: u64,
+    epoch_ms: u128,
     out: PathBuf,
     rng: Rng,
     canaries: Vec<Value>,
@@ -222,7 +226,7 @@ fn build_accounts(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
         if i < 3 {
             conn.oauth.access_token = Some(b.canary("oauth_access"));
             conn.oauth.refresh_token = Some(b.canary("oauth_refresh"));
-            conn.oauth.expires_at = Some((EPOCH_MS + DAY_MS) as u64);
+            conn.oauth.expires_at = Some((b.epoch_ms + DAY_MS) as u64);
             b.tag("oauth_shaped");
         }
         if (3..6).contains(&i) {
@@ -261,7 +265,7 @@ fn build_accounts(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
             conn.hidden_models = vec![conn.model_list[0].clone()];
             b.tag("hidden_model");
         }
-        conn.created_at_ms = EPOCH_MS - (i as u128 % 90) * DAY_MS;
+        conn.created_at_ms = b.epoch_ms - (i as u128 % 90) * DAY_MS;
         let mut value = serde_json::to_value(&conn).map_err(|e| e.to_string())?;
         if i == 10 {
             // unknown extra field: forward-compat row
@@ -318,9 +322,9 @@ fn build_keys(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
             chaos_mode_enabled: false,
             key_type: key_type.into(),
             expires_at_ms: match i % 11 {
-                4 => Some(EPOCH_MS - DAY_MS),         // expired
-                6 => Some(EPOCH_MS + 12 * 3_600_000), // expiring <24h
-                7 => Some(EPOCH_MS + 90 * DAY_MS),    // 90-day preselect shape
+                4 => Some(b.epoch_ms - DAY_MS),         // expired
+                6 => Some(b.epoch_ms + 12 * 3_600_000), // expiring <24h
+                7 => Some(b.epoch_ms + 90 * DAY_MS),    // 90-day preselect shape
                 _ => None,
             },
             cost_usd: (i % 7) as f64,
@@ -329,7 +333,7 @@ fn build_keys(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
             spend_day: 0,
             spend_week: 0,
             unpriced_requests: 0,
-            created_at_ms: EPOCH_MS - DAY_MS,
+            created_at_ms: b.epoch_ms - DAY_MS,
             last_used_at_ms: None,
             total_requests: (i * 10) as u64,
         };
@@ -400,7 +404,7 @@ fn build_combos(b: &mut Builder, c: &Counts) -> Result<Vec<Value>, String> {
             max_retries: 0,
             retry_delay_ms: 0,
             failover_on_429: true,
-            created_at_ms: EPOCH_MS - DAY_MS,
+            created_at_ms: b.epoch_ms - DAY_MS,
         };
         rows.push(serde_json::to_value(&combo).map_err(|e| e.to_string())?);
     }
@@ -443,7 +447,7 @@ fn build_proxies(b: &mut Builder, c: &Counts) -> Value {
             last_ok_ms: if i % 7 == 3 {
                 None
             } else {
-                Some(EPOCH_MS as u64)
+                Some(b.epoch_ms as u64)
             },
             last_error: if i % 7 == 3 {
                 Some("connection refused (fixture)".into())
@@ -471,7 +475,7 @@ fn build_proxies(b: &mut Builder, c: &Counts) -> Value {
     })
 }
 
-fn dashboard_auth(seed: u64) -> Value {
+fn dashboard_auth(seed: u64, epoch_ms: u128) -> Value {
     let salt = sha256_hex(&format!("fixture-salt-{seed}"))[..32].to_string();
     let mut out = [0u8; 32];
     ring::pbkdf2::derive(
@@ -484,7 +488,7 @@ fn dashboard_auth(seed: u64) -> Value {
     let auth = DashboardAuth {
         salt,
         password_sha256: hex(&out),
-        created_at_ms: EPOCH_MS,
+        created_at_ms: epoch_ms,
         kdf: Some(PASSWORD_KDF.into()),
         kdf_iterations: Some(PASSWORD_PBKDF2_ITERATIONS),
         default_password: false,
@@ -524,14 +528,14 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
         );
         let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
         for i in 0..c.history {
-            let day = (b.rng.below(90)) as u128;
-            let mut ts = EPOCH_MS - day * DAY_MS + (b.rng.below(86_400_000) as u128);
+            let day = (b.rng.below(HISTORY_SPREAD_DAYS as u64)) as u128;
+            let mut ts = b.epoch_ms - day * DAY_MS + (b.rng.below(86_400_000) as u128);
             if i % 50_000 == 0 && i > 0 {
-                ts = EPOCH_MS + DAY_MS; // future-skewed
+                ts = b.epoch_ms + DAY_MS; // future-skewed
                 b.tag("history_future_skewed");
             }
             if i % 10_000 == 0 && i > 0 {
-                ts = EPOCH_MS - DAY_MS; // duplicate timestamps
+                ts = b.epoch_ms - DAY_MS; // duplicate timestamps
                 b.tag("history_duplicate_ts");
             }
             let status = match i % 20 {
@@ -551,7 +555,7 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
                 .map(|col| match *col {
                     "v" => 1i64.into(),
                     "seq" => (i as i64).into(),
-                    "boot" => (EPOCH_MS as i64).into(),
+                    "boot" => (b.epoch_ms as i64).into(),
                     "ts_ms" => (ts as i64).into(),
                     "model" => model.clone().into(),
                     "combo" => {
@@ -606,7 +610,7 @@ fn build_history(b: &mut Builder, c: &Counts) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         for i in 0..c.audit {
             stmt.execute(rusqlite::params![
-                (EPOCH_MS - (i as u128 % 90) * DAY_MS) as i64,
+                (b.epoch_ms - (i as u128 % HISTORY_SPREAD_DAYS) * DAY_MS) as i64,
                 format!("fixture.action.{}", i % 12),
                 format!("fixture audit row {i}"),
                 (i % 17 != 0) as i64,
@@ -765,6 +769,25 @@ fn guard_output(out: &Path) -> Result<(), String> {
 }
 
 pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, String> {
+    let epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    run_at(tier, seed, out, wipe, epoch_ms)
+}
+
+pub fn run_at(
+    tier: Tier,
+    seed: u64,
+    out: &Path,
+    wipe: bool,
+    epoch_ms: u128,
+) -> Result<Value, String> {
+    // Lookbacks reach 89 days (created_at) and casts target i64/u64;
+    // a tiny/huge --epoch-ms must fail named, not underflow-panic.
+    if epoch_ms < 90 * DAY_MS || epoch_ms > i64::MAX as u128 - 90 * DAY_MS {
+        return Err(format!("epoch_ms {epoch_ms} out of supported range"));
+    }
     guard_output(out)?;
     if out.exists() {
         let non_empty = std::fs::read_dir(out)
@@ -792,6 +815,7 @@ pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, Strin
     let c = counts(tier);
     let mut b = Builder {
         seed,
+        epoch_ms,
         out: out.to_path_buf(),
         rng: Rng(seed.max(1) ^ 0x9e37_79b9_7f4a_7c15),
         canaries: vec![],
@@ -826,7 +850,7 @@ pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, Strin
             b.write_doc("provider-connections.json", &json!([]))?;
             b.write_doc("combos.json", &json!([]))?;
             b.write_doc("api-keys.json", &json!([]))?;
-            b.write_doc("dashboard-auth.json", &dashboard_auth(seed))?;
+            b.write_doc("dashboard-auth.json", &dashboard_auth(seed, b.epoch_ms))?;
             build_history(&mut b, &c)?;
         }
         Tier::Realistic | Tier::Gate => {
@@ -862,7 +886,7 @@ pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, Strin
                 "settings.json",
                 &serde_json::to_value(&settings).map_err(|e| e.to_string())?,
             )?;
-            b.write_doc("dashboard-auth.json", &dashboard_auth(seed))?;
+            b.write_doc("dashboard-auth.json", &dashboard_auth(seed, b.epoch_ms))?;
             // quota records: 1 per account + 1 per key, partial/at/over/zero cap
             let quota_rows: Vec<Value> = (0..c.accounts + c.keys)
                 .map(|i| {
@@ -888,7 +912,7 @@ pub fn run(tier: Tier, seed: u64, out: &Path, wipe: bool) -> Result<Value, Strin
     let manifest = json!({
         "tier": tier_name,
         "seed": seed,
-        "epoch_ms": EPOCH_MS,
+        "epoch_ms": b.epoch_ms,
         "builder": "examples/fixture_builder.rs",
         "route": "offline",
         "history_construction": "production schema via HistoryWriter::start, bulk insert discovered columns",
@@ -916,6 +940,7 @@ fn main() {
     let mut seed: u64 = 20261225;
     let mut out: Option<PathBuf> = None;
     let mut wipe = false;
+    let mut epoch_ms: Option<u128> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -946,8 +971,15 @@ fn main() {
                 out = args.get(i).map(PathBuf::from);
             }
             "--wipe" => wipe = true,
+            "--epoch-ms" => {
+                i += 1;
+                epoch_ms = Some(args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--epoch-ms needs an integer");
+                    std::process::exit(2);
+                }));
+            }
             other => {
-                eprintln!("unknown arg {other}; usage: fixture_builder --tier realistic|gate|empty|corrupt|malformed|corrupt-settings --seed N --out DIR [--wipe]");
+                eprintln!("unknown arg {other}; usage: fixture_builder --tier realistic|gate|empty|corrupt|malformed|corrupt-settings --seed N --out DIR [--wipe] [--epoch-ms N]");
                 std::process::exit(2);
             }
         }
@@ -957,7 +989,10 @@ fn main() {
         eprintln!("--out DIR is required");
         std::process::exit(2);
     };
-    match run(tier, seed, &out, wipe) {
+    match match epoch_ms {
+        Some(epoch) => run_at(tier, seed, &out, wipe, epoch),
+        None => run(tier, seed, &out, wipe),
+    } {
         Ok(manifest) => {
             println!(
                 "fixture ready: tier={} seed={} accounts={} history={} canaries={} out={}",

@@ -14,14 +14,16 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def build(out: pathlib.Path, tier: str = "realistic", seed: int = 20261225) -> dict:
+def build(out: pathlib.Path, tier: str = "realistic", seed: int = 20261225, epoch_ms: int = 0) -> dict:
     subprocess.run(
         ["cargo", "run", "--locked", "--example", "fixture_builder", "--",
-         "--tier", tier, "--seed", str(seed), "--out", str(out)],
+         "--tier", tier, "--seed", str(seed), "--out", str(out),
+         "--epoch-ms", str(epoch_ms)],
         cwd=ROOT, check=True,
     )
     return json.loads((out / "fixture-manifest.json").read_text())
@@ -30,7 +32,8 @@ def build(out: pathlib.Path, tier: str = "realistic", seed: int = 20261225) -> d
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         a, b = pathlib.Path(tmp) / "a", pathlib.Path(tmp) / "b"
-        ma, mb = build(a), build(b)
+        epoch = int(time.time() * 1000)
+        ma = build(a, epoch_ms=epoch); mb = build(b, epoch_ms=epoch)
         counts = ma["counts"]
         expected = {"accounts": 174, "models": 2000, "combos": 20,
                     "history": 283000, "keys": 40, "proxies": 60,

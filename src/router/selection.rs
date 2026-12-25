@@ -677,7 +677,7 @@ impl SelectionStore {
     /// pacing decision behind disk latency. Writes are sequenced so an
     /// older snapshot can never land after a newer one; a failed write
     /// re-marks the state dirty for the next save.
-    fn finish_save(&self, pending: Option<(u64, PathBuf, Persisted)>) {
+    fn finish_save(&self, pending: Option<(u64, PathBuf, Persisted)>, force: bool) {
         let Some((seq, path, persisted)) = pending else {
             return;
         };
@@ -685,19 +685,31 @@ impl SelectionStore {
             self.lock().dirty = true;
             return;
         };
+        // A restore + reload owns the file. Debounced saves skip
+        // (staying dirty so the next save snapshots the reloaded
+        // state); a force flush must not silently no-op behind a
+        // gate another thread happens to hold, so it blocks on the
+        // gate instead. The gate is taken before written_seq: a
+        // reload that lands while a flush waits invalidates this
+        // snapshot's seq, and the check below then drops it rather
+        // than landing a pre-restore snapshot over the restored
+        // file. (Written-first would deadlock against the restore
+        // handler's gate -> reload -> written order.)
+        let _writer_gate = if force {
+            crate::server::backup::restore_writer_gate()
+        } else {
+            match crate::server::backup::try_restore_writer_gate() {
+                Some(guard) => guard,
+                None => {
+                    self.lock().dirty = true;
+                    return;
+                }
+            }
+        };
         let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
         if seq <= *written {
             return;
         }
-        // A restore + reload owns the file: skip (staying dirty so
-        // the next save snapshots the reloaded state; if the reload
-        // already replaced the state, its seq invalidation drops
-        // this snapshot anyway).
-        let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
-            drop(written);
-            self.lock().dirty = true;
-            return;
-        };
         if crate::write_secret_file(&path, &text).is_ok() {
             *written = seq;
         } else {
@@ -713,7 +725,7 @@ impl SelectionStore {
 
         drop(inner);
 
-        self.finish_save(pending);
+        self.finish_save(pending, true);
     }
 
     fn pin_key(provider: &str, model: &str, key: &AffinityKey) -> String {
@@ -963,7 +975,7 @@ impl SelectionStore {
 
         drop(inner);
 
-        self.finish_save(pending);
+        self.finish_save(pending, false);
     }
 
     /// EWMA latency/error per account, fed from dispatch outcomes.
@@ -1163,7 +1175,7 @@ impl SelectionStore {
 
         drop(inner);
 
-        self.finish_save(pending);
+        self.finish_save(pending, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1487,7 +1499,7 @@ impl SelectionStore {
             inner.dirty = true;
             let pending = self.maybe_save(&mut inner, now_ms, false);
             drop(inner);
-            self.finish_save(pending);
+            self.finish_save(pending, false);
             return None;
         };
         let win_key = format!(
@@ -1506,14 +1518,14 @@ impl SelectionStore {
             inner.dirty = true;
             let pending = self.maybe_save(&mut inner, now_ms, false);
             drop(inner);
-            self.finish_save(pending);
+            self.finish_save(pending, false);
             return None;
         }
         // No hit/win credit here: ordering is intent, not serve.
         inner.dirty = true;
         let pending = self.maybe_save(&mut inner, now_ms, false);
         drop(inner);
-        self.finish_save(pending);
+        self.finish_save(pending, false);
         Some(index)
     }
 
@@ -1950,6 +1962,33 @@ mod tests {
     }
 
     #[test]
+    fn force_flush_waits_out_a_held_restore_gate() {
+        // Regression: flush promised force-persist but finish_save
+        // used the non-blocking restore gate, so a gate held by
+        // another thread (a restore, or a parallel test) made the
+        // flush silently no-op and the file never landed.
+        let _serial = crate::server::backup::restore_gate_test_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let config = SelectionConfig::default();
+        let k = key("conv");
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _gate = crate::server::backup::restore_writer_gate();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        held_rx.recv().unwrap();
+        let store = SelectionStore::new(Some(&dir));
+        store.record_served(&config, "p", "m", &k, "conn-2", 50_000, 0, 10_000);
+        store.flush(10_000);
+        holder.join().unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE_NAME))
+            .expect("force flush must land the file once the gate frees");
+        assert!(text.contains("conn-2"), "pin persisted: {text}");
+    }
+
+    #[test]
     fn pin_bound_holds_under_distinct_sessions_and_on_load() {
         // Soak regression: affinity state must stay bounded no matter
         // how many distinct sessions arrive, eviction must be batched
@@ -2352,7 +2391,7 @@ mod tests {
         let restored = serde_json::to_string(&Persisted::default()).unwrap();
         std::fs::write(dir.path().join(FILE_NAME), &restored).unwrap();
         store.reload(dir.path());
-        store.finish_save(pending);
+        store.finish_save(pending, false);
         assert_eq!(
             std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap(),
             restored,
