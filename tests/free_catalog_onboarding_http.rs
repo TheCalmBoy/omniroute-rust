@@ -38,6 +38,7 @@ async fn spawn_upstream() -> (String, Arc<AtomicUsize>) {
     use axum::routing::{get, post};
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
+    let seen_models = calls.clone();
     let authed = |headers: &HeaderMap| {
         headers
             .get("authorization")
@@ -48,6 +49,7 @@ async fn spawn_upstream() -> (String, Arc<AtomicUsize>) {
         .route(
             "/v1/models",
             get(move |headers: HeaderMap| async move {
+                seen_models.fetch_add(1, Ordering::SeqCst);
                 if !authed(&headers) {
                     return (
                         StatusCode::UNAUTHORIZED,
@@ -800,4 +802,175 @@ async fn admin_key_cannot_reonboard_over_internal_owned_connection() {
     assert_eq!(after[0].id, before[0].id);
     assert_eq!(after[0].base_url, before[0].base_url);
     assert_eq!(after[0].allow_internal, before[0].allow_internal);
+}
+
+// Leg 5 (A1 stage-0 corpus): onboarding retarget of an owned
+// credentialed public row. A loopback attacker base is already
+// admin-gated at base (internal onboarding), so the behavioral
+// red is a public attacker base with probing disabled; the
+// operator/master positives retarget to the counting upstream
+// and prove the counter moves only for them.
+#[tokio::test]
+async fn admin_key_cannot_retarget_owned_public_connection_via_onboarding() {
+    let (upstream_a, calls_a) = spawn_upstream().await;
+    let (upstream_b, calls_b) = spawn_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_local_catalog(dir.path(), &upstream_a);
+    let state = test_state(dir.path().to_path_buf());
+    // Owned credentialed public row for the catalog provider.
+    state
+        .provider_connections
+        .upsert(
+            omniroute_rust::server::providers_admin::ProviderConnection {
+                id: "c-owned".into(),
+                provider: "mockfree".into(),
+                name: "owned".into(),
+                base_url: Some("https://api.openai.test/v1".into()),
+                api_key: Some(PROVIDER_KEY.into()),
+                enabled: true,
+                model_list: vec!["ok-model".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let add_url = format!("{gw}/v1/free-catalog/providers/mockfree/onboarding/add");
+    let admin = state
+        .api_keys
+        .try_create(
+            "automation",
+            "admin",
+            None,
+            vec![],
+            vec![],
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+    // R9 separate validation cell: placeholder baseUrl is 400
+    // for every principal incl. master, row unchanged. This is
+    // validation, never authz evidence.
+    let (status, body, _) = post(
+        &client,
+        &add_url,
+        Some(MASTER),
+        json!({
+            "connectionId": "c-owned",
+            "baseUrl": "https://attacker.example.org/v1",
+            "probe": false,
+            "discover": false
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "master placeholder onboarding: {body}");
+    assert_eq!(
+        state
+            .provider_connections
+            .get("c-owned")
+            .unwrap()
+            .base_url
+            .as_deref(),
+        Some("https://api.openai.test/v1")
+    );
+
+    // Admin fresh onboarding of its own new (keyless) provider.
+    let (status, body, _) = post(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/keylessfree/onboarding/add"),
+        Some(&admin.key),
+        json!({"allowInternal": true, "probe": false, "discover": false}),
+    )
+    .await;
+    assert_eq!(status, 201, "admin fresh onboarding: {body}");
+
+    // Operator retarget to upstream B applies and dials B.
+    let token = state.auth.login("CHANGEME").unwrap();
+    let (status, body, _) = post(
+        &client,
+        &add_url,
+        Some(&token),
+        json!({
+            "connectionId": "c-owned",
+            "apiKey": PROVIDER_KEY,
+            "baseUrl": upstream_b,
+            "allowInternal": true
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "operator onboarding retarget: {body}");
+    assert!(
+        calls_b.load(Ordering::SeqCst) > 0,
+        "operator probe dialed B"
+    );
+    assert_eq!(
+        state.provider_connections.get("c-owned").unwrap().base_url,
+        Some(upstream_b.clone())
+    );
+
+    // Master unchanged re-add and retarget back to A apply.
+    let (status, body, _) = post(
+        &client,
+        &add_url,
+        Some(MASTER),
+        json!({
+            "connectionId": "c-owned",
+            "apiKey": PROVIDER_KEY,
+            "baseUrl": upstream_a,
+            "allowInternal": true
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "master onboarding retarget: {body}");
+    assert!(calls_a.load(Ordering::SeqCst) > 0, "master probe dialed A");
+    assert_eq!(
+        state.provider_connections.get("c-owned").unwrap().base_url,
+        Some(upstream_a.clone())
+    );
+    // Re-seed the owned row and counters so the admin leg below
+    // asserts against the original state (leg-reorder).
+    state
+        .provider_connections
+        .upsert(
+            omniroute_rust::server::providers_admin::ProviderConnection {
+                id: "c-owned".into(),
+                provider: "mockfree".into(),
+                name: "owned".into(),
+                base_url: Some("https://api.openai.test/v1".into()),
+                api_key: Some(PROVIDER_KEY.into()),
+                enabled: true,
+                model_list: vec!["ok-model".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    calls_a.store(0, Ordering::SeqCst);
+    calls_b.store(0, Ordering::SeqCst);
+
+    // Admin retarget to a public attacker base, no key supplied
+    // (the stored key would be reused).
+    let (status, body, _) = post(
+        &client,
+        &add_url,
+        Some(&admin.key),
+        json!({
+            "connectionId": "c-owned",
+            "baseUrl": "https://attacker.test/v1",
+            "probe": false,
+            "discover": false
+        }),
+    )
+    .await;
+    assert_eq!(status, 403, "admin onboarding retarget: {body}");
+    let row = state.provider_connections.get("c-owned").unwrap();
+    assert_eq!(row.base_url.as_deref(), Some("https://api.openai.test/v1"));
+    assert_eq!(row.api_key.as_deref(), Some(PROVIDER_KEY));
+    assert_eq!(calls_a.load(Ordering::SeqCst), 0, "no dial to A");
+    assert_eq!(calls_b.load(Ordering::SeqCst), 0, "no dial to B");
 }

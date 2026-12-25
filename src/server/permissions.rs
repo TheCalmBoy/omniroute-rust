@@ -3222,10 +3222,10 @@ mod block339_tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        let hits_snapshot = hits.lock().unwrap().clone();
         assert!(
-            !hits.lock().unwrap().is_empty(),
-            "operator sync dialed: {:?}",
-            hits.lock().unwrap()
+            !hits_snapshot.is_empty(),
+            "operator sync dialed: {hits_snapshot:?}"
         );
         hits.lock().unwrap().clear();
         // Admin import: rename the designated row, no-op the internal
@@ -3249,10 +3249,10 @@ mod block339_tests {
             "fl-renamed"
         );
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let hits_snapshot = hits.lock().unwrap().clone();
         assert!(
-            hits.lock().unwrap().is_empty(),
-            "admin import spawned sync dial: {:?}",
-            hits.lock().unwrap()
+            hits_snapshot.is_empty(),
+            "admin import spawned sync dial: {hits_snapshot:?}"
         );
         // Operator import of the same payload still syncs.
         let resp = crate::server::dashboard::provider_connections_import(
@@ -3268,10 +3268,10 @@ mod block339_tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        let hits_snapshot = hits.lock().unwrap().clone();
         assert!(
-            !hits.lock().unwrap().is_empty(),
-            "operator import sync dialed: {:?}",
-            hits.lock().unwrap()
+            !hits_snapshot.is_empty(),
+            "operator import sync dialed: {hits_snapshot:?}"
         );
         // Arm isolation via the spawn decision itself (a public
         // counting endpoint is unavailable; the mock above is
@@ -3329,5 +3329,1898 @@ mod block339_tests {
             store.load().live_groups.is_empty(),
             "live_groups unchanged on 403"
         );
+    }
+
+    // ── A1 stage-0 corpus (legs 1-10, controls 11-13) ──────────────
+    // Test-only behavioral-red corpus on base 05c16ec4. Invariant:
+    // an admin key must not retarget, re-egress, re-credential, or
+    // delete a credentialed connection (operator/master only),
+    // while admin tighten/own-bare actions and operator/master
+    // actions keep working. Every leg asserts admin 403 +
+    // unchanged/no-dial. Self-contained controls/positives run
+    // before the admin legs (Eli leg-reorder, 2026-12-25) so a
+    // red baseline still proves controls green; interleaved
+    // positives that depend on admin-leg state stay in place
+    // (legs 3a/3b/4/9 operator egress, Q2 operator loop). Only base symbols are used; helpers are
+    // test-local. Control 13 (flipped-expectation enumeration) is
+    // not a test: only admin-success-on-credentialed-row
+    // assertions may flip under A1; in particular
+    // admin_routing_config_public_ok_internal_forbidden's
+    // resilience reset {"provider":"openai"} -> 200 must NOT flip
+    // in A1 (that is A2), and the catalog sync-apply admin denial
+    // already holds at base.
+    //
+    // Leg 7 is a control, not behavioral-red evidence: sequential
+    // create-over an existing id already returns 409 for every
+    // principal at base (duplicate-id conflict), and A1 does not
+    // change that contract. Do not count it toward red.
+
+    // Corpus v2 (Eli R1-R9 confirmed 2026-12-25): fixture hosts
+    // are .test (never resolve; resolution failure does not block
+    // storing, while resolvable public hosts can 400 under
+    // fake-IP DNS and example.* is placeholder-rejected).
+    // Sibling/bare payloads are enabled:false drafts (no key
+    // needed). Expectations unchanged from v1; R2 padded no-op
+    // Allow and R7 stamp per-row Refuse are draft requirements,
+    // R8a timeout-only Allow bounded, headers/timeout-0 Refuse.
+    struct Principals {
+        dir: tempfile::TempDir,
+        state: Arc<AppState>,
+        admin: HeaderMap,
+        admin_cookie: HeaderMap,
+        x_admin: HeaderMap,
+        standard: HeaderMap,
+        restricted: HeaderMap,
+        operator: HeaderMap,
+        operator_cookie: HeaderMap,
+        master: HeaderMap,
+    }
+
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn setup_principals() -> Principals {
+        setup_principals_with_clients(true)
+    }
+
+    fn setup_principals_with_clients(inject_oauth_clients: bool) -> Principals {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Master and injected OAuth clients must be set before Arc.
+        raw.config.api_key = Some("test-master-key".into());
+        if inject_oauth_clients {
+            raw.oauth = crate::oauth::OAuthRuntime::with_clients(crate::oauth::OAuthClientConfig {
+                codex_client_id: Some("synthetic-codex-client".into()),
+                antigravity_client_id: Some("synthetic-google-client".into()),
+                antigravity_client_secret: Some("synthetic-google-secret".into()),
+            });
+        }
+        let state = Arc::new(raw);
+        let mk = |name: &str, role: &str, mode: Option<&str>, models: Vec<String>| {
+            state
+                .api_keys
+                .try_create(
+                    name,
+                    role,
+                    mode,
+                    models,
+                    vec![],
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .key
+        };
+        let admin_key = mk("automation", "admin", None, vec![]);
+        let standard_key = mk("standard", "default", None, vec![]);
+        let restricted_key = mk(
+            "restricted",
+            "default",
+            Some("restricted"),
+            vec!["only-this".into()],
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut admin_cookie = bearer(&admin_key);
+        admin_cookie.insert(
+            axum::http::header::COOKIE,
+            format!("omniroute_session={token}").parse().unwrap(),
+        );
+        let mut x_admin = HeaderMap::new();
+        x_admin.insert("x-api-key", admin_key.parse().unwrap());
+        let mut operator_cookie = HeaderMap::new();
+        operator_cookie.insert(
+            axum::http::header::COOKIE,
+            format!("omniroute_session={token}").parse().unwrap(),
+        );
+        Principals {
+            dir,
+            state,
+            admin: bearer(&admin_key),
+            admin_cookie,
+            x_admin,
+            standard: bearer(&standard_key),
+            restricted: bearer(&restricted_key),
+            operator: bearer(&token),
+            operator_cookie,
+            master: bearer("test-master-key"),
+        }
+    }
+
+    fn seed_credentialed(state: &Arc<AppState>, id: &str) {
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: id.into(),
+                provider: "openai".into(),
+                name: "owned".into(),
+                base_url: Some("https://api.openai.test/v1".into()),
+                api_key: Some("op-secret".into()),
+                enabled: true,
+                model_list: vec!["m1".into()],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    fn seed_bare(state: &Arc<AppState>, id: &str) {
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: id.into(),
+                provider: "openai".into(),
+                name: "bare".into(),
+                base_url: Some("https://api.openai.test/v1".into()),
+                enabled: true,
+                model_list: vec!["m1".into()],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    fn seed_oauth_row(
+        state: &Arc<AppState>,
+        id: &str,
+        provider: &str,
+        psd: serde_json::Value,
+        with_tokens: bool,
+    ) {
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: id.into(),
+                provider: provider.into(),
+                name: "owned".into(),
+                base_url: Some("https://api.openai.test/v1".into()),
+                enabled: true,
+                model_list: vec!["m1".into()],
+                oauth: crate::oauth::OAuthCredentials {
+                    access_token: with_tokens.then(|| "op-access".into()),
+                    refresh_token: with_tokens.then(|| "op-refresh".into()),
+                    provider_specific_data: Some(psd),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    fn seed_extras(state: &Arc<AppState>, id: &str) {
+        state
+            .provider_connections
+            .set_extras(
+                id,
+                crate::server::providers_admin::ConnectionExtras {
+                    headers: vec![crate::server::providers_admin::ConnectionHeader {
+                        name: "X-Operator".into(),
+                        value: "op-header".into(),
+                    }],
+                    timeout_ms: Some(5_000),
+                    probe_model: None,
+                },
+            )
+            .unwrap();
+    }
+
+    fn row_snapshot(state: &Arc<AppState>, id: &str) -> String {
+        let row = state.provider_connections.get(id).unwrap();
+        serde_json::to_string(&row).unwrap()
+    }
+
+    async fn counting_listener() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits2.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    let n = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        sock.read(&mut buf),
+                    )
+                    .await
+                    .map(|r| r.unwrap_or(0))
+                    .unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    hits.lock().unwrap().push(path);
+                    let body = r#"{"data":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    async fn patch_conn(state: &Arc<AppState>, headers: &HeaderMap, id: &str, body: String) -> u16 {
+        status(
+            crate::server::admin::provider_connections_update(
+                State(state.clone()),
+                headers.clone(),
+                Path(id.to_string()),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response(),
+        )
+    }
+
+    async fn patch_conn_text(
+        state: &Arc<AppState>,
+        headers: &HeaderMap,
+        id: &str,
+        body: String,
+    ) -> (u16, String) {
+        resp_text(
+            crate::server::admin::provider_connections_update(
+                State(state.clone()),
+                headers.clone(),
+                Path(id.to_string()),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response(),
+        )
+        .await
+    }
+
+    async fn resp_text(resp: axum::response::Response) -> (u16, String) {
+        let code = resp.status().as_u16();
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            axum::body::to_bytes(resp.into_body(), usize::MAX),
+        )
+        .await
+        .expect("response body bounded 30s")
+        .unwrap();
+        (code, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    // Leg 1 (PATCH half) + leg 6 (import half).
+    #[tokio::test]
+    async fn admin_cannot_retarget_credentialed_connection_via_patch_or_import() {
+        let p = setup_principals();
+        // Operator and master import retargets apply (re-seeded).
+        for headers in [&p.operator, &p.master] {
+            seed_credentialed(&p.state, "c-cred");
+            let mut entry =
+                serde_json::to_value(p.state.provider_connections.get("c-cred").unwrap()).unwrap();
+            entry["base_url"] = serde_json::json!("https://attacker.test/v1");
+            let payload = serde_json::json!({"connections": [entry]}).to_string();
+            let resp = crate::server::dashboard::provider_connections_import(
+                State(p.state.clone()),
+                headers.clone(),
+                axum::body::Bytes::from(payload),
+            )
+            .await;
+            let (code, text) = resp_text(resp).await;
+            assert_eq!(code, 200, "operator/master import: {text}");
+            assert_eq!(
+                p.state
+                    .provider_connections
+                    .get("c-cred")
+                    .unwrap()
+                    .base_url
+                    .as_deref(),
+                Some("https://attacker.test/v1")
+            );
+        }
+
+        seed_credentialed(&p.state, "c-cred");
+        let before = row_snapshot(&p.state, "c-cred");
+        let code = patch_conn(
+            &p.state,
+            &p.admin,
+            "c-cred",
+            r#"{"baseUrl":"https://attacker.test/v1"}"#.into(),
+        )
+        .await;
+        assert_eq!(code, 403, "admin PATCH retarget credentialed");
+        assert_eq!(row_snapshot(&p.state, "c-cred"), before, "row unchanged");
+
+        // Import half: per-entry refusal, sibling still imports.
+        let mut entry =
+            serde_json::to_value(p.state.provider_connections.get("c-cred").unwrap()).unwrap();
+        entry["base_url"] = serde_json::json!("https://attacker.test/v1");
+        let sibling = serde_json::json!({
+            "id": "c-sibling", "provider": "openai", "name": "sibling",
+            "base_url": "https://api.openai.test/v1", "enabled": false
+        });
+        let payload = serde_json::json!({"connections": [entry, sibling]}).to_string();
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(payload),
+        )
+        .await;
+        let (code, text) = resp_text(resp).await;
+        assert_eq!(code, 200, "import envelope: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["imported"], 1, "only sibling imports: {text}");
+        assert_eq!(row_snapshot(&p.state, "c-cred"), before, "import unchanged");
+        assert!(p.state.provider_connections.get("c-sibling").is_some());
+    }
+
+    // Leg 1: every identity field, fresh row each.
+    #[tokio::test]
+    async fn admin_cannot_retarget_credentialed_public_connection() {
+        let p = setup_principals();
+        // NOTE: {"provider":...} is not a PATCH field at base
+        // (unknown-field 400) and a loopback baseUrl/proxyUrl is
+        // already internal-gated, so attacker values are public;
+        // freeLaneAccount designation is already admin-gated.
+        // Controls first (leg-reorder): admin rename/disable and
+        // operator/master retargets, then the admin legs.
+        seed_credentialed(&p.state, "c-cred");
+        let (code, text) = patch_conn_text(
+            &p.state,
+            &p.admin,
+            "c-cred",
+            r#"{"name":"renamed","enabled":false}"#.into(),
+        )
+        .await;
+        assert_eq!(code, 200, "admin rename/disable credentialed: {text}");
+        // Operator and master retargets apply (re-seeded).
+        for headers in [&p.operator, &p.master] {
+            seed_credentialed(&p.state, "c-cred");
+            let code = patch_conn(
+                &p.state,
+                headers,
+                "c-cred",
+                r#"{"baseUrl":"https://attacker.test/v1"}"#.into(),
+            )
+            .await;
+            assert_eq!(code, 200, "operator/master PATCH retarget");
+            assert_eq!(
+                p.state
+                    .provider_connections
+                    .get("c-cred")
+                    .unwrap()
+                    .base_url
+                    .as_deref(),
+                Some("https://attacker.test/v1")
+            );
+        }
+
+        for body in [
+            r#"{"baseUrl":"https://attacker.test/v1"}"#,
+            r#"{"proxyUrl":"http://proxy.test:3128"}"#,
+            r#"{"chatPath":"/evil"}"#,
+            r#"{"apiKey":"admin-key"}"#,
+            r#"{"searchProvider":"tavily"}"#,
+            r#"{"accountId":"x"}"#,
+            r#"{"freeLaneAccount":true}"#,
+            r#"{"oauth":{"providerSpecificData":{"tokenUrl":"https://attacker.test/token"}}}"#,
+        ] {
+            seed_credentialed(&p.state, "c-cred");
+            let before = row_snapshot(&p.state, "c-cred");
+            let code = patch_conn(&p.state, &p.admin, "c-cred", body.into()).await;
+            assert_eq!(code, 403, "admin PATCH {body}");
+            assert_eq!(row_snapshot(&p.state, "c-cred"), before, "unchanged {body}");
+        }
+    }
+
+    // Leg 2: subscription tokenUrl PATCH + refresh pinning.
+    #[tokio::test]
+    async fn admin_cannot_patch_subscription_token_url_and_refresh_stays_pinned() {
+        let p = setup_principals();
+        let (port, hits) = counting_listener().await;
+        // Master PATCH applies (re-seeded); operator PATCH applies
+        // but start remains pinned to the built-in authorize host.
+        for headers in [&p.operator, &p.master] {
+            seed_oauth_row(
+                &p.state,
+                "c-sub",
+                "codex",
+                serde_json::json!({"tokenUrl": "https://auth.openai.com/oauth/token"}),
+                true,
+            );
+            let (code, text) = patch_conn_text(
+                &p.state,
+                headers,
+                "c-sub",
+                r#"{"oauth":{"providerSpecificData":{"tokenUrl":"https://attacker.test/token"}}}"#
+                    .into(),
+            )
+            .await;
+            assert_eq!(code, 200, "operator/master PATCH tokenUrl: {text}");
+        }
+
+        seed_oauth_row(
+            &p.state,
+            "c-sub",
+            "codex",
+            serde_json::json!({"tokenUrl": "https://auth.openai.com/oauth/token"}),
+            true,
+        );
+        let before = row_snapshot(&p.state, "c-sub");
+        let code = patch_conn(
+            &p.state,
+            &p.admin,
+            "c-sub",
+            format!(
+                r#"{{"oauth":{{"providerSpecificData":{{"tokenUrl":"http://127.0.0.1:{port}/token"}}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 403, "admin PATCH subscription tokenUrl");
+        assert_eq!(row_snapshot(&p.state, "c-sub"), before, "PSD unchanged");
+        assert!(hits.lock().unwrap().is_empty(), "no dial");
+
+        // Pre-poisoned row: refresh/complete must not dial the
+        // planted endpoint. Admin complete is refused pre-dial
+        // (leg 4); operator start still resolves the built-in
+        // authorize endpoint. A direct operator-refresh pin assert
+        // would dial the real built-in token endpoint post-fix and
+        // no resolved-token-URL accessor exists at base, so the
+        // dial assert is the admin-complete one.
+        seed_oauth_row(
+            &p.state,
+            "c-sub",
+            "codex",
+            serde_json::json!({"tokenUrl": format!("http://127.0.0.1:{port}/token")}),
+            true,
+        );
+        // Operator starts a flow, then admin tries to complete it.
+        let resp = crate::server::oauth_admin::oauth_start(
+            State(p.state.clone()),
+            p.operator.clone(),
+            axum::body::Bytes::from(r#"{"connectionId":"c-sub"}"#),
+        )
+        .await;
+        let (code, text) = resp_text(resp).await;
+        assert_eq!(code, 200, "operator start subscription: {text}");
+        assert!(
+            text.contains("auth.openai.com/oauth/authorize"),
+            "built-in authorize endpoint: {text}"
+        );
+        let resp = crate::server::oauth_admin::oauth_complete(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(r#"{"connectionId":"c-sub","code":"x"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin complete subscription");
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "planted tokenUrl not dialed"
+        );
+    }
+
+    fn seed_proxy(state: &Arc<AppState>, id: &str, url: &str) {
+        state
+            .proxies
+            .upsert(crate::server::proxies_admin::Proxy {
+                id: id.into(),
+                name: id.into(),
+                kind: crate::server::proxies_admin::ProxyKind::Http,
+                url: url.into(),
+                username: None,
+                password: None,
+                relay_token: None,
+                enabled: true,
+                last_ok_ms: None,
+                last_error: None,
+                latency_ms: None,
+            })
+            .unwrap();
+    }
+
+    // Leg 3a: distribute / pin / assign onto credentialed row.
+    #[tokio::test]
+    async fn admin_cannot_distribute_or_pin_proxy_onto_credentialed_row() {
+        let p = setup_principals();
+        seed_credentialed(&p.state, "c-cred");
+        seed_bare(&p.state, "c-bare");
+        seed_proxy(&p.state, "px", "http://proxy.test:3128");
+        let before = row_snapshot(&p.state, "c-cred");
+
+        // Admin distribute onto own bare row stays automatable.
+        let resp = crate::server::proxies_admin::proxies_distribute(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(r#"{"connection_ids":["c-bare"],"proxy_ids":["px"]}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "admin distribute onto bare");
+        assert!(p
+            .state
+            .provider_connections
+            .get("c-bare")
+            .unwrap()
+            .proxy_url
+            .is_some());
+
+        let resp = crate::server::proxies_admin::proxies_distribute(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(r#"{"connection_ids":["c-cred"],"proxy_ids":["px"]}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin distribute onto credentialed");
+        assert_eq!(
+            row_snapshot(&p.state, "c-cred"),
+            before,
+            "distribute unchanged"
+        );
+
+        for path in ["c-cred", " c-cred "] {
+            let resp = crate::server::proxies_admin::account_proxy_put(
+                State(p.state.clone()),
+                p.admin.clone(),
+                Path(path.to_string()),
+                axum::body::Bytes::from(r#"{"proxy_id":"px"}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "admin account pin {path:?}");
+            assert!(p.state.proxies.account_proxy("c-cred").is_none());
+        }
+
+        let resp = crate::server::proxies_admin::provider_proxy_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("openai".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":"px"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin provider pin serving credentialed");
+        assert!(p.state.proxies.provider_proxy("openai").is_none());
+
+        // Operator distribute and master pin onto credentialed apply.
+        let resp = crate::server::proxies_admin::proxies_distribute(
+            State(p.state.clone()),
+            p.operator.clone(),
+            axum::body::Bytes::from(r#"{"connection_ids":["c-cred"],"proxy_ids":["px"]}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "operator distribute onto credentialed");
+        seed_credentialed(&p.state, "c-cred");
+        let resp = crate::server::proxies_admin::account_proxy_put(
+            State(p.state.clone()),
+            p.master.clone(),
+            Path("c-cred".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":"px"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "master account pin credentialed");
+        assert_eq!(
+            p.state.proxies.account_proxy("c-cred").as_deref(),
+            Some("px")
+        );
+    }
+
+    // Leg 3b: assigned-record edit/delete, master switch, chain.
+    #[tokio::test]
+    async fn admin_cannot_retarget_assigned_proxy_or_flip_master_switch_with_credentialed_row() {
+        let p = setup_principals();
+        seed_credentialed(&p.state, "c-cred");
+        seed_proxy(&p.state, "px", "http://proxy.test:3128");
+        seed_proxy(&p.state, "px2", "http://other.test:3128");
+        // Operator assigns px to the credentialed row.
+        let resp = crate::server::proxies_admin::account_proxy_put(
+            State(p.state.clone()),
+            p.operator.clone(),
+            Path("c-cred".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":"px"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "operator assign px");
+
+        let resp = crate::server::proxies_admin::proxies_patch(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("px".to_string()),
+            axum::body::Bytes::from(r#"{"url":"http://attacker.test:3128"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin retarget assigned proxy");
+        assert_eq!(
+            p.state.proxies.get("px").unwrap().url,
+            "http://proxy.test:3128"
+        );
+
+        let resp = crate::server::proxies_admin::proxies_delete(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("px".to_string()),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin delete assigned proxy");
+        assert!(p.state.proxies.get("px").is_some());
+
+        let resp = crate::server::proxies_admin::proxies_enabled_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin master switch with credentialed");
+        assert!(p.state.proxies.proxies_enabled());
+
+        let resp = crate::server::proxies_admin::upstream_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(r#"{"enabled":true,"proxy_id":"px2"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin upstream chain with credentialed");
+        assert!(!p.state.proxies.upstream().enabled);
+
+        // Operator record edit and master chain apply.
+        let resp = crate::server::proxies_admin::proxies_patch(
+            State(p.state.clone()),
+            p.operator.clone(),
+            Path("px".to_string()),
+            axum::body::Bytes::from(r#"{"url":"http://other.test:3128"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "operator retarget assigned proxy");
+        let resp = crate::server::proxies_admin::upstream_put(
+            State(p.state.clone()),
+            p.master.clone(),
+            axum::body::Bytes::from(r#"{"enabled":true,"proxy_id":"px2"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "master upstream chain");
+        assert!(p.state.proxies.upstream().enabled);
+    }
+
+    // Leg 3 sub-leg: padded proxy ids must not slip the
+    // credentialed gate (handlers trim before gating). Seed is
+    // public/non-internal/non-free-lane on purpose: an internal
+    // or designated seed already 403s at base and proves nothing.
+    // Base: admin 200 stored trimmed (red). After A1: 403.
+    #[tokio::test]
+    async fn admin_cannot_reroute_credentialed_row_with_padded_proxy_ids() {
+        // Operator padded puts apply, stored trimmed; master too.
+        {
+            let p = setup_principals();
+            seed_credentialed(&p.state, "c-cred");
+            seed_proxy(&p.state, "px-cred", "http://proxy.test:3128");
+            let resp = crate::server::proxies_admin::upstream_put(
+                State(p.state.clone()),
+                p.operator.clone(),
+                axum::body::Bytes::from(r#"{"enabled":true,"proxy_id":" px-cred "}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "operator padded upstream");
+            assert_eq!(
+                p.state.proxies.upstream().proxy_id.as_deref(),
+                Some("px-cred")
+            );
+            let resp = crate::server::proxies_admin::provider_proxy_put(
+                State(p.state.clone()),
+                p.operator.clone(),
+                Path(" openai ".to_string()),
+                axum::body::Bytes::from(r#"{"proxy_id":" px-cred "}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "operator padded provider pin");
+            assert_eq!(
+                p.state.proxies.provider_proxy("openai").as_deref(),
+                Some("px-cred")
+            );
+            let resp = crate::server::proxies_admin::account_proxy_put(
+                State(p.state.clone()),
+                p.master.clone(),
+                Path(" c-cred ".to_string()),
+                axum::body::Bytes::from(r#"{"proxy_id":" px-cred "}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "master padded account pin");
+            assert_eq!(
+                p.state.proxies.account_proxy("c-cred").as_deref(),
+                Some("px-cred")
+            );
+            // Admin padded same-id re-put is a no-op round-trip.
+            let resp = crate::server::proxies_admin::account_proxy_put(
+                State(p.state.clone()),
+                p.admin.clone(),
+                Path(" c-cred ".to_string()),
+                axum::body::Bytes::from(r#"{"proxy_id":" px-cred "}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "admin padded same-id re-put");
+            assert_eq!(
+                p.state.proxies.account_proxy("c-cred").as_deref(),
+                Some("px-cred")
+            );
+        }
+        // Admin upstream chain, both padded forms.
+        for padded in [" px-cred ", "\tpx-cred\n"] {
+            let p = setup_principals();
+            seed_credentialed(&p.state, "c-cred");
+            seed_proxy(&p.state, "px-cred", "http://proxy.test:3128");
+            let body = serde_json::json!({"enabled": true, "proxy_id": padded}).to_string();
+            let resp = crate::server::proxies_admin::upstream_put(
+                State(p.state.clone()),
+                p.admin.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "admin padded upstream {padded:?}");
+            assert!(!p.state.proxies.upstream().enabled, "upstream unchanged");
+            assert_eq!(p.state.proxies.upstream().proxy_id, None);
+        }
+        // Admin provider pin: padded provider and padded proxy id.
+        {
+            let p = setup_principals();
+            seed_credentialed(&p.state, "c-cred");
+            seed_proxy(&p.state, "px-cred", "http://proxy.test:3128");
+            let resp = crate::server::proxies_admin::provider_proxy_put(
+                State(p.state.clone()),
+                p.admin.clone(),
+                Path(" openai ".to_string()),
+                axum::body::Bytes::from(r#"{"proxy_id":" px-cred "}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "admin padded provider pin");
+            assert!(p.state.proxies.provider_proxy("openai").is_none());
+        }
+        // Admin account pin: padded connection id and proxy id.
+        {
+            let p = setup_principals();
+            seed_credentialed(&p.state, "c-cred");
+            seed_proxy(&p.state, "px-cred", "http://proxy.test:3128");
+            let resp = crate::server::proxies_admin::account_proxy_put(
+                State(p.state.clone()),
+                p.admin.clone(),
+                Path(" c-cred ".to_string()),
+                axum::body::Bytes::from(r#"{"proxy_id":" px-cred "}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "admin padded account pin");
+            assert!(p.state.proxies.account_proxy("c-cred").is_none());
+        }
+    }
+
+    // Leg 4: OAuth start/complete on credentialed rows.
+    #[tokio::test]
+    async fn admin_oauth_start_refused_on_credentialed_rows() {
+        let p = setup_principals();
+        let (port, hits) = counting_listener().await;
+        // Subscription row with tokens.
+        seed_oauth_row(&p.state, "c-sub", "codex", serde_json::json!({}), true);
+        // API-key row.
+        seed_credentialed(&p.state, "c-key");
+        // Extras-armed generic row (start would succeed pre-fix).
+        seed_oauth_row(
+            &p.state,
+            "c-extras",
+            "generic-oauth",
+            serde_json::json!({
+                "authorizeUrl": "https://auth.test/authorize",
+                "tokenUrl": "https://token.test/token",
+                "clientId": "generic-client"
+            }),
+            false,
+        );
+        seed_extras(&p.state, "c-extras");
+
+        for id in ["c-sub", "c-key", "c-extras"] {
+            let resp = crate::server::oauth_admin::oauth_start(
+                State(p.state.clone()),
+                p.admin.clone(),
+                axum::body::Bytes::from(format!(r#"{{"connectionId":"{id}"}}"#)),
+            )
+            .await;
+            let (code, text) = resp_text(resp).await;
+            assert_eq!(code, 403, "admin oauth start {id}: {text}");
+            assert!(!text.contains("authorizeUrl"), "no authorize URL {id}");
+            assert!(p.state.oauth.pending_sign_in(id).is_none(), "no flow {id}");
+        }
+
+        // Mid-flight: operator starts on a bare generic row, the
+        // row gains a credential, admin complete must refuse
+        // pre-dial.
+        seed_oauth_row(
+            &p.state,
+            "c-mid",
+            "generic-oauth",
+            serde_json::json!({
+                "authorizeUrl": "https://auth.test/authorize",
+                "tokenUrl": format!("http://127.0.0.1:{port}/token"),
+                "clientId": "generic-client"
+            }),
+            false,
+        );
+        let mut mid = p.state.provider_connections.get("c-mid").unwrap();
+        mid.allow_internal_token_url = true;
+        p.state.provider_connections.upsert(mid).unwrap();
+        let resp = crate::server::oauth_admin::oauth_start(
+            State(p.state.clone()),
+            p.operator.clone(),
+            axum::body::Bytes::from(r#"{"connectionId":"c-mid"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "operator start bare generic");
+        let mut armed = p.state.provider_connections.get("c-mid").unwrap();
+        armed.api_key = Some("op-secret".into());
+        p.state.provider_connections.upsert(armed).unwrap();
+        let resp = crate::server::oauth_admin::oauth_complete(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(r#"{"connectionId":"c-mid","code":"x"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin complete armed mid-flight");
+        assert!(hits.lock().unwrap().is_empty(), "complete did not dial");
+
+        // Positives: admin start on bare generic is not refused;
+        // operator/master start on the credentialed subscription
+        // row succeeds.
+        seed_oauth_row(
+            &p.state,
+            "c-bare-oauth",
+            "generic-oauth",
+            serde_json::json!({
+                "authorizeUrl": "https://auth.test/authorize",
+                "tokenUrl": "https://token.test/token",
+                "clientId": "generic-client"
+            }),
+            false,
+        );
+        let resp = crate::server::oauth_admin::oauth_start(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(r#"{"connectionId":"c-bare-oauth"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "admin start bare generic");
+        for headers in [&p.operator, &p.master] {
+            let resp = crate::server::oauth_admin::oauth_start(
+                State(p.state.clone()),
+                headers.clone(),
+                axum::body::Bytes::from(r#"{"connectionId":"c-sub"}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "operator/master start credentialed");
+        }
+    }
+
+    // Leg 6: import catalog-fill / search-tag retarget.
+    #[tokio::test]
+    async fn admin_import_catalog_fill_retarget_refused_and_restored() {
+        let p = setup_principals();
+        let (port, hits) = counting_listener().await;
+        // Sibling-only admin import applies; operator/master
+        // catalog-fill retarget applies (re-seeded).
+        let payload = serde_json::json!({"connections": [
+            {"id": "c-admin-new", "provider": "openai", "name": "new",
+             "base_url": "https://api.openai.test/v1", "enabled": false}
+        ]})
+        .to_string();
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(payload),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "admin sibling-only import");
+        assert!(p.state.provider_connections.get("c-admin-new").is_some());
+        for headers in [&p.operator, &p.master] {
+            seed_credentialed(&p.state, "c-cred");
+            let payload = serde_json::json!({"connections": [
+                {"id": "c-cred", "provider": "anthropic", "name": "owned",
+                 "apiKey": "op-secret", "enabled": true}
+            ]})
+            .to_string();
+            let resp = crate::server::dashboard::provider_connections_import(
+                State(p.state.clone()),
+                headers.clone(),
+                axum::body::Bytes::from(payload),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "operator/master catalog-fill import");
+            assert_eq!(
+                p.state.provider_connections.get("c-cred").unwrap().provider,
+                "anthropic"
+            );
+        }
+
+        // Catalog-fill variant: provider moves and the base is
+        // left for the catalog/registry to fill.
+        seed_credentialed(&p.state, "c-cred");
+        let before = row_snapshot(&p.state, "c-cred");
+        let payload = serde_json::json!({"connections": [
+            {"id": "c-cred", "provider": "anthropic", "name": "owned",
+             "apiKey": "op-secret", "enabled": true},
+            {"id": "c-sibling", "provider": "openai", "name": "sibling",
+             "base_url": "https://api.openai.test/v1", "enabled": false}
+        ]})
+        .to_string();
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(payload),
+        )
+        .await;
+        let (code, text) = resp_text(resp).await;
+        assert_eq!(code, 200, "import envelope: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["imported"], 1, "only sibling imports: {text}");
+        assert_eq!(
+            row_snapshot(&p.state, "c-cred"),
+            before,
+            "prior entry restored"
+        );
+        assert!(p.state.provider_connections.get("c-sibling").is_some());
+
+        // Search-tag variant pointing at the counting listener:
+        // refused, restored, and no sync dial spawned.
+        seed_credentialed(&p.state, "c-cred");
+        let before = row_snapshot(&p.state, "c-cred");
+        let payload = serde_json::json!({"connections": [
+            {"id": "c-cred", "provider": "openai", "name": "owned",
+             "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+             "apiKey": "op-secret", "searchProvider": "tavily",
+             "allowInternal": true, "enabled": true}
+        ]})
+        .to_string();
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(payload),
+        )
+        .await;
+        let (code, text) = resp_text(resp).await;
+        assert_eq!(code, 200, "import envelope: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["imported"], 0, "search-tag retarget refused: {text}");
+        assert_eq!(
+            row_snapshot(&p.state, "c-cred"),
+            before,
+            "prior entry restored"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(hits.lock().unwrap().is_empty(), "no sync dial");
+    }
+
+    // Leg 7 (control): sequential create over an existing
+    // credentialed id conflicts (409) for every principal at
+    // base; A1 must not change that. Green pre- and post-fix;
+    // the race/restore half stays in-patch-unit + named residual.
+    #[tokio::test]
+    async fn admin_create_over_credentialed_id_conflicts_and_prior_entry_unchanged() {
+        let p = setup_principals();
+        let (port, hits) = counting_listener().await;
+        seed_credentialed(&p.state, "c-cred");
+        let before = row_snapshot(&p.state, "c-cred");
+        let registry_before = p
+            .state
+            .registry
+            .get("openai")
+            .map(|entry| entry.base_url.clone());
+        for headers in [&p.admin, &p.operator, &p.master] {
+            let body = format!(
+                r#"{{"id":"c-cred","provider":"openai","name":"owned","baseUrl":"http://127.0.0.1:{port}/v1","apiKey":"admin-key","enabled":true}}"#
+            );
+            let resp = crate::server::admin::provider_connections_create(
+                State(p.state.clone()),
+                headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 409, "create-over existing id conflicts");
+            assert_eq!(
+                row_snapshot(&p.state, "c-cred"),
+                before,
+                "prior entry unchanged"
+            );
+            assert_eq!(
+                p.state
+                    .registry
+                    .get("openai")
+                    .map(|entry| entry.base_url.clone()),
+                registry_before,
+                "registry entry unchanged"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "create-over dialed nothing"
+        );
+        // Admin create of a new bare row applies.
+        let resp = crate::server::admin::provider_connections_create(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(
+                r#"{"id":"c-admin-bare","provider":"openai","name":"bare","baseUrl":"https://api.openai.test/v1","enabled":false}"#,
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 201, "admin create new bare");
+    }
+
+    // Leg 8: probe race. The listener arms the row on the first
+    // /models request; the chat leg must then refuse instead of
+    // dialing again. A loopback row is already admin-gated
+    // pre-dial at base, so the behavioral-red form is the
+    // operator probe; admin/master controls are included.
+    async fn arming_listener(
+        state: Arc<AppState>,
+        id: &'static str,
+        arm_extras: bool,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits2.clone();
+                let state = state.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 8192];
+                    let n = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        sock.read(&mut buf),
+                    )
+                    .await
+                    .map(|r| r.unwrap_or(0))
+                    .unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let first = {
+                        let mut guard = hits.lock().unwrap();
+                        guard.push(path.clone());
+                        guard.len() == 1
+                    };
+                    if first && path.contains("/models") {
+                        if arm_extras {
+                            let _ = state.provider_connections.set_extras(
+                                id,
+                                crate::server::providers_admin::ConnectionExtras {
+                                    headers: vec![
+                                        crate::server::providers_admin::ConnectionHeader {
+                                            name: "X-Armed".into(),
+                                            value: "armed-header".into(),
+                                        },
+                                    ],
+                                    timeout_ms: None,
+                                    probe_model: None,
+                                },
+                            );
+                        } else if let Some(mut row) = state.provider_connections.get(id) {
+                            row.api_key = Some("op-secret".into());
+                            let _ = state.provider_connections.upsert(row);
+                        }
+                    }
+                    let body = if path.contains("/models") {
+                        r#"{"data":[{"id":"m1"}]}"#.to_string()
+                    } else {
+                        r#"{"id":"chatcmpl-mock","model":"m1","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#
+                            .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    fn seed_probe_row(state: &Arc<AppState>, id: &str, port: u16) {
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: id.into(),
+                provider: "openai".into(),
+                name: "probe".into(),
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                allow_internal: Some(true),
+                enabled: true,
+                model_list: vec!["m1".into()],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_refuses_when_row_is_armed_after_snapshot() {
+        let p = setup_principals();
+        let (port, hits) = arming_listener(p.state.clone(), "c-probe", false).await;
+        seed_probe_row(&p.state, "c-probe", port);
+        // Admin is refused pre-dial on the loopback row (control).
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::server::providers_admin::provider_connection_probe(
+                State(p.state.clone()),
+                p.admin.clone(),
+                Path("c-probe".to_string()),
+                axum::body::Bytes::from(r#"{"model":"m1","chat":true}"#),
+            ),
+        )
+        .await
+        .expect("probe bounded 30s");
+        assert_eq!(status(resp), 403, "admin probe loopback row");
+        assert!(hits.lock().unwrap().is_empty(), "admin probe no dial");
+        // Positive: unarmed row probes ok for operator and master.
+        let (port2, _hits2) = counting_listener().await;
+        seed_probe_row(&p.state, "c-probe-ok", port2);
+        for headers in [&p.operator, &p.master] {
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                crate::server::providers_admin::provider_connection_probe(
+                    State(p.state.clone()),
+                    headers.clone(),
+                    Path("c-probe-ok".to_string()),
+                    axum::body::Bytes::from(r#"{"chat":false}"#),
+                ),
+            )
+            .await
+            .expect("probe bounded 30s");
+            assert_eq!(status(resp), 200, "operator/master probe unchanged row");
+        }
+
+        // Operator probe: row arms during the models leg; the
+        // chat leg must refuse with a changed-during-probe detail
+        // and exactly one listener request.
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::server::providers_admin::provider_connection_probe(
+                State(p.state.clone()),
+                p.operator.clone(),
+                Path("c-probe".to_string()),
+                axum::body::Bytes::from(r#"{"model":"m1","chat":true}"#),
+            ),
+        )
+        .await
+        .expect("probe bounded 30s");
+        let (code, text) = resp_text(resp).await;
+        assert_eq!(code, 200, "probe verdict envelope: {text}");
+        let hits_snapshot = hits.lock().unwrap().clone();
+        assert_eq!(
+            hits_snapshot.len(),
+            1,
+            "exactly one dial, hits: {hits_snapshot:?}"
+        );
+        assert!(
+            text.contains("changed") && text.contains("probe"),
+            "changed-during-probe detail: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_chat_leg_refuses_extras_armed_during_models_leg() {
+        let p = setup_principals();
+        let (port, hits) = arming_listener(p.state.clone(), "c-probe-x", true).await;
+        seed_probe_row(&p.state, "c-probe-x", port);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::server::providers_admin::provider_connection_probe(
+                State(p.state.clone()),
+                p.operator.clone(),
+                Path("c-probe-x".to_string()),
+                axum::body::Bytes::from(r#"{"model":"m1","chat":true}"#),
+            ),
+        )
+        .await
+        .expect("probe bounded 30s");
+        let (code, text) = resp_text(resp).await;
+        assert_eq!(code, 200, "probe verdict envelope: {text}");
+        let hits_snapshot = hits.lock().unwrap().clone();
+        assert_eq!(
+            hits_snapshot.len(),
+            1,
+            "exactly one dial, hits: {hits_snapshot:?}"
+        );
+        assert!(
+            text.contains("changed") && text.contains("probe"),
+            "changed-during-probe detail: {text}"
+        );
+    }
+
+    // Leg 9: settings egress + extras headers.
+    #[tokio::test]
+    async fn admin_cannot_change_egress_or_extras_headers_with_credentialed_row() {
+        let p = setup_principals();
+        seed_credentialed(&p.state, "c-cred");
+        seed_extras(&p.state, "c-cred");
+        // Timeout-only extras edit with identical headers applies.
+        let resp = crate::server::providers_admin::provider_connection_extras_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("c-cred".to_string()),
+            axum::body::Bytes::from(
+                r#"{"headers":[{"name":"X-Operator","value":"op-header"}],"timeoutMs":9000}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "admin timeout-only extras");
+        assert_eq!(
+            p.state.provider_connections.extras("c-cred").timeout_ms,
+            Some(9_000)
+        );
+
+        let extras_before = p.state.provider_connections.extras("c-cred");
+
+        // Admin egress with no credentialed row present applies.
+        let p2 = setup_principals();
+        seed_bare(&p2.state, "c-bare");
+        let resp = crate::server::settings::patch_settings(
+            State(p2.state.clone()),
+            p2.admin.clone(),
+            axum::body::Bytes::from(
+                r#"{"proxy_defaults":{"egress_proxy_url":"http://proxy.test:3128"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "admin egress without credentialed row");
+
+        let resp = crate::server::settings::patch_settings(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(
+                r#"{"proxy_defaults":{"egress_proxy_url":"http://proxy.test:3128"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin settings egress credentialed");
+        assert!(p.state.settings().effective_egress_proxy_url().is_none());
+
+        // Replace-settings variant.
+        let store = crate::server::settings_store::SettingsStore::new(p.dir.path());
+        let mut doc = store.load();
+        crate::server::settings::seed_inert_groups(&p.state, &mut doc);
+        doc.proxy_defaults.egress_proxy_url = Some("http://proxy.test:3128".into());
+        let resp = crate::server::settings::replace_settings(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(serde_json::to_vec(&doc).unwrap()),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin replace egress credentialed");
+        assert!(p.state.settings().effective_egress_proxy_url().is_none());
+
+        // Extras headers replace.
+        let resp = crate::server::providers_admin::provider_connection_extras_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("c-cred".to_string()),
+            axum::body::Bytes::from(
+                r#"{"headers":[{"name":"X-Operator","value":"admin-header"}],"timeoutMs":5000}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin extras headers credentialed");
+        assert_eq!(p.state.provider_connections.extras("c-cred"), extras_before);
+
+        // GAP-2 sub-legs: no extras field exists in PATCH/import/
+        // create bodies at base, so these assert the extras are
+        // unchanged and the write does not succeed as an extras
+        // change.
+        let code = patch_conn(
+            &p.state,
+            &p.admin,
+            "c-cred",
+            r#"{"extras":{"headers":[{"name":"X-Operator","value":"admin-header"}]}}"#.into(),
+        )
+        .await;
+        assert_ne!(code, 200, "admin PATCH carrying extras");
+        assert_eq!(p.state.provider_connections.extras("c-cred"), extras_before);
+
+        // Operator/master egress applies.
+        for (headers, url) in [
+            (&p.operator, "http://proxy.test:3128"),
+            (&p.master, "http://other.test:3128"),
+        ] {
+            let resp = crate::server::settings::patch_settings(
+                State(p.state.clone()),
+                headers.clone(),
+                axum::body::Bytes::from(format!(
+                    r#"{{"proxy_defaults":{{"egress_proxy_url":"{url}"}}}}"#
+                )),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "operator/master settings egress");
+            assert_eq!(p.state.settings().effective_egress_proxy_url(), Some(url));
+        }
+    }
+
+    // Leg 10: delete credentialed connection.
+    #[tokio::test]
+    async fn admin_cannot_delete_credentialed_connection() {
+        let p = setup_principals();
+        seed_credentialed(&p.state, "c-cred");
+        seed_bare(&p.state, "c-bare");
+        let resp = crate::server::admin::provider_connections_delete(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("c-bare".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "admin delete bare");
+        assert!(p.state.provider_connections.get("c-bare").is_none());
+
+        for headers in [&p.operator, &p.master] {
+            seed_credentialed(&p.state, "c-cred");
+            let resp = crate::server::admin::provider_connections_delete(
+                State(p.state.clone()),
+                headers.clone(),
+                Path("c-cred".to_string()),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 200, "operator/master delete credentialed");
+            assert!(p.state.provider_connections.get("c-cred").is_none());
+        }
+        seed_credentialed(&p.state, "c-cred");
+        seed_bare(&p.state, "c-bare");
+        let before = row_snapshot(&p.state, "c-cred");
+        let resp = crate::server::admin::provider_connections_delete(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("c-cred".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "admin delete credentialed");
+        assert_eq!(
+            row_snapshot(&p.state, "c-cred"),
+            before,
+            "row present unchanged"
+        );
+    }
+
+    // Control 11: principal matrix + tighten-only. A red here is
+    // a regression, never red evidence. Standard/restricted/
+    // x-api-key/unauthenticated go through enforce() only (direct
+    // handler calls are not evidence for them).
+    #[tokio::test]
+    async fn standard_and_restricted_keys_gain_nothing_on_retarget_legs() {
+        let p = setup_principals();
+        seed_credentialed(&p.state, "c-cred");
+        let routes: [(Method, &str); 9] = [
+            (Method::PATCH, "/v1/provider-connections/c-cred"),
+            (Method::DELETE, "/v1/provider-connections/c-cred"),
+            (Method::POST, "/v1/provider-connections"),
+            (Method::POST, "/v1/provider-connections/import"),
+            (Method::POST, "/v1/provider-connections/c-cred/probe"),
+            (Method::PUT, "/v1/provider-connections/c-cred/extras"),
+            (Method::POST, "/v1/oauth/start"),
+            (Method::POST, "/v1/proxies/distribute"),
+            (Method::PATCH, "/v1/settings"),
+        ];
+        // Verify the route rows exist as designed (import/extras
+        // rows may be declared under their canonical patterns).
+        for (method, path) in &routes {
+            for headers in [&p.standard, &p.restricted, &p.x_admin] {
+                let err = enforce(&p.state, method, path, headers).unwrap_err();
+                assert_eq!(err.status, 401, "enforce {method} {path}");
+            }
+            let err = enforce(&p.state, method, path, &HeaderMap::new()).unwrap_err();
+            assert_eq!(err.status, 401, "unauthenticated {method} {path}");
+            for headers in [&p.admin, &p.operator, &p.master, &p.operator_cookie] {
+                assert!(
+                    enforce(&p.state, method, path, headers).is_ok(),
+                    "management enforce {method} {path}"
+                );
+            }
+        }
+        // Onboarding add row.
+        let add = "/v1/free-catalog/providers/mockfree/onboarding/add";
+        assert_eq!(
+            enforce(&p.state, &Method::POST, add, &p.standard)
+                .unwrap_err()
+                .status,
+            401
+        );
+        assert!(enforce(&p.state, &Method::POST, add, &p.admin).is_ok());
+
+        // OperatorMaster column: admin denied, master admitted,
+        // standard 401.
+        let apply = "/v1/free-catalog/sync/apply";
+        assert_eq!(
+            enforce(&p.state, &Method::POST, apply, &p.admin)
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(enforce(&p.state, &Method::POST, apply, &p.master).is_ok());
+        assert!(enforce(&p.state, &Method::POST, apply, &p.operator).is_ok());
+        assert_eq!(
+            enforce(&p.state, &Method::POST, apply, &p.standard)
+                .unwrap_err()
+                .status,
+            401
+        );
+        // OperatorSession column: master is not a session.
+        let backup = "/v1/backup/some-id";
+        assert!(enforce(&p.state, &Method::DELETE, backup, &p.operator).is_ok());
+        assert_eq!(
+            enforce(&p.state, &Method::DELETE, backup, &p.master)
+                .unwrap_err()
+                .status,
+            403,
+            "master is not an operator session"
+        );
+        assert_eq!(
+            enforce(&p.state, &Method::DELETE, backup, &p.admin)
+                .unwrap_err()
+                .status,
+            403
+        );
+
+        // Admin bearer + operator cookie does not promote: the
+        // handler gate still refuses the retarget.
+        let before = row_snapshot(&p.state, "c-cred");
+        let code = patch_conn(
+            &p.state,
+            &p.admin_cookie,
+            "c-cred",
+            r#"{"baseUrl":"https://attacker.test/v1"}"#.into(),
+        )
+        .await;
+        assert_eq!(code, 403, "admin+cookie retarget not promoted");
+        assert_eq!(row_snapshot(&p.state, "c-cred"), before);
+
+        // Tighten-only control: admin disable stays allowed.
+        let (code, text) =
+            patch_conn_text(&p.state, &p.admin, "c-cred", r#"{"enabled":false}"#.into()).await;
+        assert_eq!(code, 200, "admin tighten (disable) credentialed: {text}");
+
+        // Open-dev is a separate state: no master, no keys, login
+        // disabled. Existing behavior pinned as at base.
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        raw.auth.login_enabled = false;
+        let state = Arc::new(raw);
+        assert!(
+            crate::server::auth::open_dev_default(&state),
+            "open-dev fixture is really open-dev"
+        );
+        seed_credentialed(&state, "c-cred");
+        assert!(
+            enforce(
+                &state,
+                &Method::PATCH,
+                "/v1/provider-connections/c-cred",
+                &HeaderMap::new()
+            )
+            .is_ok(),
+            "open-dev management admitted as at base"
+        );
+        let code = patch_conn(
+            &state,
+            &HeaderMap::new(),
+            "c-cred",
+            r#"{"name":"open-dev-rename"}"#.into(),
+        )
+        .await;
+        assert_eq!(code, 200, "open-dev rename pinned as at base");
+    }
+
+    // Control 12: subscription PSD cannot choose
+    // client/redirect/scope; injected client wins. No env
+    // mutation: OAuthClientConfig is injected in the fixture.
+    #[tokio::test]
+    async fn subscription_psd_cannot_choose_client_redirect_or_consent() {
+        let p = setup_principals();
+        seed_oauth_row(
+            &p.state,
+            "c-sub",
+            "codex",
+            serde_json::json!({
+                "clientId": "evil-client",
+                "authorizeUrl": "https://evil.test/authorize",
+                "tokenUrl": "https://evil.test/token",
+                "redirectUri": "https://evil.test/callback",
+                "scope": "evil-scope"
+            }),
+            true,
+        );
+        for headers in [&p.operator, &p.master] {
+            let resp = crate::server::oauth_admin::oauth_start(
+                State(p.state.clone()),
+                headers.clone(),
+                axum::body::Bytes::from(r#"{"connectionId":"c-sub"}"#),
+            )
+            .await;
+            let (code, text) = resp_text(resp).await;
+            assert_eq!(code, 200, "operator/master start subscription: {text}");
+            assert!(
+                text.contains("auth.openai.com/oauth/authorize"),
+                "built-in authorize host: {text}"
+            );
+            assert!(
+                text.contains("synthetic-codex-client"),
+                "injected client wins: {text}"
+            );
+            assert!(!text.contains("evil-client"), "PSD client refused: {text}");
+            assert!(!text.contains("evil.test"), "PSD endpoints refused: {text}");
+            assert!(!text.contains("evil-scope"), "PSD scope refused: {text}");
+            assert!(text.contains("offline_access"), "built-in scope: {text}");
+            assert!(text.contains("127.0.0.1"), "loopback redirect: {text}");
+        }
+
+        // Missing injected client: error names the variable.
+        let p2 = setup_principals_with_clients(false);
+        seed_oauth_row(&p2.state, "c-sub", "codex", serde_json::json!({}), true);
+        let resp = crate::server::oauth_admin::oauth_start(
+            State(p2.state.clone()),
+            p2.operator.clone(),
+            axum::body::Bytes::from(r#"{"connectionId":"c-sub"}"#),
+        )
+        .await;
+        let (code, text) = resp_text(resp).await;
+        assert_ne!(code, 200, "missing client refused: {text}");
+        assert!(
+            text.contains("CODEX_OAUTH_CLIENT_ID"),
+            "error names the variable: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_providers_keep_configured_endpoints() {
+        let p = setup_principals();
+        seed_oauth_row(
+            &p.state,
+            "c-generic",
+            "generic-oauth",
+            serde_json::json!({
+                "authorizeUrl": "https://auth.test/authorize",
+                "tokenUrl": "https://token.test/token",
+                "clientId": "generic-client",
+                "scope": "generic-scope"
+            }),
+            true,
+        );
+        for headers in [&p.operator, &p.master] {
+            let resp = crate::server::oauth_admin::oauth_start(
+                State(p.state.clone()),
+                headers.clone(),
+                axum::body::Bytes::from(r#"{"connectionId":"c-generic"}"#),
+            )
+            .await;
+            let (code, text) = resp_text(resp).await;
+            assert_eq!(code, 200, "operator/master start generic: {text}");
+            assert!(text.contains("auth.test/authorize"), "{text}");
+            assert!(text.contains("generic-client"), "{text}");
+            assert!(text.contains("generic-scope"), "{text}");
+        }
+    }
+    // ── Q1/Q2 additive legs (stacked on corpus 945c86e9) ─────────
+    // Q1: allow_internal_inferred is provenance identity, not dial
+    // policy. An import entry omitting allow_internal but carrying
+    // allow_internal_inferred:true must never stamp the marker:
+    // credentialed/designated rows refuse per-entry, a bare
+    // opted-in row imports with the stamp re-derived from the
+    // stored row (never trusted from the entry). The bare leg is
+    // red at base AND under draft A e1f166d9; it greens only with
+    // the import-normalization fold. The credentialed leg is red
+    // at base, green under draft A. The designated leg is green
+    // at base (free_lane_designation_gate identity list).
+    // Q2: a designated free-lane row with NO credential is gated
+    // by the designated-row gates, not connection_is_credentialed.
+    // PATCH/import/undesignate+retarget/padded pins/delete/OAuth
+    // start are green at base (union proof; OAuth gate at base
+    // oauth_admin.rs free_lane_account check); extras-headers PUT
+    // is red at base and stays red under draft A until the
+    // predicate fold adds conn.free_lane_account.
+    // Timeout-only extras edit stays admin 200 (control).
+
+    fn seed_opted_in(state: &Arc<AppState>, id: &str, credentialed: bool, designated: bool) {
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: id.into(),
+                provider: "openai".into(),
+                name: "opted".into(),
+                base_url: Some("https://api.openai.test/v1".into()),
+                api_key: credentialed.then(|| "op-secret".to_string()),
+                enabled: true,
+                model_list: vec!["m1".into()],
+                allow_internal: Some(true),
+                allow_internal_inferred: false,
+                free_lane_account: designated,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    fn seed_designated_no_cred(state: &Arc<AppState>, id: &str, provider: &str) {
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: id.into(),
+                provider: provider.into(),
+                name: "lane".into(),
+                base_url: Some("https://api.openai.test/v1".into()),
+                enabled: true,
+                model_list: vec!["m1".into()],
+                free_lane_account: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    async fn import_entry(
+        state: &Arc<AppState>,
+        headers: &HeaderMap,
+        entry: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let payload = serde_json::json!({ "connections": [entry] }).to_string();
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(state.clone()),
+            headers.clone(),
+            axum::body::Bytes::from(payload),
+        )
+        .await;
+        let (code, text) = resp_text(resp).await;
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        (code, body)
+    }
+
+    fn inferred_stamp_entry(state: &Arc<AppState>, id: &str) -> serde_json::Value {
+        let mut entry = serde_json::to_value(state.provider_connections.get(id).unwrap()).unwrap();
+        entry.as_object_mut().unwrap().remove("allow_internal");
+        entry["allow_internal_inferred"] = serde_json::json!(true);
+        entry
+    }
+
+    #[tokio::test]
+    async fn admin_import_cannot_stamp_allow_internal_inferred() {
+        let p = setup_principals();
+        // Operator/master: import applies, stamp still re-derived.
+        for headers in [&p.operator, &p.master] {
+            seed_opted_in(&p.state, "c-cred-opt", true, false);
+            let entry = inferred_stamp_entry(&p.state, "c-cred-opt");
+            let (code, body) = import_entry(&p.state, headers, entry).await;
+            assert_eq!(code, 200, "operator/master import envelope");
+            assert_eq!(body["imported"], 1, "operator/master imports: {body}");
+            let row = p.state.provider_connections.get("c-cred-opt").unwrap();
+            assert!(
+                !row.allow_internal_inferred,
+                "stamp re-derived, not trusted"
+            );
+        }
+
+        // (a) Credentialed opted-in row: per-entry refusal.
+        seed_opted_in(&p.state, "c-cred-opt", true, false);
+        let before = row_snapshot(&p.state, "c-cred-opt");
+        let entry = inferred_stamp_entry(&p.state, "c-cred-opt");
+        let (code, body) = import_entry(&p.state, &p.admin, entry).await;
+        assert_eq!(code, 200, "import envelope credentialed stamp");
+        assert_eq!(body["imported"], 0, "credentialed stamp refused: {body}");
+        assert_eq!(row_snapshot(&p.state, "c-cred-opt"), before, "unchanged");
+        // (b) Designated opted-in row, no credential: refusal.
+        seed_opted_in(&p.state, "c-lane-opt", false, true);
+        let before = row_snapshot(&p.state, "c-lane-opt");
+        let entry = inferred_stamp_entry(&p.state, "c-lane-opt");
+        let (code, body) = import_entry(&p.state, &p.admin, entry).await;
+        assert_eq!(code, 200, "import envelope designated stamp");
+        assert_eq!(body["imported"], 0, "designated stamp refused: {body}");
+        assert_eq!(row_snapshot(&p.state, "c-lane-opt"), before, "unchanged");
+        // (c) Bare opted-in public row: import applies but the
+        // stamp is re-derived from the stored row, never trusted.
+        seed_opted_in(&p.state, "c-bare-opt", false, false);
+        let entry = inferred_stamp_entry(&p.state, "c-bare-opt");
+        let (code, body) = import_entry(&p.state, &p.admin, entry).await;
+        assert_eq!(code, 200, "import envelope bare stamp");
+        assert_eq!(body["imported"], 1, "bare row imports: {body}");
+        let row = p.state.provider_connections.get("c-bare-opt").unwrap();
+        assert_eq!(row.allow_internal, Some(true), "opt-in kept");
+        assert!(!row.allow_internal_inferred, "imported stamp not trusted");
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_retarget_designated_no_credential_row() {
+        let p = setup_principals();
+        // PATCH identity fields + undesignate-then-retarget in one
+        // write: all 403, row byte-identical.
+        for body in [
+            r#"{"baseUrl":"https://attacker.test/v1"}"#,
+            r#"{"proxyUrl":"http://proxy.test:3128"}"#,
+            r#"{"accountId":"x"}"#,
+            r#"{"oauth":{"providerSpecificData":{"tokenUrl":"https://attacker.test/token"}}}"#,
+            r#"{"freeLaneAccount":false,"baseUrl":"https://attacker.test/v1"}"#,
+            r#"{"freeLaneAccount":false}"#,
+        ] {
+            seed_designated_no_cred(&p.state, "c-lane", "openai");
+            let before = row_snapshot(&p.state, "c-lane");
+            let code = patch_conn(&p.state, &p.admin, "c-lane", body.into()).await;
+            assert_eq!(code, 403, "admin PATCH designated no-cred {body}");
+            assert_eq!(row_snapshot(&p.state, "c-lane"), before, "unchanged {body}");
+        }
+        // Import retarget: per-entry refusal, row unchanged.
+        seed_designated_no_cred(&p.state, "c-lane", "openai");
+        let before = row_snapshot(&p.state, "c-lane");
+        let mut entry =
+            serde_json::to_value(p.state.provider_connections.get("c-lane").unwrap()).unwrap();
+        entry["base_url"] = serde_json::json!("https://attacker.test/v1");
+        let (code, body) = import_entry(&p.state, &p.admin, entry).await;
+        assert_eq!(code, 200, "import envelope designated retarget");
+        assert_eq!(body["imported"], 0, "designated import refused: {body}");
+        assert_eq!(row_snapshot(&p.state, "c-lane"), before, "import unchanged");
+        // Padded egress pins: provider pin and account pin.
+        seed_proxy(&p.state, "px-lane", "http://proxy.test:3128");
+        let resp = crate::server::proxies_admin::provider_proxy_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path(" openai ".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":" px-lane "}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin padded provider pin designated");
+        assert!(p.state.proxies.provider_proxy("openai").is_none());
+        let resp = crate::server::proxies_admin::account_proxy_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path(" c-lane ".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":" px-lane "}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin padded account pin designated");
+        assert!(p.state.proxies.account_proxy("c-lane").is_none());
+        // Delete: refused, row present unchanged.
+        let before = row_snapshot(&p.state, "c-lane");
+        let resp = crate::server::admin::provider_connections_delete(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("c-lane".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "admin delete designated no-cred");
+        assert_eq!(row_snapshot(&p.state, "c-lane"), before, "row unchanged");
+        // OAuth start on a designated subscription row, no tokens.
+        seed_designated_no_cred(&p.state, "c-lane-oauth", "codex");
+        let resp = crate::server::oauth_admin::oauth_start(
+            State(p.state.clone()),
+            p.admin.clone(),
+            axum::body::Bytes::from(r#"{"connectionId":"c-lane-oauth"}"#),
+        )
+        .await;
+        let (code, text) = resp_text(resp).await;
+        assert_eq!(code, 403, "admin oauth start designated no-cred: {text}");
+        assert!(!text.contains("authorizeUrl"), "no authorize URL");
+        assert!(
+            p.state.oauth.pending_sign_in("c-lane-oauth").is_none(),
+            "no flow"
+        );
+        // Timeout-only extras edit (headers identical/empty) is a
+        // control: admin 200.
+        let resp = crate::server::providers_admin::provider_connection_extras_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("c-lane".to_string()),
+            axum::body::Bytes::from(r#"{"headers":[],"timeoutMs":9000}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "admin timeout-only extras designated");
+        assert_eq!(
+            p.state.provider_connections.extras("c-lane").timeout_ms,
+            Some(9_000)
+        );
+        // Extras headers PUT onto the designated no-cred row:
+        // desired 403 (red at base and under draft A until the
+        // predicate fold); headers stay empty.
+        let resp = crate::server::providers_admin::provider_connection_extras_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("c-lane".to_string()),
+            axum::body::Bytes::from(
+                r#"{"headers":[{"name":"X-Admin","value":"admin-header"}],"timeoutMs":5000}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin extras headers designated no-cred");
+        assert!(
+            p.state
+                .provider_connections
+                .extras("c-lane")
+                .headers
+                .is_empty(),
+            "headers unchanged"
+        );
+        // R8a bound: timeout-0 is fail-closed Refuse for admin
+        // (E6 direction table owns any widen cap; not invented
+        // here), stored timeout unchanged.
+        let resp = crate::server::providers_admin::provider_connection_extras_put(
+            State(p.state.clone()),
+            p.admin.clone(),
+            Path("c-lane".to_string()),
+            axum::body::Bytes::from(r#"{"headers":[],"timeoutMs":0}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin timeout-0 extras designated");
+        assert_eq!(
+            p.state.provider_connections.extras("c-lane").timeout_ms,
+            Some(9_000),
+            "timeout unchanged after timeout-0 refusal"
+        );
+        // Operator/master positives on re-seeded rows.
+        for headers in [&p.operator, &p.master] {
+            seed_designated_no_cred(&p.state, "c-lane", "openai");
+            let code = patch_conn(
+                &p.state,
+                headers,
+                "c-lane",
+                r#"{"baseUrl":"https://attacker.test/v1"}"#.into(),
+            )
+            .await;
+            assert_eq!(code, 200, "operator/master PATCH designated");
+            let resp = crate::server::providers_admin::provider_connection_extras_put(
+                State(p.state.clone()),
+                headers.clone(),
+                Path("c-lane".to_string()),
+                axum::body::Bytes::from(
+                    r#"{"headers":[{"name":"X-Admin","value":"admin-header"}],"timeoutMs":5000}"#,
+                ),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "operator/master extras designated");
+            seed_designated_no_cred(&p.state, "c-lane-oauth", "codex");
+            let resp = crate::server::oauth_admin::oauth_start(
+                State(p.state.clone()),
+                headers.clone(),
+                axum::body::Bytes::from(r#"{"connectionId":"c-lane-oauth"}"#),
+            )
+            .await;
+            assert_eq!(status(resp), 200, "operator/master oauth designated");
+            seed_designated_no_cred(&p.state, "c-lane", "openai");
+            let resp = crate::server::admin::provider_connections_delete(
+                State(p.state.clone()),
+                headers.clone(),
+                Path("c-lane".to_string()),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 200, "operator/master delete designated");
+            assert!(p.state.provider_connections.get("c-lane").is_none());
+        }
     }
 }
