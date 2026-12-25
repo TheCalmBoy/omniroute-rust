@@ -1127,7 +1127,7 @@ impl SmartRateLimiter {
     /// decision behind disk latency. Writes are sequenced so an older
     /// snapshot can never land after a newer one; a failed write
     /// re-marks the state dirty for the next save.
-    fn finish_save(&self, pending: Option<(u64, PathBuf, Persisted)>) {
+    fn finish_save(&self, pending: Option<(u64, PathBuf, Persisted)>, force: bool) {
         let Some((seq, path, persisted)) = pending else {
             return;
         };
@@ -1138,19 +1138,31 @@ impl SmartRateLimiter {
                 return;
             }
         };
+        // A restore + reload owns the file. Debounced saves skip
+        // (staying dirty so the next save snapshots the reloaded
+        // state); a force flush must not silently no-op behind a
+        // gate another thread happens to hold, so it blocks on the
+        // gate instead. The gate is taken before written_seq: a
+        // reload that lands while a flush waits invalidates this
+        // snapshot's seq, and the check below then drops it rather
+        // than landing a pre-restore snapshot over the restored
+        // file. (Written-first would deadlock against the restore
+        // handler's gate -> reload -> written order.)
+        let _writer_gate = if force {
+            crate::server::backup::restore_writer_gate()
+        } else {
+            match crate::server::backup::try_restore_writer_gate() {
+                Some(guard) => guard,
+                None => {
+                    self.lock().dirty = true;
+                    return;
+                }
+            }
+        };
         let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
         if seq <= *written {
             return;
         }
-        // A restore + reload owns the file: skip (staying dirty so
-        // the next save snapshots the reloaded state; if the reload
-        // already replaced the state, its seq invalidation drops
-        // this snapshot anyway).
-        let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
-            drop(written);
-            self.lock().dirty = true;
-            return;
-        };
         // write_secret_file: unique tmp + fsync + rename + dir fsync.
         if crate::write_secret_file(&path, &text).is_ok() {
             *written = seq;
@@ -1168,7 +1180,7 @@ impl SmartRateLimiter {
 
         drop(inner);
 
-        self.finish_save(pending);
+        self.finish_save(pending, true);
     }
 
     /// Window usage snapshot for one key+model across every dimension.
@@ -1535,7 +1547,7 @@ impl SmartRateLimiter {
 
         drop(inner);
 
-        self.finish_save(pending);
+        self.finish_save(pending, false);
     }
 
     /// A 429 landed on this key+model. Returns the cooldown expiry (ms).
@@ -1732,7 +1744,7 @@ impl SmartRateLimiter {
 
         drop(inner);
 
-        self.finish_save(pending);
+        self.finish_save(pending, false);
         until
     }
 
@@ -2308,7 +2320,7 @@ impl SmartRateLimiter {
 
         drop(inner);
 
-        self.finish_save(pending);
+        self.finish_save(pending, false);
     }
 
     /// Observability snapshot for the API/dashboard (Eli builds the UI).
@@ -3636,7 +3648,7 @@ mod roxy3_tests {
         let restored = r#"{"estimates":{},"cooldowns":{},"usage":{}}"#;
         std::fs::write(dir.path().join(FILE_NAME), restored).unwrap();
         store.reload(dir.path());
-        store.finish_save(pending);
+        store.finish_save(pending, false);
         assert_eq!(
             std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap(),
             restored,
