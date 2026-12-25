@@ -996,8 +996,8 @@ pub static ACTIONS: &[Action] = &[
         "post_v1_free_catalog_sync_apply",
         "POST",
         "/v1/free-catalog/sync/apply",
-        Who::Management,
-        WRITE | ROUTING
+        Who::OperatorMaster,
+        WRITE | INTERNAL | ROUTING
     ),
     action!(
         "post_v1_free_catalog_sync_discard",
@@ -1752,6 +1752,28 @@ mod tests {
                 "{path}: credential mint/reveal/rotate/delete is operator-only; an admin key cannot create keys, so every key is an operator asset"
             );
         }
+        let catalog_apply = lookup(&Method::POST, "/v1/free-catalog/sync/apply").unwrap();
+        assert_eq!(
+            catalog_apply.who,
+            Who::OperatorMaster,
+            "free-catalog sync apply is operator/master only; an admin key may preview/discard but must not install a catalog overlay"
+        );
+        assert!(
+            catalog_apply.effects & INTERNAL != 0,
+            "free-catalog sync apply must declare INTERNAL: an applied overlay can carry internal provider bases"
+        );
+        assert!(catalog_apply.effects & WRITE != 0 && catalog_apply.effects & ROUTING != 0);
+        for path in [
+            "/v1/free-catalog/sync/preview",
+            "/v1/free-catalog/sync/discard",
+        ] {
+            let a = lookup(&Method::POST, path).unwrap();
+            assert_eq!(
+                a.who,
+                Who::Management,
+                "{path}: preview/discard stay admin-reachable; only apply is operator-tier"
+            );
+        }
         let redaction = lookup(&Method::PUT, "/v1/security/secret-redaction").unwrap();
         assert_eq!(redaction.who, Who::Management);
         assert!(redaction.effects & SECRETS != 0);
@@ -1862,6 +1884,17 @@ mod block339_tests {
 
     fn status(resp: axum::response::Response) -> u16 {
         resp.status().as_u16()
+    }
+
+    #[test]
+    fn enforce_catalog_sync_apply_denies_admin_admits_operator() {
+        let (_dir, state, admin_headers, op_headers) = setup();
+        let apply = "/v1/free-catalog/sync/apply";
+        let err = enforce(&state, &Method::POST, apply, &admin_headers).unwrap_err();
+        assert_eq!(err.status, 403);
+        assert!(enforce(&state, &Method::POST, apply, &op_headers).is_ok());
+        let preview = "/v1/free-catalog/sync/preview";
+        assert!(enforce(&state, &Method::POST, preview, &admin_headers).is_ok());
     }
 
     #[tokio::test]
