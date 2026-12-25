@@ -2676,6 +2676,26 @@ mod tests {
         test_lock()
     }
 
+    /// `save_disk` skips with `WouldBlock` while any parallel test's
+    /// restore-gated section holds the writer gate; that is the
+    /// documented production behaviour, so wait it out (bounded)
+    /// instead of unwrapping the first attempt.
+    fn save_disk_eventually(dir: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match save_disk(dir) {
+                Ok(()) => return,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("save_disk failed: {error}"),
+            }
+        }
+    }
+
     fn reset(state: &mut State) {
         *state = State::default();
     }
@@ -3701,7 +3721,7 @@ mod tests {
             state.live_error.clear();
             state.denials.clear();
         });
-        save_disk(dir.path()).unwrap();
+        save_disk_eventually(dir.path());
         write_state(|state| {
             state.live.clear();
             state.live_at_ms = 0;
