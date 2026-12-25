@@ -105,10 +105,13 @@ fn allowed_tool_names(body: &Value) -> Option<Vec<String>> {
                 tools
                     .iter()
                     .filter_map(|t| {
-                        t.get("name")
-                            .or_else(|| t.pointer("/function/name"))
-                            .and_then(Value::as_str)
-                            .filter(|name| !name.trim().is_empty())
+                        // Blank flat name must not shadow a real
+                        // nested name (validation accepts either).
+                        [t.get("name"), t.pointer("/function/name")]
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .find(|name| !name.trim().is_empty())
                             .map(str::to_string)
                     })
                     .collect()
@@ -146,12 +149,13 @@ fn gemini_tool_mode(body: &Value) -> Value {
                     } else if tc.get("mode").and_then(Value::as_str) == Some("required") {
                         json!({"mode": "ANY", "allowedFunctionNames": names})
                     } else {
-                        // mode:auto may answer in prose; declarations
-                        // are pruned to the subset as well, so AUTO
-                        // cannot reach an excluded tool even where
-                        // allowedFunctionNames is only honoured
-                        // under ANY.
-                        json!({"mode": "AUTO", "allowedFunctionNames": names})
+                        // mode:auto may answer in prose. Gemini
+                        // rejects allowedFunctionNames under AUTO
+                        // (only ANY/VALIDATED accept it); VALIDATED
+                        // keeps the may-answer half while enforcing
+                        // the subset upstream too, on top of the
+                        // declaration prune.
+                        json!({"mode": "VALIDATED", "allowedFunctionNames": names})
                     }
                 }
                 _ => {
@@ -1298,7 +1302,8 @@ mod tool_choice_mapping_tests {
     }
 
     /// allowed_tools subset x mode matrix: declarations are pruned to
-    /// the subset, mode:auto stays AUTO (may answer), required is ANY,
+    /// the subset, mode:auto is VALIDATED+names (may answer; Gemini
+    /// rejects allowedFunctionNames under AUTO), required is ANY,
     /// and a nameless subset fails closed as NONE — never ANY over
     /// the full toolset.
     #[test]
@@ -1310,15 +1315,19 @@ mod tool_choice_mapping_tests {
         ]);
         for (subset, mode, want_decls, want_mode) in [
             (json!([{"type": "function", "name": "read"}]), "auto",
-             vec!["read"], "AUTO"),
+             vec!["read"], "VALIDATED"),
             (json!([{"type": "function", "name": "read"}]), "required",
              vec!["read"], "ANY"),
             (json!([{"type": "function", "name": "read"},
                     {"type": "function", "function": {"name": "search"}}]), "auto",
-             vec!["read", "search"], "AUTO"),
+             vec!["read", "search"], "VALIDATED"),
             (json!([{"type": "function", "name": "read"},
                     {"type": "function", "name": "search"}]), "required",
              vec!["read", "search"], "ANY"),
+            // Blank flat name must not shadow the nested name.
+            (json!([{"type": "function", "name": " ",
+                     "function": {"name": "read"}}]), "auto",
+             vec!["read"], "VALIDATED"),
             (json!([{"type": "function"}]), "auto", vec![], "NONE"),
             (json!([{"type": "function"}]), "required", vec![], "NONE"),
             (json!([]), "required", vec![], "NONE"),
@@ -1338,7 +1347,18 @@ mod tool_choice_mapping_tests {
                 assert_eq!(cfg["allowedFunctionNames"], json!(want_decls),
                            "subset {subset} mode {mode}");
             }
+            assert_ne!(cfg["mode"], "AUTO",
+                       "AUTO+allowedFunctionNames is rejected upstream: {out}");
         }
+        // Missing mode reads as auto: VALIDATED+names, never AUTO+names.
+        let out = openai_request_to_gemini(&json!({
+            "messages": [], "tools": offered,
+            "tool_choice": {"type": "allowed_tools",
+                            "tools": [{"type": "function", "name": "read"}]}
+        }));
+        let cfg = &out["toolConfig"]["functionCallingConfig"];
+        assert_eq!(cfg["mode"], "VALIDATED", "{out}");
+        assert_eq!(cfg["allowedFunctionNames"], json!(["read"]));
     }
 }
 

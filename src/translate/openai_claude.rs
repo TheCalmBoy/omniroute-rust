@@ -1133,9 +1133,25 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
     // has no subset spelling, so the subset is enforced by pruning the
     // offered tools: mapping it to `any` over the full toolset (the old
     // behaviour) let the model call exactly the tools the client had
-    // excluded. Server/built-in tools survive only when named (by name
-    // or by their type identifier).
-    let allowed_ids: Option<Vec<String>> = body
+    // excluded. Matching is kind-aware: a function subset entry must
+    // not keep a same-named server/custom tool (or vice versa) — the
+    // client restricted to one kind, the other is an excluded
+    // capability. Server entries match by type, plus name when given;
+    // a name-only entry (no type) matches function/custom by name.
+    // Blank names/types name nothing and never shadow a real nested
+    // name or a server type (validation accepts either spelling).
+    enum AllowedTool {
+        Function(String),
+        Custom(String),
+        Named(String),
+        Server { ty: String, name: Option<String> },
+    }
+    fn nonblank(v: Option<&Value>) -> Option<String> {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    }
+    let allowed_tools: Option<Vec<AllowedTool>> = body
         .get("tool_choice")
         .filter(|tc| tc.get("type").and_then(Value::as_str) == Some("allowed_tools"))
         .map(|tc| {
@@ -1145,16 +1161,17 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     tools
                         .iter()
                         .filter_map(|t| {
-                            t.get("name")
-                                .or_else(|| t.pointer("/function/name"))
-                                .and_then(Value::as_str)
-                                .or_else(|| {
-                                    t.get("type")
-                                        .and_then(Value::as_str)
-                                        .filter(|ty| *ty != "function" && *ty != "custom")
-                                })
-                                .filter(|id| !id.trim().is_empty())
-                                .map(str::to_string)
+                            let name = nonblank(t.get("name"))
+                                .or_else(|| nonblank(t.pointer("/function/name")));
+                            match nonblank(t.get("type")).as_deref() {
+                                Some("function") => name.map(AllowedTool::Function),
+                                Some("custom") => name.map(AllowedTool::Custom),
+                                Some(ty) => Some(AllowedTool::Server {
+                                    ty: ty.to_string(),
+                                    name: nonblank(t.get("name")),
+                                }),
+                                None => name.map(AllowedTool::Named),
+                            }
                         })
                         .collect()
                 })
@@ -1164,6 +1181,44 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
         let cl_tools: Vec<Value> = tools
             .iter()
             .filter_map(|t| {
+                if let Some(allowed) = &allowed_tools {
+                    let ty = t
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|ty| !ty.trim().is_empty());
+                    let is_server =
+                        matches!(ty, Some(ty) if ty != "function" && ty != "custom")
+                            && t.get("function").is_none();
+                    let offered_name = if is_server {
+                        t.get("name").and_then(Value::as_str)
+                    } else {
+                        t.get("function")
+                            .unwrap_or(t)
+                            .get("name")
+                            .and_then(Value::as_str)
+                    };
+                    let keep = allowed.iter().any(|entry| match entry {
+                        AllowedTool::Function(name) => {
+                            !is_server && ty != Some("custom") && offered_name == Some(name)
+                        }
+                        AllowedTool::Custom(name) => {
+                            !is_server && ty == Some("custom") && offered_name == Some(name)
+                        }
+                        AllowedTool::Named(name) => {
+                            !is_server && offered_name == Some(name)
+                        }
+                        AllowedTool::Server { ty: want_ty, name } => {
+                            is_server
+                                && ty == Some(want_ty.as_str())
+                                && name
+                                    .as_deref()
+                                    .is_none_or(|name| offered_name == Some(name))
+                        }
+                    });
+                    if !keep {
+                        return None;
+                    }
+                }
                 // Typed server/built-in tools (web_search, ...) forward
                 // verbatim; mangling one into a schema-less custom tool
                 // is an upstream 400 and loses the capability.
@@ -1188,14 +1243,6 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     c["cache_control"] = cc.clone();
                 }
                 Some(c)
-            })
-            .filter(|t| match &allowed_ids {
-                None => true,
-                Some(ids) => ["name", "type"].iter().any(|key| {
-                    t.get(key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| ids.iter().any(|allowed| allowed == id))
-                }),
             })
             .collect();
         if !cl_tools.is_empty() {
@@ -1236,7 +1283,7 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     // closed as `none` (validation 400s it first on
                     // the gateway path).
                     ("allowed_tools", _) => {
-                        if allowed_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+                        if allowed_tools.as_ref().is_some_and(|tools| tools.is_empty()) {
                             json!({"type": "none"})
                         } else if tc.get("mode").and_then(Value::as_str) == Some("required") {
                             json!({"type": "any"})
@@ -1854,6 +1901,61 @@ mod claude_lane_fidelity_tests {
             assert!(!names.contains(&"delete"), "excluded tool offered: {out}");
             assert_eq!(out["tool_choice"]["type"], want_choice,
                        "subset {subset} mode {mode}");
+        }
+    }
+
+    /// Kind collisions must not widen: a subset entry naming one kind
+    /// never keeps a same-named tool of another kind, and a blank flat
+    /// name never shadows a nested name or a server type.
+    #[test]
+    fn allowed_tools_kind_collision_does_not_widen() {
+        let server = json!({"type": "web_search_20250305", "name": "web_search"});
+        let function = json!({"type": "function", "function": {"name": "web_search"}});
+        let custom = json!({"type": "custom", "name": "read"});
+        let read_fn = json!({"type": "function", "function": {"name": "read"}});
+        for (offered, subset, want) in [
+            // Function subset, only the server tool offered.
+            (vec![server.clone()],
+             json!([{"type": "function", "name": "web_search"}]), vec![]),
+            // Server subset, only the function offered.
+            (vec![function.clone()],
+             json!([{"type": "web_search_20250305", "name": "web_search"}]), vec![]),
+            // Server subset with a mismatched name keeps nothing.
+            (vec![server.clone()],
+             json!([{"type": "web_search_20250305", "name": "other"}]), vec![]),
+            // Server subset, exact type+name keeps it.
+            (vec![server.clone()],
+             json!([{"type": "web_search_20250305", "name": "web_search"}]),
+             vec!["web_search"]),
+            // Function subset must not keep a same-named custom tool,
+            // and a custom subset must not keep the function.
+            (vec![custom.clone()],
+             json!([{"type": "function", "name": "read"}]), vec![]),
+            (vec![read_fn.clone()],
+             json!([{"type": "custom", "name": "read"}]), vec![]),
+            (vec![custom.clone()],
+             json!([{"type": "custom", "name": "read"}]), vec!["read"]),
+            // Name-only entry matches function/custom by name, never
+            // a server tool.
+            (vec![custom.clone()], json!([{"name": "read"}]), vec!["read"]),
+            (vec![server.clone()], json!([{"name": "web_search"}]), vec![]),
+            // Blank flat name falls through to nested name / server type.
+            (vec![read_fn.clone(), server.clone()],
+             json!([{"name": " ", "function": {"name": "read"}}]), vec!["read"]),
+            (vec![read_fn, server],
+             json!([{"name": " ", "type": "web_search_20250305"}]),
+             vec!["web_search"]),
+        ] {
+            let out = openai_request_to_claude(&json!({
+                "messages": [], "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": "required",
+                                "tools": subset}
+            }));
+            let names: Vec<&str> = out["tools"].as_array()
+                .map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(names, want, "subset {subset}");
+            assert_eq!(out["tool_choice"]["type"], "any", "subset {subset}");
         }
     }
 
