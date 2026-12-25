@@ -1,0 +1,110 @@
+name: Phase 3 baselines (suspect-only)
+
+# PLAN.md Phase 3/3b automated baselines. Output is candidate/suspect
+# only, never confirmed findings, never reading credit. SARIF and raw
+# output stay in private workflow artifacts: no code-scanning upload,
+# so no public alerts on this public fork.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/phase3-baselines.yml"
+      - "deny.toml"
+      - ".semgrep/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase3-baselines-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL Rust default suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Init CodeQL (Rust, default suite, no autobuild)
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: rust
+          build-mode: none
+      - name: Analyze (SARIF to artifact only, upload never)
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          upload: never
+          output: sarif-results
+          category: phase3-baseline
+      - name: Upload SARIF private artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase3-codeql-sarif
+          path: sarif-results/
+          retention-days: 14
+          if-no-files-found: warn
+
+  semgrep:
+    name: Semgrep project rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install Semgrep pinned
+        run: pip install --no-cache-dir "semgrep==1.190.0"
+      - name: Run Semgrep (local rules only, SARIF artifact)
+        run: |
+          semgrep scan --config .semgrep/rules.yml \
+            --sarif --output semgrep.sarif \
+            --metrics=off --disable-version-check \
+            src/ src-tauri/src/ || true
+          test -s semgrep.sarif
+      - name: Upload SARIF private artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase3-semgrep-sarif
+          path: semgrep.sarif
+          retention-days: 14
+          if-no-files-found: warn
+
+  cargo-deny:
+    name: cargo-deny policy check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - name: Install cargo-deny pinned
+        run: cargo install --locked --version 0.22.3 cargo-deny
+      - name: Check licenses bans sources (advisories stay cargo-audit)
+        run: |
+          cargo deny --locked check licenses bans sources \
+            2>&1 | tee cargo-deny.txt
+      - name: Upload report private artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase3-cargo-deny
+          path: cargo-deny.txt
+          retention-days: 14
+          if-no-files-found: warn

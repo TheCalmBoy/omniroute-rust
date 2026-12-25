@@ -1,0 +1,16 @@
+rules:
+  - id: omniroute-no-shell-command-construction
+    languages: [rust]
+    severity: WARNING
+    message: "Suspect-only Phase 3 baseline: shell command construction, verify manually."
+    pattern-either:
+      - pattern: std::process::Command::new("sh")
+      - pattern: std::process::Command::new("bash")
+      - pattern: tokio::process::Command::new("sh")
+      - pattern: tokio::process::Command::new("bash")
+  - id: omniroute-no-unsafe-block
+    languages: [rust]
+    severity: WARNING
+    message: "Suspect-only Phase 3 baseline: unsafe block inventory, verify invariants manually."
+    pattern: |
+      unsafe { ... }
