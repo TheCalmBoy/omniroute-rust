@@ -89,6 +89,34 @@ pub fn openai_file_to_gemini_part(p: &Value) -> Option<Value> {
     Some(json!({"fileData": {"fileUri": url, "mimeType": mime}}))
 }
 
+/// The named subset of an `allowed_tools` choice, or `None` when the
+/// choice is not a subset restriction. Nameless/non-string entries name
+/// nothing and are dropped here; validation 400s them on the gateway
+/// path, and an all-nameless subset fails closed below.
+fn allowed_tool_names(body: &Value) -> Option<Vec<String>> {
+    let tc = body.get("tool_choice")?;
+    if tc.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return None;
+    }
+    Some(
+        tc.get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| {
+                        t.get("name")
+                            .or_else(|| t.pointer("/function/name"))
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.trim().is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
 /// Map an OpenAI `tool_choice` onto Gemini's `functionCallingConfig`.
 ///
 /// The lane used to hardcode `AUTO` for every request: a client that asked
@@ -108,24 +136,22 @@ fn gemini_tool_mode(body: &Value) -> Value {
                 Some("none") => json!({"mode": "NONE"}),
                 Some("auto") => json!({"mode": "AUTO"}),
                 Some("allowed_tools") => {
-                    let names: Vec<Value> = tc
-                        .get("tools")
-                        .and_then(Value::as_array)
-                        .map(|tools| {
-                            tools
-                                .iter()
-                                .filter_map(|t| {
-                                    t.get("name")
-                                        .or_else(|| t.pointer("/function/name"))
-                                        .cloned()
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let names = allowed_tool_names(body).unwrap_or_default();
                     if names.is_empty() {
-                        json!({"mode": "ANY"})
-                    } else {
+                        // No nameable subset: ANY without
+                        // allowedFunctionNames would force a call to
+                        // any offered tool — the opposite of a
+                        // restriction. Fail closed.
+                        json!({"mode": "NONE"})
+                    } else if tc.get("mode").and_then(Value::as_str) == Some("required") {
                         json!({"mode": "ANY", "allowedFunctionNames": names})
+                    } else {
+                        // mode:auto may answer in prose; declarations
+                        // are pruned to the subset as well, so AUTO
+                        // cannot reach an excluded tool even where
+                        // allowedFunctionNames is only honoured
+                        // under ANY.
+                        json!({"mode": "AUTO", "allowedFunctionNames": names})
                     }
                 }
                 _ => {
@@ -421,11 +447,20 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
     // dialect translation, so each entry is the nested `{type, function}`
     // shape; a flat entry is accepted too.
     if let Some(tools) = body.get("tools").and_then(|t| t.as_array()) {
+        // An `allowed_tools` subset prunes the declarations too, so an
+        // excluded tool is unreachable even on lanes that later
+        // rewrite toolConfig (Antigravity VALIDATED) or only honour
+        // allowedFunctionNames under ANY.
+        let allowed = allowed_tool_names(body);
         let mut declarations: Vec<Value> = Vec::new();
         for tool in tools {
             let f = tool.get("function").unwrap_or(tool);
             let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if name.is_empty() {
+            if name.is_empty()
+                || allowed
+                    .as_ref()
+                    .is_some_and(|names| !names.iter().any(|allowed| allowed == name))
+            {
                 continue;
             }
             let mut decl = json!({"name": name});
@@ -439,6 +474,12 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
         }
         if !declarations.is_empty() {
             out["tools"] = json!([{"functionDeclarations": declarations}]);
+            out["toolConfig"] = json!({"functionCallingConfig": gemini_tool_mode(body)});
+        } else if allowed.is_some() {
+            // The subset named nothing offered: keep the restriction
+            // visible (NONE, or ANY naming the subset for the
+            // upstream to judge) instead of silently degrading to
+            // unrestricted plain chat.
             out["toolConfig"] = json!({"functionCallingConfig": gemini_tool_mode(body)});
         }
     }
@@ -1254,6 +1295,50 @@ mod tool_choice_mapping_tests {
             out["toolConfig"]["functionCallingConfig"]["mode"], "AUTO",
             "an absent tool_choice must not change the default"
         );
+    }
+
+    /// allowed_tools subset x mode matrix: declarations are pruned to
+    /// the subset, mode:auto stays AUTO (may answer), required is ANY,
+    /// and a nameless subset fails closed as NONE — never ANY over
+    /// the full toolset.
+    #[test]
+    fn allowed_tools_prunes_and_honours_mode() {
+        let offered = json!([
+            {"function": {"name": "read"}},
+            {"function": {"name": "search"}},
+            {"function": {"name": "delete"}}
+        ]);
+        for (subset, mode, want_decls, want_mode) in [
+            (json!([{"type": "function", "name": "read"}]), "auto",
+             vec!["read"], "AUTO"),
+            (json!([{"type": "function", "name": "read"}]), "required",
+             vec!["read"], "ANY"),
+            (json!([{"type": "function", "name": "read"},
+                    {"type": "function", "function": {"name": "search"}}]), "auto",
+             vec!["read", "search"], "AUTO"),
+            (json!([{"type": "function", "name": "read"},
+                    {"type": "function", "name": "search"}]), "required",
+             vec!["read", "search"], "ANY"),
+            (json!([{"type": "function"}]), "auto", vec![], "NONE"),
+            (json!([{"type": "function"}]), "required", vec![], "NONE"),
+            (json!([]), "required", vec![], "NONE"),
+        ] {
+            let out = openai_request_to_gemini(&json!({
+                "messages": [], "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": mode, "tools": subset}
+            }));
+            let decls: Vec<&str> = out["tools"][0]["functionDeclarations"].as_array()
+                .map(|a| a.iter().filter_map(|d| d["name"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(decls, want_decls, "subset {subset} mode {mode}");
+            assert!(!decls.contains(&"delete"), "excluded tool declared: {out}");
+            let cfg = &out["toolConfig"]["functionCallingConfig"];
+            assert_eq!(cfg["mode"], want_mode, "subset {subset} mode {mode}");
+            if !want_decls.is_empty() {
+                assert_eq!(cfg["allowedFunctionNames"], json!(want_decls),
+                           "subset {subset} mode {mode}");
+            }
+        }
     }
 }
 

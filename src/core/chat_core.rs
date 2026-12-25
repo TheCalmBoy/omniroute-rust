@@ -1612,10 +1612,37 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                     // request was malformed, not get auto behaviour
                     // behind a 200.
                     "function" | "tool" => (name.is_some(), true),
+                    // Every subset entry must name a tool (flat,
+                    // nested, or a built-in/server type identifier)
+                    // and mode, when present, must be auto|required.
+                    // A nameless entry used to pass and then widen
+                    // to the full toolset on lanes with no subset
+                    // spelling; an unknown mode was silently read
+                    // as forced. Unoffered names still pass (Pedro:
+                    // the provider judges those).
                     "allowed_tools" => (
-                        tc.get("tools")
+                        tc.get("mode").is_none_or(|mode| {
+                            matches!(mode.as_str(), Some("auto" | "required"))
+                        }) && tc
+                            .get("tools")
                             .and_then(Value::as_array)
-                            .is_some_and(|t| !t.is_empty()),
+                            .is_some_and(|tools| {
+                                !tools.is_empty()
+                                    && tools.iter().all(|tool| {
+                                        tool.get("name")
+                                            .or_else(|| tool.pointer("/function/name"))
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|n| !n.trim().is_empty())
+                                            || tool
+                                                .get("type")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|ty| {
+                                                    ty != "function"
+                                                        && ty != "custom"
+                                                        && !ty.trim().is_empty()
+                                                })
+                                    })
+                            }),
                         true,
                     ),
                     _ => (false, false),
@@ -1626,7 +1653,7 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
         if !valid {
             return Err(bad(
                 "tool_choice",
-                "tool_choice must be auto|none|required or a named-tool object with a non-empty name".into(),
+                "tool_choice must be auto|none|required, a named-tool object with a non-empty name, or allowed_tools with mode auto|required and a non-empty tools array naming each allowed tool".into(),
             ));
         }
         if needs_tools && !has_tools {
@@ -16516,6 +16543,46 @@ mod reasoning_only_output {
                 "messages": [{"role": "user", "content": "hi"}]});
             let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
             assert_eq!(e.param.as_deref(), Some("n"), "{body}");
+        }
+    }
+
+    /// allowed_tools entries must each name a tool and mode must be
+    /// auto|required: a nameless subset used to widen to the full
+    /// toolset downstream instead of 400ing here.
+    #[test]
+    fn allowed_tools_entries_and_mode_are_validated() {
+        let body_with = |tc: Value| json!({"model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": tc});
+        for tc in [
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function", "name": "f"},
+                             {"type": "function", "function": {"name": "g"}}]}),
+            json!({"type": "allowed_tools", "mode": "required",
+                   "tools": [{"type": "web_search"}]}),
+            // Missing mode keeps passing; translators read it as auto.
+            json!({"type": "allowed_tools",
+                   "tools": [{"type": "function", "name": "f"}]}),
+        ] {
+            assert!(validate_chat_request(Format::OpenAI, &body_with(tc.clone())).is_ok(), "{tc}");
+        }
+        for tc in [
+            json!({"type": "allowed_tools", "mode": "auto", "tools": []}),
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function"}]}),
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function", "name": "  "}]}),
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function", "name": 7}]}),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": ["f"]}),
+            json!({"type": "allowed_tools", "mode": "sometimes",
+                   "tools": [{"type": "function", "name": "f"}]}),
+            json!({"type": "allowed_tools", "mode": 1,
+                   "tools": [{"type": "function", "name": "f"}]}),
+        ] {
+            let e = validate_chat_request(Format::OpenAI, &body_with(tc.clone())).unwrap_err();
+            assert_eq!(e.param.as_deref(), Some("tool_choice"), "{tc}");
         }
     }
 

@@ -109,10 +109,31 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
             contents.pop();
         }
     }
+    // The VALIDATED overwrite below discards the caller's
+    // functionCallingConfig, so an `allowed_tools` restriction
+    // (allowedFunctionNames) or a NONE mode must be enforced on the
+    // declarations themselves first — otherwise the excluded tools
+    // become callable again on this lane.
+    let fcc = request.pointer("/toolConfig/functionCallingConfig").cloned();
+    let fcc_mode = fcc.as_ref().and_then(|c| c.get("mode")).and_then(Value::as_str).map(str::to_string);
+    let allowed_names: Vec<String> = fcc.as_ref()
+        .and_then(|c| c.get("allowedFunctionNames"))
+        .and_then(Value::as_array)
+        .map(|names| names.iter()
+            .filter_map(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string)
+            .collect())
+        .unwrap_or_default();
     if let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) {
-        for tool in tools {
+        for tool in tools.iter_mut() {
             let key = if tool.get("functionDeclarations").is_some() { "functionDeclarations" } else { "function_declarations" };
             if let Some(declarations) = tool.get_mut(key).and_then(Value::as_array_mut) {
+                if !allowed_names.is_empty() {
+                    declarations.retain(|declaration| declaration.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| allowed_names.iter().any(|allowed| allowed == name)));
+                }
                 for declaration in declarations {
                     if let Some(parameters) = declaration.get_mut("parameters") {
                         *parameters = crate::translate::gemini::sanitize_tool_schema(parameters);
@@ -120,10 +141,26 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
                 }
             }
         }
+        if !allowed_names.is_empty() {
+            // Drop emptied declaration groups and any non-function
+            // tool entry: neither is in the allowed subset.
+            tools.retain(|tool| ["functionDeclarations", "function_declarations"].iter()
+                .any(|key| tool.get(key).and_then(Value::as_array).is_some_and(|d| !d.is_empty())));
+        }
     }
-    if request.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
+    let has_tools = request.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
+    if has_tools && fcc_mode.as_deref() != Some("NONE") {
         request["toolConfig"] = json!({"functionCallingConfig":{"mode":"VALIDATED"}});
+    } else if !has_tools && !allowed_names.is_empty() {
+        // The subset named nothing offered: no declarations survive,
+        // so nothing excluded is reachable; keep the original
+        // restriction for the upstream to judge instead of dropping
+        // it into unrestricted chat. An emptied tools array is
+        // removed rather than sent.
+        if let Some(object) = request.as_object_mut() { object.remove("tools"); }
     }
+    // mode NONE keeps its toolConfig: overwriting it with VALIDATED
+    // re-enabled a toolset the client explicitly forbade.
     *body = json!({
         "project": project, "model": upstream_model, "request": request,
         "requestId": format!("agent/{}/{}", std::time::SystemTime::now()
@@ -477,4 +514,76 @@ async fn discover_project(
         .map_err(|e| ApiError::new(500, format!("Cannot persist discovered Antigravity project: {e}")))?
         .ok_or_else(|| ApiError::new(500, "Cannot persist discovered Antigravity project"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod antigravity_tool_config_tests {
+    use super::shape_antigravity;
+    use crate::oauth::OAuthCredentials;
+    use serde_json::json;
+
+    fn shaped(tool_config: serde_json::Value) -> serde_json::Value {
+        let mut body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [
+                {"name": "read", "parameters": {"type": "object"}},
+                {"name": "search", "parameters": {"type": "object"}},
+                {"name": "delete", "parameters": {"type": "object"}}
+            ]}],
+            "toolConfig": tool_config
+        });
+        let oauth = OAuthCredentials {
+            project_id: Some("proj".into()),
+            ..Default::default()
+        };
+        shape_antigravity(&mut body, "gemini-3.1-pro-high", &oauth, "acct").unwrap();
+        body["request"].clone()
+    }
+
+    fn declared(request: &serde_json::Value) -> Vec<&str> {
+        request["tools"][0]["functionDeclarations"].as_array()
+            .map(|a| a.iter().filter_map(|d| d["name"].as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The VALIDATED overwrite used to discard allowedFunctionNames,
+    /// re-enabling every excluded tool. Declarations are now pruned
+    /// to the subset first, for both AUTO and ANY restrictions.
+    #[test]
+    fn allowed_subset_survives_validated_overwrite() {
+        for mode in ["AUTO", "ANY"] {
+            let request = shaped(json!({"functionCallingConfig": {
+                "mode": mode, "allowedFunctionNames": ["read", "search"]}}));
+            assert_eq!(declared(&request), ["read", "search"], "mode {mode}");
+            assert_eq!(
+                request["toolConfig"]["functionCallingConfig"]["mode"],
+                "VALIDATED", "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn none_mode_is_not_overwritten() {
+        let request = shaped(json!({"functionCallingConfig": {"mode": "NONE"}}));
+        assert_eq!(request["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+    }
+
+    #[test]
+    fn unrestricted_tools_keep_validated() {
+        let request = shaped(json!({"functionCallingConfig": {"mode": "AUTO"}}));
+        assert_eq!(declared(&request), ["read", "search", "delete"]);
+        assert_eq!(request["toolConfig"]["functionCallingConfig"]["mode"], "VALIDATED");
+    }
+
+    /// A subset naming nothing offered leaves no declarations and
+    /// keeps the restriction instead of unrestricted chat.
+    #[test]
+    fn unoffered_subset_leaves_no_tools() {
+        let request = shaped(json!({"functionCallingConfig": {
+            "mode": "ANY", "allowedFunctionNames": ["ghost"]}}));
+        assert!(request.get("tools").is_none(), "{request}");
+        assert_eq!(request["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+            json!(["ghost"]));
+    }
 }

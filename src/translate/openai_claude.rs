@@ -231,6 +231,10 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
             "auto" => json!("auto"),
             "none" => json!("none"),
             "tool" => json!({"type": "function", "function": {"name": tc["name"].clone()}}),
+            // A subset restriction sent to the Claude endpoint must
+            // reach the downstream lane intact; rewriting it to auto
+            // handed the model the full toolset.
+            "allowed_tools" => tc.clone(),
             _ => json!("auto"),
         };
         out["tool_choice"] = mapped;
@@ -1125,6 +1129,37 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
     }
     out["messages"] = Value::Array(messages);
 
+    // `allowed_tools` restricts the model to a named subset. Anthropic
+    // has no subset spelling, so the subset is enforced by pruning the
+    // offered tools: mapping it to `any` over the full toolset (the old
+    // behaviour) let the model call exactly the tools the client had
+    // excluded. Server/built-in tools survive only when named (by name
+    // or by their type identifier).
+    let allowed_ids: Option<Vec<String>> = body
+        .get("tool_choice")
+        .filter(|tc| tc.get("type").and_then(Value::as_str) == Some("allowed_tools"))
+        .map(|tc| {
+            tc.get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|t| {
+                            t.get("name")
+                                .or_else(|| t.pointer("/function/name"))
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    t.get("type")
+                                        .and_then(Value::as_str)
+                                        .filter(|ty| *ty != "function" && *ty != "custom")
+                                })
+                                .filter(|id| !id.trim().is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
     if let Some(tools) = body.get("tools").and_then(|t| t.as_array()) {
         let cl_tools: Vec<Value> = tools
             .iter()
@@ -1153,6 +1188,14 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     c["cache_control"] = cc.clone();
                 }
                 Some(c)
+            })
+            .filter(|t| match &allowed_ids {
+                None => true,
+                Some(ids) => ["name", "type"].iter().any(|key| {
+                    t.get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| ids.iter().any(|allowed| allowed == id))
+                }),
             })
             .collect();
         if !cl_tools.is_empty() {
@@ -1186,25 +1229,19 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     ("auto", _) => json!({"type": "auto"}),
                     ("any" | "required", _) => json!({"type": "any"}),
                     ("none", _) => json!({"type": "none"}),
+                    // The offered tools were pruned to the subset
+                    // above, so `any` now means "one of the subset"
+                    // and `auto` keeps the may-answer half of
+                    // mode:auto. An empty/unnameable subset fails
+                    // closed as `none` (validation 400s it first on
+                    // the gateway path).
                     ("allowed_tools", _) => {
-                        let names: Vec<Value> = tc
-                            .get("tools")
-                            .and_then(Value::as_array)
-                            .map(|tools| {
-                                tools
-                                    .iter()
-                                    .filter_map(|t| {
-                                        t.get("name")
-                                            .or_else(|| t.pointer("/function/name"))
-                                            .cloned()
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if names.len() == 1 {
-                            json!({"type": "tool", "name": names[0]})
-                        } else {
+                        if allowed_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+                            json!({"type": "none"})
+                        } else if tc.get("mode").and_then(Value::as_str) == Some("required") {
                             json!({"type": "any"})
+                        } else {
+                            json!({"type": "auto"})
                         }
                     }
                     (_, Some(name)) => json!({"type": "tool", "name": name}),
@@ -1772,6 +1809,62 @@ mod claude_lane_fidelity_tests {
     fn tool_choice_required_becomes_any() {
         let out = openai_request_to_claude(&json!({"messages": [], "tool_choice": "required"}));
         assert_eq!(out["tool_choice"]["type"], "any");
+    }
+
+    /// allowed_tools subset x mode matrix: the excluded tool must be
+    /// absent from the offered tools (Anthropic `any` ranges over the
+    /// whole tools array), mode:auto must not force a call, and a
+    /// nameless subset fails closed instead of widening.
+    #[test]
+    fn allowed_tools_prunes_to_subset_and_honours_mode() {
+        let offered = json!([
+            {"type": "function", "function": {"name": "read"}},
+            {"type": "function", "function": {"name": "search"}},
+            {"type": "function", "function": {"name": "delete"}},
+            {"type": "web_search_20250305", "name": "web_search"}
+        ]);
+        for (subset, mode, want_tools, want_choice) in [
+            (json!([{"type": "function", "name": "read"}]), "auto",
+             vec!["read"], "auto"),
+            (json!([{"type": "function", "name": "read"}]), "required",
+             vec!["read"], "any"),
+            (json!([{"type": "function", "name": "read"},
+                    {"type": "function", "function": {"name": "search"}}]), "auto",
+             vec!["read", "search"], "auto"),
+            (json!([{"type": "function", "name": "read"},
+                    {"type": "function", "name": "search"}]), "required",
+             vec!["read", "search"], "any"),
+            // Server tool kept when named by type (and pruned in
+            // every case above, where it is not named).
+            (json!([{"type": "function", "name": "read"},
+                    {"type": "web_search_20250305"}]), "required",
+             vec!["read", "web_search"], "any"),
+            (json!([{"type": "function"}]), "auto", vec![], "none"),
+            (json!([{"type": "function"}]), "required", vec![], "none"),
+            (json!([]), "required", vec![], "none"),
+        ] {
+            let out = openai_request_to_claude(&json!({
+                "messages": [], "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": mode, "tools": subset}
+            }));
+            let names: Vec<&str> = out["tools"].as_array()
+                .map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(names, want_tools, "subset {subset} mode {mode}");
+            assert!(!names.contains(&"delete"), "excluded tool offered: {out}");
+            assert_eq!(out["tool_choice"]["type"], want_choice,
+                       "subset {subset} mode {mode}");
+        }
+    }
+
+    #[test]
+    fn allowed_tools_survives_claude_to_openai() {
+        let tc = json!({"type": "allowed_tools", "mode": "required",
+                        "tools": [{"type": "function", "name": "read"}]});
+        let out = super::claude_request_to_openai(&json!({
+            "messages": [], "tool_choice": tc
+        }));
+        assert_eq!(out["tool_choice"], tc);
     }
 }
 
