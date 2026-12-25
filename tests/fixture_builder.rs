@@ -7,7 +7,7 @@ mod builder {
     include!("../examples/fixture_builder.rs");
 }
 
-use builder::{run, Tier};
+use builder::{run, run_at, Tier};
 
 #[test]
 fn empty_tier_seeds_zero_counts_and_manifest() {
@@ -49,8 +49,13 @@ fn companion_tiers_seed_their_shapes() {
 fn double_seed_empty_is_deterministic() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
-    let ma = run(Tier::Empty, 99, &a.path().join("f"), false).unwrap();
-    let mb = run(Tier::Empty, 99, &b.path().join("f"), false).unwrap();
+    // Pin the epoch: run() anchors to generation time, so two calls
+    // legitimately differ in epoch-derived fields (dashboard-auth
+    // created_at_ms, manifest epoch_ms). Determinism is seed+epoch.
+    let epoch_ms = 1_766_707_200_000;
+    let ma = run_at(Tier::Empty, 99, &a.path().join("f"), false, epoch_ms).unwrap();
+    let mb = run_at(Tier::Empty, 99, &b.path().join("f"), false, epoch_ms).unwrap();
+    assert_eq!(ma["epoch_ms"], mb["epoch_ms"]);
     assert_eq!(ma["counts"], mb["counts"]);
     assert_eq!(ma["canaries"], mb["canaries"]);
     let auth_a = std::fs::read_to_string(a.path().join("f/dashboard-auth.json")).unwrap();
@@ -151,4 +156,18 @@ fn bare_dot_and_root_refused() {
         let err = run(Tier::Empty, 42, std::path::Path::new(out), true).unwrap_err();
         assert!(err.contains("no directory name"), "{out}: {err}");
     }
+}
+
+#[test]
+fn epoch_anchors_to_generation_time_not_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let manifest = run(Tier::Empty, 42, &dir.path().join("f"), false).unwrap();
+    let epoch = manifest["epoch_ms"].as_u64().unwrap() as u128;
+    assert!(epoch >= before, "epoch {epoch} before generation {before}");
+    // Inside the 30-day retention window at boot: prune must not cut it.
+    assert!(epoch + 29 * 86_400_000 > before);
 }
