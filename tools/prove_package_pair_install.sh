@@ -62,6 +62,12 @@ expect_fail() { # <label> <command...>
 # Sync repos so system depends resolve from them, and get python
 # for the SBOM content check. This is the install environment a
 # user has; nothing is pre-installed to help the pair pass.
+# The archlinux container image sets NoExtract for usr/share/doc/*,
+# so pacman would silently skip extracting the installed SBOMs
+# compared below (in the package and in pacman -Ql, never on
+# disk). A real user system has no such NoExtract; strip it so
+# the container install matches one.
+sed -i '/^NoExtract/d' /etc/pacman.conf
 pacman -Syu --noconfirm --needed python
 
 python3 "$repo_root/tools/verify_package_pair.py" \

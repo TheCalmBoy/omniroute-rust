@@ -45,7 +45,10 @@ jobs:
   # Docs-only PRs skip heavy jobs. Deny-by-default allowlist:
   # every changed file must be under docs/ or a root *.md.
   # Anything else (src, workflows, Cargo, tools, packaging,
-  # dashboard assets, renames into code) runs everything.
+  # dashboard assets) runs everything. --no-renames makes a
+  # rename show as delete+add, so the source path is classified
+  # too (src/foo.rs -> docs/foo.md is not docs-only), and an
+  # empty diff is never docs-only.
   changes:
     name: Changes (docs-only?)
     if: github.event_name == 'pull_request'
@@ -66,14 +69,17 @@ jobs:
           set -euo pipefail
           [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]
           docs_only=true
+          changed=0
           while IFS= read -r f; do
             [[ -n "$f" ]] || continue
+            changed=$((changed + 1))
             case "$f" in
               docs/*) ;;
               *.md) [[ "$f" != */* ]] || docs_only=false ;;
               *) docs_only=false ;;
             esac
-          done < <(git diff --name-only "$PR_BASE...HEAD")
+          done < <(git diff --no-renames --name-only "$PR_BASE...HEAD")
+          [[ "$changed" -ge 1 ]] || docs_only=false
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "docs_only=$docs_only"
 
@@ -242,7 +248,7 @@ jobs:
             grep -hE 'FAIL|failed' shard-logs/*.log | head -50 || true
             exit 1
           }
-          ran="$(grep -hoE '[0-9]+ tests run' shard-logs/*.log | grep -oE '^[0-9]+' | awk '{s+=$1} END {print s+0}')"
+          ran="$(sed -e 's/\x1b\[[0-9;]*m//g' shard-logs/*.log | grep -hoE '[0-9]+ tests run' | grep -oE '^[0-9]+' | awk '{s+=$1} END {print s+0}' || true)"
           echo "tests run across shards: $ran (archive total: $TEST_TOTAL)"
           [[ "$ran" == "$TEST_TOTAL" ]] || {
             echo "::error title=Test count mismatch::ran $ran of $TEST_TOTAL archived tests"
