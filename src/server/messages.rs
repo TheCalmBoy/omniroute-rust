@@ -61,7 +61,10 @@ pub async fn messages(
         model_str: model,
         stream,
         endpoint: "/v1/messages".into(),
-        client_ip: crate::core::chat_core::client_ip_from_headers(&headers, remote),
+        client_ip: Some(
+            crate::server::auth::client_ip_trusted(remote, &headers, &state.config.trusted_proxies)
+                .to_string(),
+        ),
         reasoning_effort: None,
         requester: crate::server::auth::inference_requester(&state, &headers),
         api_key_id: crate::server::auth::inference_api_key_id(&state, &headers),

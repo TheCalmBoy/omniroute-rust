@@ -221,13 +221,26 @@ fn allowed_tool_kept(
             })
         })
     } else {
+        // Kind also rides the containers: an untyped tool nesting
+        // its name under `custom` is a custom tool, and a hybrid
+        // carrying both containers (or the other kind's container
+        // beside its `type`) is neither kind cleanly. A
+        // kind-restricted entry must not keep either; only a
+        // name-only entry, which restricted no kind, may.
+        let has_function = tool.get("function").is_some_and(Value::is_object);
+        let has_custom = tool.get("custom").is_some_and(Value::is_object);
+        let hybrid = (has_function && has_custom)
+            || (ty == Some("function") && has_custom)
+            || (ty == Some("custom") && has_function);
+        let is_custom = ty == Some("custom") || (ty.is_none() && has_custom);
         offered_name.is_some_and(|name| {
             entries.contains(&AllowedTool::Named(name.to_string()))
-                || entries.contains(&if ty == Some("custom") {
-                    AllowedTool::Custom(name.to_string())
-                } else {
-                    AllowedTool::Function(name.to_string())
-                })
+                || (!hybrid
+                    && entries.contains(&if is_custom {
+                        AllowedTool::Custom(name.to_string())
+                    } else {
+                        AllowedTool::Function(name.to_string())
+                    }))
         })
     }
 }
@@ -3153,6 +3166,39 @@ mod tool_choice_mapping_tests {
             (vec![read_fn, server],
              json!([{"name": " ", "type": "web_search_20250305"}]),
              "required", vec!["web_search"], "ANY", Some(vec!["web_search"])),
+            // Untyped custom container is a custom tool: a
+            // function-only subset must not keep it, a custom
+            // subset (or name-only entry) may.
+            (vec![json!({"custom": {"name": "read"}})],
+             json!([{"type": "function", "name": "read"}]), "required",
+             vec![], "ANY", Some(vec!["read"])),
+            (vec![json!({"custom": {"name": "read"}})],
+             json!([{"type": "custom", "name": "read"}]), "required",
+             vec!["read"], "ANY", Some(vec!["read"])),
+            (vec![json!({"custom": {"name": "read"}})],
+             json!([{"name": "read"}]), "required",
+             vec!["read"], "ANY", Some(vec!["read"])),
+            // Hybrid containers (both kinds, or a container of the
+            // other kind than `type`) survive no kind-restricted
+            // subset; only a name-only entry keeps them.
+            (vec![json!({"function": {"name": "read"},
+                         "custom": {"name": "read"}})],
+             json!([{"type": "function", "name": "read"}]), "required",
+             vec![], "ANY", Some(vec!["read"])),
+            (vec![json!({"function": {"name": "read"},
+                         "custom": {"name": "read"}})],
+             json!([{"type": "custom", "name": "read"}]), "required",
+             vec![], "ANY", Some(vec!["read"])),
+            (vec![json!({"type": "function", "custom": {"name": "read"}})],
+             json!([{"type": "function", "name": "read"}]), "required",
+             vec![], "ANY", Some(vec!["read"])),
+            (vec![json!({"type": "custom", "function": {"name": "read"}})],
+             json!([{"type": "custom", "name": "read"}]), "required",
+             vec![], "ANY", Some(vec!["read"])),
+            (vec![json!({"function": {"name": "read"},
+                         "custom": {"name": "read"}})],
+             json!([{"name": "read"}]), "required",
+             vec!["read"], "ANY", Some(vec!["read"])),
         ] {
             let out = openai_request_to_gemini(&json!({
                 "messages": [], "tools": offered,

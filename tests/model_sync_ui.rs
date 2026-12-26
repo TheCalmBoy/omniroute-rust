@@ -79,9 +79,15 @@ fn key_and_message_tests_are_distinct_and_models_auto_hide_permanent_only() {
     // the same run the badge/bar read, so a pass after a batch failure
     // flips the tag and counts; an auto-hidden model that now passes
     // is shown again instead of staying hidden behind a pass toast.
-    assert!(PROVIDERS_JS.contains("const recordModelResult = (m, result, accountName) =>"));
+    assert!(PROVIDERS_JS.contains("const recordModelResult = (m, result, accountName, restore) =>"));
     assert!(PROVIDERS_JS.contains("recordModelResult(m, result, c.name || c.id);"));
     assert!(PROVIDERS_JS.contains("shown again (was auto-hidden)"));
+    // The single test is running:'single' from before preflight, so
+    // Test-all/Dismiss/Undo cannot race it; a failed preflight
+    // restores the prior verdict instead of a stuck 'testing'.
+    assert!(PROVIDERS_JS.contains("phase:testing ? 'single' : 'done'"));
+    assert!(PROVIDERS_JS.contains("recordModelResult(m, { state:'testing' }, null);"));
+    assert!(PROVIDERS_JS.contains("recordModelResult(m, priorResult, priorAccount || null,"));
     assert!(PROVIDERS_JS.contains("pv2-mtestslot"));
     // No-reading cards surface the upstream reason, not a bare red label.
     assert!(PROVIDERS_JS.contains("const readingError = (c) => {"));
@@ -117,4 +123,15 @@ fn cf_model_tags_and_local_base_url_ui() {
     assert!(PROVIDERS_JS.contains("pv2-batch-base"));
     assert!(PROVIDERS_JS.contains("base URL not set"));
     assert!(PROVIDERS_JS.contains("API key (optional)"));
+}
+
+#[test]
+fn preflight_rejection_cannot_wedge_model_tests() {
+    // A rejected preflight (paint throw, malformed verdict) must
+    // land in the no-working-account path that resets run state,
+    // never leave running:'single'/phase:'preflight' stuck.
+    assert!(PROVIDERS_JS.contains("const preflightOrNone = async (onTry) => {"));
+    assert!(PROVIDERS_JS.contains("const pre = await preflightOrNone();"));
+    assert!(PROVIDERS_JS.contains("const pre = await preflightOrNone((name, i, total) => {"));
+    assert!(!PROVIDERS_JS.contains("const pre = await preflightAccount"));
 }

@@ -2268,6 +2268,17 @@ impl AppState {
         if self.api_key_for(provider).is_some() {
             return true;
         }
+        // A disabled credentials entry disables the provider as a unit
+        // (same precedence as `api_key_for`/`base_url_for`): a tuning
+        // base URL or local-lane opt-in must not resurrect it keyless.
+        if self
+            .config
+            .credentials
+            .get(provider)
+            .is_some_and(|c| c.enabled == Some(false))
+        {
+            return false;
+        }
         let deliberate_base = self.config.credentials.get(provider).is_some_and(|c| {
             c.enabled != Some(false)
                 && c.base_url
@@ -3106,6 +3117,36 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::errors::FailureKind;
+
+    /// A disabled credentials entry disables the provider as a unit: a
+    /// tuning base URL must not resurrect it as a keyless lane.
+    #[test]
+    fn disabled_credentials_entry_blocks_tuning_base_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state.config.tuning.insert(
+            "openai".into(),
+            crate::config::ProviderTuning {
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            state.config_credential_available("openai"),
+            "tuning base URL alone is a deliberate keyless lane"
+        );
+        state.config.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !state.config_credential_available("openai"),
+            "disabled credentials entry must override the tuning base URL"
+        );
+    }
 
     /// The request log is a 500-entry ring, so anything counted from a snapshot
     /// stops growing once traffic passes that much. The cumulative counters must

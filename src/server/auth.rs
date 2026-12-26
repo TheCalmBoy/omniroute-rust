@@ -1389,6 +1389,24 @@ mod g4_identity_tests {
     }
 
     #[test]
+    fn client_ip_trusted_ignores_spoofed_forwarded_from_untrusted_peer() {
+        // History/audit client_ip must use the canonical identity:
+        // an untrusted peer cannot write an arbitrary forwarded
+        // value into the record, and a trusted chain resolves to
+        // the entry nearest the trusted proxy, not the first.
+        let h = headers(&[("x-forwarded-for", "198.51.100.99")]);
+        assert_eq!(
+            client_ip_trusted(remote("203.0.113.7:1"), &h, &[]).to_string(),
+            "203.0.113.7"
+        );
+        let h = headers(&[("x-forwarded-for", "198.51.100.99, 203.0.113.9")]);
+        assert_eq!(
+            client_ip_trusted(remote("127.0.0.1:1"), &h, &[]).to_string(),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
     fn forwarded_proto_and_host_require_trusted_peer() {
         let h = headers(&[
             ("x-forwarded-proto", "https"),
