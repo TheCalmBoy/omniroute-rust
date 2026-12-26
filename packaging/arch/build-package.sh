@@ -21,6 +21,13 @@ bin_sha256="${OMNIROUTE_BIN_SHA256:?OMNIROUTE_BIN_SHA256 is required}"
 bin_source="${OMNIROUTE_BIN_SOURCE:?OMNIROUTE_BIN_SOURCE is required}"
 arch_dir="$workspace/dist/arch"
 
+# The archlinux container image sets NoExtract for usr/share/doc/*
+# (and man pages), so pacman would silently skip extracting the
+# SBOM/README this script later compares at their installed paths
+# — the file is in the package and in pacman -Ql, just never on
+# disk (CI run 51970530258). A real user system has no such
+# NoExtract; strip it so the container install matches one.
+sed -i '/^NoExtract/d' /etc/pacman.conf
 pacman -Syu --noconfirm --needed namcap python
 mkdir -p "$arch_dir"
 # Fresh artifacts only: a stale package from a previous run must

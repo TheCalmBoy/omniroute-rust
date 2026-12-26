@@ -439,5 +439,34 @@ class VerifyPackagePairTest(unittest.TestCase):
         self.assertIn("exact-pin proof OK", ok.stdout)
 
 
+class ProofContainerContract(unittest.TestCase):
+    """CI run 51970530258: arch_bin cmp failed on the installed
+    SBOM and arch_gui namcap errored on $startdir, so the pair
+    proof never ran. The archlinux container's pacman.conf
+    NoExtract drops usr/share/doc/* at install time (the file is
+    in the package and in pacman -Ql, just never extracted), so
+    any proof script comparing the *installed* SBOM path must
+    strip NoExtract before pacman -U, matching a real user
+    system. namcap treats any $startdir reference as an error.
+    """
+
+    def test_installed_sbom_proofs_strip_noextract(self):
+        for rel in (
+            "packaging/arch/build-package.sh",
+            "tools/prove_package_pair_install.sh",
+        ):
+            text = (ROOT / rel).read_text()
+            self.assertIn('cmp "/usr/share/doc/', text, rel)
+            strip = text.find("NoExtract")
+            install = text.find("\npacman -U")
+            self.assertGreater(strip, -1, f"{rel}: no NoExtract strip")
+            self.assertLess(strip, install, f"{rel}: strip after install")
+
+    def test_gui_pkgbuild_has_no_startdir_reference(self):
+        text = (ROOT / "packaging/arch/gui/PKGBUILD").read_text()
+        self.assertNotIn("$startdir", text)
+        self.assertNotIn("${startdir}", text)
+
+
 if __name__ == "__main__":
     unittest.main()

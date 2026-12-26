@@ -34,11 +34,13 @@ options=('!lto')
 
 _repo_root() {
   # CI builds from a copied PKGBUILD and passes the checkout explicitly;
-  # locally, packaging/arch/gui -> repo root.
+  # locally, packaging/arch/gui -> repo root. Derived from $srcdir
+  # (packaging/arch/gui/src), never the start-dir variable: namcap
+  # errors on any reference to it in a PKGBUILD.
   if [[ -n "${OMNIROUTE_REPO_ROOT:-}" ]]; then
     echo "$OMNIROUTE_REPO_ROOT"
   else
-    cd "$startdir/../../.." && pwd
+    cd "$srcdir/../../../.." && pwd
   fi
 }
 
