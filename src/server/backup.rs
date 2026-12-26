@@ -1754,8 +1754,8 @@ thread_local! {
     /// snapshotted for one redacted export, so a non-`ses_` warm id
     /// embedded in another document's string is masked too. Set by
     /// the export entry points; empty outside them.
-    static KNOWN_SESSION_IDS: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static KNOWN_SESSION_IDS: std::cell::RefCell<ExactValueMasker> =
+        const { std::cell::RefCell::new(ExactValueMasker::empty()) };
 }
 
 /// Install the known-session-id snapshot for a redacted export;
@@ -1780,7 +1780,8 @@ impl KnownSessionIdsGuard {
             .collect();
         ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
         ids.dedup();
-        KNOWN_SESSION_IDS.with(|slot| *slot.borrow_mut() = ids);
+        KNOWN_SESSION_IDS
+            .with(|slot| *slot.borrow_mut() = ExactValueMasker::new(ids));
         Self
     }
 }
@@ -1889,7 +1890,8 @@ fn extract_session_ids(text: &str) -> Result<Vec<String>, String> {
 
 impl Drop for KnownSessionIdsGuard {
     fn drop(&mut self) {
-        KNOWN_SESSION_IDS.with(|slot| slot.borrow_mut().clear());
+        KNOWN_SESSION_IDS
+            .with(|slot| *slot.borrow_mut() = ExactValueMasker::empty());
     }
 }
 
@@ -1899,8 +1901,8 @@ thread_local! {
     /// into a non-credential field of another document masks
     /// exact. Set by the export/copy entry points; empty outside
     /// them.
-    static KNOWN_CREDENTIAL_VALUES: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static KNOWN_CREDENTIAL_VALUES: std::cell::RefCell<ExactValueMasker> =
+        const { std::cell::RefCell::new(ExactValueMasker::empty()) };
 }
 
 /// Install the known-credential-value snapshot for a redacted
@@ -1933,14 +1935,16 @@ impl KnownCredentialValuesGuard {
             .collect();
         values.sort_by_key(|value| std::cmp::Reverse(value.len()));
         values.dedup();
-        KNOWN_CREDENTIAL_VALUES.with(|slot| *slot.borrow_mut() = values);
+        KNOWN_CREDENTIAL_VALUES
+            .with(|slot| *slot.borrow_mut() = ExactValueMasker::new(values));
         Self
     }
 }
 
 impl Drop for KnownCredentialValuesGuard {
     fn drop(&mut self) {
-        KNOWN_CREDENTIAL_VALUES.with(|slot| slot.borrow_mut().clear());
+        KNOWN_CREDENTIAL_VALUES
+            .with(|slot| *slot.borrow_mut() = ExactValueMasker::empty());
     }
 }
 
@@ -1992,19 +1996,140 @@ fn collect_known_credential_values(
     ))
 }
 
+/// Exact-value masker over one snapshot of known secret values
+/// (credential values or session ids), built once per redacted
+/// export/copy.
+///
+/// The previous per-value `contains`/`replace` loop scanned the
+/// whole text once per known value — values x bytes, under the
+/// backup io lock, for every string leaf. 10k values against a
+/// 10MB document is 100GB of scanning. An Aho-Corasick automaton
+/// finds every occurrence in one pass over the bytes, however
+/// many values are seeded.
+///
+/// Semantics match the old loop, longest value first: among
+/// overlapping occurrences the longest masks, so the tail of a
+/// longer secret never rides out because a shorter value started
+/// earlier. Masking can also form a star-bearing value across a
+/// mask boundary (`zz****` + following text); those re-scan
+/// until stable. A match flood (crafted overlapping values)
+/// fails closed to a whole-string mask instead of collecting
+/// unbounded matches, and an automaton that cannot build does
+/// the same — never a weaker redaction.
+struct ExactValueMasker {
+    values: Vec<String>,
+    automaton: Option<aho_corasick::AhoCorasick>,
+    /// Any value contains `*`: only then can masking form a new
+    /// occurrence across a mask boundary (every mask contains
+    /// `****`), so only then is a re-scan needed.
+    star_bearing: bool,
+    broken: bool,
+}
+
+impl ExactValueMasker {
+    const fn empty() -> Self {
+        Self {
+            values: Vec::new(),
+            automaton: None,
+            star_bearing: false,
+            broken: false,
+        }
+    }
+
+    fn new(values: Vec<String>) -> Self {
+        let star_bearing = values.iter().any(|value| value.contains('*'));
+        let (automaton, broken) = if values.is_empty() {
+            (None, false)
+        } else {
+            match aho_corasick::AhoCorasick::new(&values) {
+                Ok(automaton) => (Some(automaton), false),
+                Err(_) => (None, true),
+            }
+        };
+        Self {
+            values,
+            automaton,
+            star_bearing,
+            broken,
+        }
+    }
+
+    fn mask(&self, text: &str) -> String {
+        if text.is_empty() || self.values.is_empty() {
+            return text.to_string();
+        }
+        if self.broken {
+            return "****".to_string();
+        }
+        let Some(automaton) = &self.automaton else {
+            return "****".to_string();
+        };
+        let mut current = text.to_string();
+        // Bounded re-scan for boundary-formed values; still
+        // matching after the bound fails closed whole-string.
+        for _ in 0..8 {
+            // Match budget: legitimate occurrences are at least
+            // five bytes and mostly non-overlapping, so a quarter
+            // of the byte length plus slack is generous. Past it
+            // the values are crafted to flood; mask whole.
+            let budget = current.len() / 4 + 4096;
+            let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+            for found in automaton.find_overlapping_iter(&current) {
+                if matches.len() >= budget {
+                    return "****".to_string();
+                }
+                matches.push((
+                    found.start(),
+                    found.end(),
+                    found.pattern().as_usize(),
+                ));
+            }
+            if matches.is_empty() {
+                return current;
+            }
+            // Longest first, then earliest: the old loop's order.
+            matches.sort_by(|a, b| {
+                (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0))
+            });
+            let mut accepted: std::collections::BTreeMap<usize, (usize, usize)> =
+                std::collections::BTreeMap::new();
+            for (start, end, pattern) in matches {
+                let overlaps_before = accepted
+                    .range(..=start)
+                    .next_back()
+                    .is_some_and(|(_, &(before_end, _))| before_end > start);
+                let overlaps_after = accepted
+                    .range(start..)
+                    .next()
+                    .is_some_and(|(&after_start, _)| after_start < end);
+                if !overlaps_before && !overlaps_after {
+                    accepted.insert(start, (end, pattern));
+                }
+            }
+            let mut masked = String::with_capacity(current.len());
+            let mut cursor = 0;
+            for (start, (end, pattern)) in accepted {
+                masked.push_str(&current[cursor..start]);
+                masked.push_str(&mask(&self.values[pattern]));
+                cursor = end;
+            }
+            masked.push_str(&current[cursor..]);
+            current = masked;
+            if !self.star_bearing {
+                return current;
+            }
+        }
+        if automaton.find(&current).is_some() {
+            return "****".to_string();
+        }
+        current
+    }
+}
+
 /// Mask exact occurrences of the snapshotted known credential
 /// values. No-op outside a redacted export/copy.
 fn mask_known_credential_values(text: &str) -> String {
-    let mut owned: Option<String> = None;
-    KNOWN_CREDENTIAL_VALUES.with(|slot| {
-        for value in slot.borrow().iter() {
-            let current = owned.as_deref().unwrap_or(text);
-            if current.contains(value.as_str()) {
-                owned = Some(current.replace(value.as_str(), &mask(value)));
-            }
-        }
-    });
-    owned.unwrap_or_else(|| text.to_string())
+    KNOWN_CREDENTIAL_VALUES.with(|slot| slot.borrow().mask(text))
 }
 
 /// Mask secrets embedded inside a larger string — a note
@@ -2057,16 +2182,8 @@ fn mask_embedded_secrets(text: &str) -> String {
     };
     let text = shaped.as_str();
     // Exact known session ids next: their shape is not guaranteed.
-    let mut owned: Option<String> = None;
-    KNOWN_SESSION_IDS.with(|slot| {
-        for id in slot.borrow().iter() {
-            let current = owned.as_deref().unwrap_or(text);
-            if current.contains(id.as_str()) {
-                owned = Some(current.replace(id.as_str(), &mask(id)));
-            }
-        }
-    });
-    let text: &str = owned.as_deref().unwrap_or(text);
+    let owned = KNOWN_SESSION_IDS.with(|slot| slot.borrow().mask(text));
+    let text: &str = &owned;
     // Prefixed shapes, Bearer/Basic and the JWT/PEM/sk_live/npm
     // catalogue already ran in `mask_embedded_credential_shapes`
     // above — one catalogue, no divergent copy here. What remains
@@ -7942,6 +8059,88 @@ mod backup_tests {
             .is_err(),
             "corrupt secret document must refuse redacted export"
         );
+    }
+
+    #[test]
+    fn known_value_masking_prefers_longest_overlapping_value() {
+        // Overlapping known values: the longer one masks first
+        // even when a shorter one starts earlier, so the tail of
+        // the longer secret never rides out verbatim.
+        let _guard = KnownCredentialValuesGuard::install(vec![
+            "xxcanaryoverlap".to_string(),
+            "canaryoverlapyyyy".to_string(),
+        ]);
+        assert_eq!(
+            mask_known_credential_values("xxcanaryoverlapyyyy"),
+            "xxca****"
+        );
+    }
+
+    #[test]
+    fn known_value_masking_catches_value_formed_across_mask_boundary() {
+        // Masking the longer value forms the shorter star-bearing
+        // value across the mask boundary; it must mask too, not
+        // ride out because it was absent from the original text.
+        let _guard = KnownCredentialValuesGuard::install(vec![
+            "zzcanarylongvalue".to_string(),
+            "zz****tailcanary".to_string(),
+        ]);
+        assert_eq!(
+            mask_known_credential_values("zzcanarylongvaluetailcanary"),
+            "zz****"
+        );
+    }
+
+    #[test]
+    #[ignore = "timing fixture: run manually with --ignored --nocapture"]
+    fn known_value_masking_timing_fixture() {
+        // Bounded stand-in for the 10k-values x 10MB-text case:
+        // 2,000 known values against 1MB of text. The old
+        // per-value contains/replace loop scans values x bytes;
+        // the automaton scans bytes once.
+        let values: Vec<String> = (0..2_000)
+            .map(|i| format!("canaryvalue{i:05}secret"))
+            .collect();
+        let _guard = KnownCredentialValuesGuard::install(values);
+        let mut text = "filler text with no secrets here. ".repeat(30_000);
+        text.push_str("canaryvalue01999secret");
+        let started = std::time::Instant::now();
+        let masked = mask_known_credential_values(&text);
+        eprintln!(
+            "known-value masking: {} bytes, 2000 values, {:?}",
+            text.len(),
+            started.elapsed()
+        );
+        assert!(!masked.contains("canaryvalue01999secret"));
+    }
+
+    #[test]
+    fn exact_value_masker_flood_fails_closed_whole_string() {
+        // Crafted overlapping values against a repetitive text
+        // would yield unbounded overlapping matches; the masker
+        // fails closed to a whole-string mask instead of
+        // collecting them (or scanning values x bytes).
+        let values: Vec<String> = (6..=300).map(|n| "a".repeat(n)).collect();
+        let masker = ExactValueMasker::new(values);
+        assert_eq!(masker.mask(&"a".repeat(5_000)), "****");
+    }
+
+    #[test]
+    fn exact_value_masker_many_values_large_text() {
+        // Bounded stand-in for 10k values x 10MB: every planted
+        // value masks, surrounding text survives.
+        let values: Vec<String> = (0..5_000)
+            .map(|i| format!("canaryvalue{i:05}secret"))
+            .collect();
+        let masker = ExactValueMasker::new(values);
+        let mut text = "filler text with no secrets here. ".repeat(6_000);
+        text.push_str("canaryvalue00000secret mid canaryvalue04999secret end");
+        let masked = masker.mask(&text);
+        assert!(!masked.contains("canaryvalue00000secret"), "{masked:.200}");
+        assert!(!masked.contains("canaryvalue04999secret"));
+        assert!(masked.contains("filler text"));
+        assert!(masked.contains(" mid "));
+        assert!(masked.ends_with(" end"));
     }
 
     #[test]

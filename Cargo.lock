@@ -1179,6 +1179,7 @@ name = "omniroute-rust"
 version = "1.2.3"
 dependencies = [
  "aes-gcm",
+ "aho-corasick",
  "anyhow",
  "async-compression",
  "axum",

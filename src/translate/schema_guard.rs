@@ -257,11 +257,12 @@ fn has_root_level_schema_union(schema: &Value) -> bool {
 /// Anthropic refuses a tool whose `input_schema` root carries a composition
 /// keyword with `input_schema does not support oneOf, allOf, or anyOf at the
 /// top level` — before inference, so combo failover cannot recover. Object-
-/// compatible branches contribute their `properties` (first branch wins a name
-/// collision), the root is pinned to `type: "object"`, and only `allOf` — whose
-/// branches all apply at once — contributes `required`; `anyOf`/`oneOf`
-/// requirements are alternatives, so promoting them would reject calls the
-/// original schema accepts.
+/// compatible branches contribute their `properties`, `patternProperties`
+/// and `dependentSchemas` maps (first branch wins a name collision), the
+/// root is pinned to `type: "object"`, and only `allOf` — whose branches
+/// all apply at once — contributes `required`/`dependentRequired`;
+/// `anyOf`/`oneOf` requirements are alternatives, so promoting them would
+/// reject calls the original schema accepts.
 /// In-place form: the copying form cloned the whole schema, then its
 /// `properties` map again, then every contributed branch property, and
 /// the caller deep-compared the result against the original to learn
@@ -297,28 +298,72 @@ pub(crate) fn normalize_claude_tool_input_schema_in_place(schema: &mut Value) ->
     if !matches!(source.get("properties"), Some(Value::Object(_))) {
         source.insert("properties".into(), Value::Object(Map::new()));
     }
-    if let Some(Value::Object(properties)) = source.get_mut("properties") {
-        for (keyword, branches) in unions {
-            let Value::Array(branches) = branches else {
+    // Branch contributions are collected first (moved, not
+    // cloned) so every root map can be merged with the same
+    // root-and-earlier-branches-win rule: `properties`,
+    // `patternProperties` and `dependentSchemas` are all
+    // name-to-schema maps, and dropping the latter two silently
+    // widened the flattened schema past the branch constraints.
+    // `dependentRequired` follows `required`: only `allOf`,
+    // whose branches all apply, contributes it.
+    let mut branch_maps: Vec<(&str, String, Value)> = Vec::new();
+    let mut branch_dependent_required: Vec<(String, Vec<Value>)> = Vec::new();
+    for (keyword, branches) in unions {
+        let Value::Array(branches) = branches else {
+            continue;
+        };
+        for branch in branches {
+            let Value::Object(mut branch) = branch else {
                 continue;
             };
-            for branch in branches {
-                let Value::Object(mut branch) = branch else {
-                    continue;
-                };
-                if !claude_union_branch_can_be_object(&branch) {
-                    continue;
+            if !claude_union_branch_can_be_object(&branch) {
+                continue;
+            }
+            if keyword == "allOf" {
+                if let Some(names) = branch.get("required") {
+                    merge_claude_required(&mut required, &mut required_seen, names);
                 }
-                if keyword == "allOf" {
-                    if let Some(names) = branch.get("required") {
-                        merge_claude_required(&mut required, &mut required_seen, names);
+                if let Some(Value::Object(dependent)) = branch.remove("dependentRequired") {
+                    for (name, names) in dependent {
+                        if let Value::Array(names) = names {
+                            branch_dependent_required.push((name, names));
+                        }
                     }
                 }
-                if let Some(Value::Object(branch_properties)) = branch.remove("properties") {
-                    for (name, property_schema) in branch_properties {
-                        // Root and earlier branches win a name collision.
-                        properties.entry(name).or_insert(property_schema);
+            }
+            for map_keyword in ["properties", "patternProperties", "dependentSchemas"] {
+                if let Some(Value::Object(entries)) = branch.remove(map_keyword) {
+                    for (name, entry_schema) in entries {
+                        branch_maps.push((map_keyword, name, entry_schema));
                     }
+                }
+            }
+        }
+    }
+    for (map_keyword, name, entry_schema) in branch_maps {
+        if !matches!(source.get(map_keyword), Some(Value::Object(_))) {
+            source.insert(map_keyword.into(), Value::Object(Map::new()));
+        }
+        if let Some(Value::Object(map)) = source.get_mut(map_keyword) {
+            // Root and earlier branches win a name collision.
+            map.entry(name).or_insert(entry_schema);
+        }
+    }
+    if !branch_dependent_required.is_empty() {
+        if !matches!(source.get("dependentRequired"), Some(Value::Object(_))) {
+            source.insert("dependentRequired".into(), Value::Object(Map::new()));
+        }
+        if let Some(Value::Object(dependent)) = source.get_mut("dependentRequired") {
+            for (name, names) in branch_dependent_required {
+                let entry = dependent
+                    .entry(name)
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Value::Array(existing) = entry {
+                    let mut seen: HashSet<String> = existing
+                        .iter()
+                        .filter_map(|value| value.as_str().map(str::to_string))
+                        .collect();
+                    merge_claude_required(existing, &mut seen, &Value::Array(names));
                 }
             }
         }

@@ -1140,6 +1140,10 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
     // a name-only entry (no type) matches function/custom by name.
     // Blank names/types name nothing and never shadow a real nested
     // name or a server type (validation accepts either spelling).
+    // Entries collect into a hash set (duplicates collapse) so
+    // matching an offered tool is a few lookups, never a scan of
+    // the whole subset per tool.
+    #[derive(PartialEq, Eq, Hash)]
     enum AllowedTool {
         Function(String),
         Custom(String),
@@ -1151,7 +1155,7 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
     }
-    let allowed_tools: Option<Vec<AllowedTool>> = body
+    let allowed_tools: Option<std::collections::HashSet<AllowedTool>> = body
         .get("tool_choice")
         .filter(|tc| tc.get("type").and_then(Value::as_str) == Some("allowed_tools"))
         .map(|tc| {
@@ -1201,7 +1205,7 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
     // included. Every name spelling present must agree, mirroring
     // the Chat/free lanes: a declaration whose spellings differ is
     // ambiguous about which tool it declares.
-    fn entry_keeps(allowed: &[AllowedTool], t: &Value) -> bool {
+    fn entry_keeps(allowed: &std::collections::HashSet<AllowedTool>, t: &Value) -> bool {
         let ty = t
             .get("type")
             .and_then(Value::as_str)
@@ -1232,34 +1236,65 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
         .filter_map(Value::as_str)
         .filter(|name| !name.trim().is_empty())
         .all(|name| Some(name) == offered_name);
-        spellings_agree
-            && allowed.iter().any(|entry| match entry {
-                AllowedTool::Function(name) => {
-                    !is_server && ty != Some("custom") && offered_name == Some(name)
-                }
-                AllowedTool::Custom(name) => {
-                    !is_server && ty == Some("custom") && offered_name == Some(name)
-                }
-                AllowedTool::Named(name) => !is_server && offered_name == Some(name),
-                AllowedTool::Server { ty: want_ty, name } => {
-                    is_server
-                        && ty == Some(want_ty.as_str())
-                        && name
-                            .as_deref()
-                            .is_none_or(|name| offered_name == Some(name))
-                }
+        if !spellings_agree {
+            return false;
+        }
+        // The entries that could keep this tool, by kind: a server
+        // tool is kept by a type-only entry or one naming it; a
+        // function/custom tool by its kind entry or a name-only
+        // entry.
+        if is_server {
+            let ty = ty.unwrap_or_default().to_string();
+            allowed.contains(&AllowedTool::Server {
+                ty: ty.clone(),
+                name: None,
+            }) || offered_name.is_some_and(|name| {
+                allowed.contains(&AllowedTool::Server {
+                    ty,
+                    name: Some(name.to_string()),
+                })
             })
+        } else {
+            offered_name.is_some_and(|name| {
+                allowed.contains(&AllowedTool::Named(name.to_string()))
+                    || allowed.contains(&if ty == Some("custom") {
+                        AllowedTool::Custom(name.to_string())
+                    } else {
+                        AllowedTool::Function(name.to_string())
+                    })
+            })
+        }
     }
     // Prune declarations nested inside a kept declaration to the
     // same subset, mirroring the Chat/free lanes. A kept server
     // tool forwards verbatim (below), so without this an excluded
     // tool declared in its nested `tools[]` rode along callable.
     // A non-array nested `tools` cannot be pruned entry-wise and
-    // goes entirely; an array left empty goes too.
-    fn prune_nested_tools(tool: &mut Value, allowed: &[AllowedTool]) {
+    // goes entirely; an array left empty goes too. Cross-kind
+    // containers go per type: a function tool carrying a `custom`
+    // container also declares a custom tool the subset never
+    // allowed, and vice versa; a server tool declares neither.
+    fn prune_nested_tools(tool: &mut Value, allowed: &std::collections::HashSet<AllowedTool>) {
         let Some(object) = tool.as_object_mut() else {
             return;
         };
+        match object
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|ty| !ty.trim().is_empty())
+        {
+            Some("function") => {
+                object.remove("custom");
+            }
+            Some("custom") => {
+                object.remove("function");
+            }
+            Some(_) => {
+                object.remove("function");
+                object.remove("custom");
+            }
+            None => {}
+        }
         let drop_tools = match object.get_mut("tools") {
             Some(Value::Array(children)) => {
                 children.retain(|child| entry_keeps(allowed, child));
@@ -1296,15 +1331,16 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                 // still prune to that subset.
                 if let Some(ty) = t.get("type").and_then(Value::as_str) {
                     if ty != "function" && ty != "custom" {
-                        // Server tool, function container or not:
-                        // forward verbatim minus the container,
-                        // which would reclassify it downstream.
-                        // Under a subset, declarations nested
-                        // inside the verbatim copy still prune
-                        // to that subset.
+                        // Server tool, function/custom container
+                        // or not: forward verbatim minus the
+                        // containers, which would reclassify it
+                        // downstream. Under a subset, declarations
+                        // nested inside the verbatim copy still
+                        // prune to that subset.
                         let mut server = t.clone();
                         if let Some(object) = server.as_object_mut() {
                             object.remove("function");
+                            object.remove("custom");
                         }
                         if let Some(allowed) = &allowed_tools {
                             prune_nested_tools(&mut server, allowed);
@@ -2166,7 +2202,10 @@ mod claude_lane_fidelity_tests {
         assert_eq!(server["tools"].as_array().unwrap().len(), 1, "{out}");
         assert_eq!(server["tools"][0]["function"]["name"], "read", "{out}");
         assert!(server["tools"][0]["function"].get("tools").is_none(), "{out}");
-        assert!(server["custom"].get("tools").is_none(), "{out}");
+        // Cross-kind containers go per type: a server tool
+        // declares neither a function nor a custom tool.
+        assert!(server.get("function").is_none(), "{out}");
+        assert!(server.get("custom").is_none(), "{out}");
 
         // A nested `tools` value that is not an array cannot be
         // pruned entry-wise and goes entirely.

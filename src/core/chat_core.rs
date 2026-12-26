@@ -2071,7 +2071,11 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                     // to the full toolset on lanes with no subset
                     // spelling; an unknown mode was silently read
                     // as forced. Unoffered names still pass (Pedro:
-                    // the provider judges those).
+                    // the provider judges those). The subset caps
+                    // at 1024 like `tools`/`functions`: uncapped, a
+                    // ~87k-entry subset made every lane match each
+                    // offered tool against the whole subset per
+                    // attempt.
                     "allowed_tools" => (
                         tc.get("mode")
                             .is_none_or(|mode| matches!(mode.as_str(), Some("auto" | "required")))
@@ -2080,6 +2084,7 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                                 .and_then(Value::as_array)
                                 .is_some_and(|tools| {
                                     !tools.is_empty()
+                                        && tools.len() <= 1024
                                         && tools.iter().all(|tool| {
                                             // Any non-blank spelling names
                                             // the entry (a blank flat name
@@ -2118,7 +2123,7 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
         if !valid {
             return Err(bad(
                 "tool_choice",
-                "tool_choice must be auto|none|required, a named-tool object with a non-empty name, or allowed_tools with mode auto|required and a non-empty tools array naming each allowed tool".into(),
+                "tool_choice must be auto|none|required, a named-tool object with a non-empty name, or allowed_tools with mode auto|required and a non-empty tools array of at most 1024 entries naming each allowed tool".into(),
             ));
         }
         if needs_tools && !has_tools {
@@ -7752,7 +7757,10 @@ fn opencode_go_normalize_tools(object: &mut serde_json::Map<String, Value>) {
 /// One entry of an `allowed_tools` subset, kind included: a function
 /// entry never keeps a same-named custom/server tool, or vice versa;
 /// a name-only entry matches function/custom; a server entry matches
-/// by type plus name when given.
+/// by type plus name when given. Entries collect into a hash set
+/// (duplicates collapse) so matching an offered tool is a few
+/// lookups, never a scan of the whole subset per tool.
+#[derive(PartialEq, Eq, Hash)]
 enum AllowedTool {
     Function(String),
     Custom(String),
@@ -7764,7 +7772,10 @@ enum AllowedTool {
 /// name spelling present (flat, `function.name`, `custom.name`) must
 /// agree: a declaration whose spellings differ is ambiguous about
 /// which tool it declares, so no entry keeps it.
-fn allowed_tool_matches(tool: &Value, entries: &[AllowedTool]) -> bool {
+fn allowed_tool_matches(
+    tool: &Value,
+    entries: &std::collections::HashSet<AllowedTool>,
+) -> bool {
     let ty = tool
         .get("type")
         .and_then(Value::as_str)
@@ -7794,23 +7805,33 @@ fn allowed_tool_matches(tool: &Value, entries: &[AllowedTool]) -> bool {
     .filter_map(Value::as_str)
     .filter(|name| !name.trim().is_empty())
     .all(|name| Some(name) == offered_name);
-    spellings_agree
-        && entries.iter().any(|entry| match entry {
-            AllowedTool::Function(name) => {
-                !is_server && ty != Some("custom") && offered_name == Some(name)
-            }
-            AllowedTool::Custom(name) => {
-                !is_server && ty == Some("custom") && offered_name == Some(name)
-            }
-            AllowedTool::Named(name) => !is_server && offered_name == Some(name),
-            AllowedTool::Server { ty: want_ty, name } => {
-                is_server
-                    && ty == Some(want_ty.as_str())
-                    && name
-                        .as_deref()
-                        .is_none_or(|name| offered_name == Some(name))
-            }
+    if !spellings_agree {
+        return false;
+    }
+    // The entries that could keep this tool, by kind: a server tool
+    // is kept by a type-only entry or one naming it; a function/
+    // custom tool by its kind entry or a name-only entry.
+    if is_server {
+        let ty = ty.unwrap_or_default().to_string();
+        entries.contains(&AllowedTool::Server {
+            ty: ty.clone(),
+            name: None,
+        }) || offered_name.is_some_and(|name| {
+            entries.contains(&AllowedTool::Server {
+                ty,
+                name: Some(name.to_string()),
+            })
         })
+    } else {
+        offered_name.is_some_and(|name| {
+            entries.contains(&AllowedTool::Named(name.to_string()))
+                || entries.contains(&if ty == Some("custom") {
+                    AllowedTool::Custom(name.to_string())
+                } else {
+                    AllowedTool::Function(name.to_string())
+                })
+        })
+    }
 }
 
 /// Prune tool declarations nested inside a kept declaration —
@@ -7820,10 +7841,32 @@ fn allowed_tool_matches(tool: &Value, entries: &[AllowedTool]) -> bool {
 /// value that is not an array cannot be pruned entry-wise, so it
 /// goes entirely rather than ride along unexamined; an array left
 /// empty goes too, so no empty declaration list reaches the wire.
+/// Cross-kind containers go per type: a function tool carrying a
+/// `custom` container (name spellings agreeing or not) also
+/// declares a custom tool the subset never allowed, and vice
+/// versa; a server tool declares neither. An untyped declaration
+/// (Anthropic/legacy shape) keeps its containers, pruned below.
 fn prune_nested_tools(tool: &mut Value, keep: &dyn Fn(&Value) -> bool) {
     let Some(object) = tool.as_object_mut() else {
         return;
     };
+    match object
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|ty| !ty.trim().is_empty())
+    {
+        Some("function") => {
+            object.remove("custom");
+        }
+        Some("custom") => {
+            object.remove("function");
+        }
+        Some(_) => {
+            object.remove("function");
+            object.remove("custom");
+        }
+        None => {}
+    }
     let drop_tools = match object.get_mut("tools") {
         Some(Value::Array(children)) => {
             children.retain(|child| keep(child));
@@ -7850,7 +7893,10 @@ fn prune_nested_tools(tool: &mut Value, keep: &dyn Fn(&Value) -> bool) {
 /// are function-kind, so a custom/server child of an allowed name
 /// is a kind collision, not a match, and every name spelling
 /// present must be allowed, not just one of them.
-fn legacy_nested_tool_kept(tool: &Value, allowed_function_names: &[String]) -> bool {
+fn legacy_nested_tool_kept(
+    tool: &Value,
+    allowed_function_names: &std::collections::HashSet<String>,
+) -> bool {
     if !matches!(
         tool.get("type")
             .and_then(Value::as_str)
@@ -7871,7 +7917,7 @@ fn legacy_nested_tool_kept(tool: &Value, allowed_function_names: &[String]) -> b
     .filter(|name| !name.trim().is_empty())
     {
         named = true;
-        if !allowed_function_names.iter().any(|allowed| allowed == name) {
+        if !allowed_function_names.contains(name) {
             return false;
         }
     }
@@ -7887,7 +7933,10 @@ fn legacy_nested_tool_kept(tool: &Value, allowed_function_names: &[String]) -> b
 /// flat name alone kept an excluded function declared. Agreement
 /// is required even when both spellings are allowed — which one
 /// an upstream honours is not ours to guess.
-fn legacy_top_level_kept(function: &Value, allowed_function_names: &[String]) -> bool {
+fn legacy_top_level_kept(
+    function: &Value,
+    allowed_function_names: &std::collections::HashSet<String>,
+) -> bool {
     // A typed legacy entry is not a plain function declaration: a
     // custom/server `type` here is the same kind collision the
     // nested check already refuses.
@@ -7907,7 +7956,7 @@ fn legacy_top_level_kept(function: &Value, allowed_function_names: &[String]) ->
     else {
         return false;
     };
-    allowed_function_names.iter().any(|allowed| allowed == name)
+    allowed_function_names.contains(name)
         && [
             function.pointer("/function/name"),
             function.pointer("/custom/name"),
@@ -7944,7 +7993,7 @@ fn opencode_go_normalize_tool_choice(object: &mut serde_json::Map<String, Value>
             } else {
                 "auto"
             };
-            let names: Vec<String> = choice
+            let names: std::collections::HashSet<String> = choice
                 .get("tools")
                 .and_then(Value::as_array)
                 .map(|tools| {
@@ -8055,7 +8104,7 @@ fn opencode_go_normalize_tool_choice(object: &mut serde_json::Map<String, Value>
 /// by upstream.
 fn prune_legacy_functions(
     object: &mut serde_json::Map<String, Value>,
-    allowed_function_names: &[String],
+    allowed_function_names: &std::collections::HashSet<String>,
     fail_closed: bool,
 ) {
     if fail_closed {
@@ -8063,7 +8112,7 @@ fn prune_legacy_functions(
         object.remove("function_call");
         return;
     }
-    let mut kept_names: Vec<String> = Vec::new();
+    let mut kept_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(functions) = object.get_mut("functions").and_then(Value::as_array_mut) {
         functions.retain(|function| legacy_top_level_kept(function, allowed_function_names));
         // Declarations nested inside a kept legacy entry prune to
@@ -8096,7 +8145,7 @@ fn prune_legacy_functions(
             // `{"name":"read","function":{"name":"delete"}}` forces
             // whichever spelling the upstream honours.
             let flat = choice.get("name").and_then(Value::as_str);
-            flat.is_some_and(|name| kept_names.iter().any(|kept| kept == name))
+            flat.is_some_and(|name| kept_names.contains(name))
                 && [
                     choice.pointer("/function/name"),
                     choice.pointer("/custom/name"),
@@ -8166,7 +8215,7 @@ fn prune_allowed_tools_for_wire(body: &mut Value, wire_format: ProvFormat, free_
             .filter(|text| !text.trim().is_empty())
             .map(str::to_string)
     }
-    let entries: Vec<AllowedTool> = choice
+    let entries: std::collections::HashSet<AllowedTool> = choice
         .get("tools")
         .and_then(Value::as_array)
         .map(|tools| {
@@ -8218,7 +8267,7 @@ fn prune_allowed_tools_for_wire(body: &mut Value, wire_format: ProvFormat, free_
         .get("tools")
         .and_then(Value::as_array)
         .is_some_and(|tools| !tools.is_empty());
-    let allowed_function_names: Vec<String> = entries
+    let allowed_function_names: std::collections::HashSet<String> = entries
         .iter()
         .filter_map(|entry| match entry {
             AllowedTool::Function(name) | AllowedTool::Named(name) => Some(name.clone()),
@@ -8290,6 +8339,16 @@ fn sanitize_opencode_go_request(body: &mut Value, provider: &str, wire_format: P
     // Responses continuation fields (`include`, `input`, ...) and foreign
     // client options (`system`, `cache_control`, `route`, ...) in one place.
     object.retain(|key, _| opencode_go_top_level_fields().contains(&key.as_str()));
+    // Legacy `functions`/`function_call` and `plugins` are a
+    // parallel declaration/choice/capability surface: pruning
+    // only `tools` for an `allowed_tools` subset left a forced
+    // excluded function (and plugin capabilities no subset can
+    // allow) beside the pruned tools. The retain above already
+    // drops them; name them explicitly so loosening the field
+    // list cannot silently resurrect the surface.
+    object.remove("functions");
+    object.remove("function_call");
+    object.remove("plugins");
     // `n` > 1 is rejected by the model, and the gateway answers a single
     // choice anyway.
     if object.get("n").and_then(Value::as_u64) != Some(1) {
@@ -13838,6 +13897,76 @@ mod tests {
         );
     }
 
+    /// Cross-kind containers on a kept declaration: name spellings
+    /// agreeing is not enough — a function tool carrying a
+    /// `custom: {name: read}` container also declares a custom
+    /// `read` the subset never allowed (and vice versa; a server
+    /// tool declares neither). The container of the other kind
+    /// goes, at the top level and nested.
+    #[test]
+    fn allowed_tools_strips_cross_kind_containers() {
+        let mut body = json!({
+            "tools": [
+                {"type": "function", "function": {"name": "read"},
+                 "custom": {"name": "read"},
+                 "tools": [
+                     {"type": "function", "function": {"name": "write"},
+                      "custom": {"name": "write"}}
+                 ]},
+                {"type": "custom", "name": "grep",
+                 "custom": {"name": "grep"},
+                 "function": {"name": "grep"}},
+                {"type": "web_search", "name": "search",
+                 "function": {"name": "search"},
+                 "custom": {"name": "search"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"},
+                                      {"type": "function", "name": "write"},
+                                      {"type": "custom", "name": "grep"},
+                                      {"type": "web_search", "name": "search"}]}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 3, "{body}");
+        assert!(body["tools"][0].get("custom").is_none(), "{body}");
+        assert_eq!(body["tools"][0]["function"]["name"], "read", "{body}");
+        assert!(body["tools"][0]["tools"][0].get("custom").is_none(), "{body}");
+        assert!(body["tools"][1].get("function").is_none(), "{body}");
+        assert_eq!(body["tools"][1]["custom"]["name"], "grep", "{body}");
+        assert!(body["tools"][2].get("function").is_none(), "{body}");
+        assert!(body["tools"][2].get("custom").is_none(), "{body}");
+        assert_eq!(body["tools"][2]["name"], "search", "{body}");
+    }
+
+    /// The Go sanitizer prunes more than `tools`: legacy
+    /// `functions`/`function_call` (a forced excluded function)
+    /// and `plugins` must not survive beside an `allowed_tools`
+    /// subset — or at all on this closed-schema lane.
+    #[test]
+    fn opencode_go_sanitize_prunes_legacy_and_plugins() {
+        let mut body = json!({
+            "model": "beam-free",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "function", "function": {"name": "delete"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"}]},
+            "functions": [{"name": "delete",
+                           "parameters": {"type": "object", "properties": {}}}],
+            "function_call": {"name": "delete"},
+            "plugins": [{"id": "web"}]
+        });
+        sanitize_opencode_go_request(&mut body, "opencode-go", ProvFormat::OpenAI);
+        assert_eq!(body["tool_choice"], "required", "{body}");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{body}");
+        assert!(body.get("functions").is_none(), "{body}");
+        assert!(body.get("function_call").is_none(), "{body}");
+        assert!(body.get("plugins").is_none(), "{body}");
+        assert!(!body.to_string().contains("delete"), "{body}");
+    }
+
     /// Subset-entry name spellings: a server entry named only via
     /// `function.name`/`custom.name` names that one server tool, not
     /// every tool of its type; an entry whose spellings disagree
@@ -18950,6 +19079,50 @@ mod reasoning_only_output {
             let e = validate_chat_request(Format::OpenAI, &body_with(tc.clone())).unwrap_err();
             assert_eq!(e.param.as_deref(), Some("tool_choice"), "{tc}");
         }
+    }
+
+    /// The subset was the one uncapped tool list: `tools` and
+    /// `functions` cap at 1024, but an `allowed_tools` subset of
+    /// ~87k entries validated, and every lane then matched each of
+    /// up to 1024 offered tools by scanning the whole subset
+    /// (~89M comparisons per attempt, repeated per lane/attempt).
+    /// The subset caps at the same 1024, and matching is hashed,
+    /// so even a validation-bypassing oversized subset prunes in
+    /// linear time and duplicate entries change nothing.
+    #[test]
+    fn allowed_tools_subset_is_capped_and_matched_by_hash() {
+        let subset = |n: usize| {
+            Value::Array(
+                (0..n)
+                    .map(|i| json!({"type": "function", "name": format!("s{i}")}))
+                    .collect(),
+            )
+        };
+        let body_with = |tools: Value| json!({"model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": tools}});
+        assert!(validate_chat_request(Format::OpenAI, &body_with(subset(1024))).is_ok());
+        let e = validate_chat_request(Format::OpenAI, &body_with(subset(1025))).unwrap_err();
+        assert_eq!(e.param.as_deref(), Some("tool_choice"));
+        // Prune stays correct and linear even if an oversized,
+        // duplicate-heavy subset reaches it without validation:
+        // only the last offered tool is named, at the subset's end.
+        let mut entries: Vec<Value> = (0..87_000)
+            .map(|i| json!({"type": "function", "name": format!("s{}", i % 1000)}))
+            .collect();
+        entries.push(json!({"type": "function", "name": "t1023"}));
+        let mut body = json!({"model": "m",
+            "tools": (0..1024).map(|i| json!({"type": "function",
+                "function": {"name": format!("t{i}")}})).collect::<Vec<_>>(),
+            "tool_choice": {"type": "allowed_tools", "mode": "auto",
+                            "tools": entries}});
+        let started = std::time::Instant::now();
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        eprintln!("oversized subset prune: {:?}", started.elapsed());
+        let kept = body["tools"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["function"]["name"], "t1023");
     }
 
     /// Read-but-shape-unchecked subfields of `tool_choice` and

@@ -1826,49 +1826,93 @@ pub fn scrub_credentials(text: &str) -> String {
     // Scheme words: the assignment grammar refuses `Bearer`/`Basic`
     // as a value, and the token scan below only catches >=40-char
     // digit-bearing tokens, so the credential behind the scheme
-    // word leaked. Track the previous token: Bearer always takes
-    // the next token; Basic takes it under an Authorization
-    // header or when it is not plain prose (digit, `+/=`, or
-    // mixed case — base64("user:pass") qualifies, "understanding"
-    // does not).
-    let mut prev = String::new();
-    let mut prev2 = String::new();
-    assigned
-        .split_whitespace()
-        .map(|token| {
-            let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'));
-            let lower = trimmed.to_ascii_lowercase();
-            let known_prefix = [
-                "sk-", "sk_", "gsk_", "xai-", "aiza", "ghp_", "github_pat_",
-                "bearer", "api_key=", "apikey=", "key=", "token=", "secret=",
-            ]
+    // word leaked. A scheme is credential context on its own —
+    // no length floor and no value-shape requirement (short and
+    // lowercase `Basic abcdefgh` are live credential shapes);
+    // the only guard is English prose after the scheme word
+    // (`basic understanding`, `Bearer required`), the same
+    // follower stoplist the redaction family uses. The scheme
+    // is read from normalized segments, not exact previous-token
+    // equality: `Authorization:Bearer`, `"authorization":"basic"`,
+    // `Bearer:` and quoted schemes all arm the next token, a
+    // separator token (`Bearer - …`) does not disarm it, and a
+    // value attached in the same token (`Basic:abcdefgh`) is
+    // scrubbed with it.
+    fn prose_follower(segment: &str) -> bool {
+        matches!(
+            segment,
+            "authentication" | "authorization" | "authentification"
+                | "understanding" | "required" | "expired" | "invalid"
+                | "missing" | "rotation" | "rotated" | "refresh" | "count"
+                | "counts" | "limit" | "window" | "length" | "value"
+                | "values" | "based" | "scheme" | "header" | "headers"
+                | "field" | "type" | "format" | "method" | "enabled"
+                | "disabled" | "support" | "supported" | "usage"
+                | "management" | "generation" | "validation"
+                | "verification" | "exchange" | "endpoint" | "provider"
+                | "service" | "auth" | "signature" | "signing"
+                | "hash" | "flow" | "login" | "callback" | "grant"
+                | "scope" | "client" | "server" | "integration" | "setup"
+                | "configuration" | "settings" | "documentation"
+                | "example" | "examples" | "address" | "mismatch"
+                | "failure" | "error" | "check" | "algorithm" | "process"
+                | "protocol" | "oauth" | "oauth2" | "bearer" | "basic"
+        )
+    }
+    let mut pending_scheme = false;
+    let mut out_tokens: Vec<String> = Vec::new();
+    for token in assigned.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+        });
+        let lower = trimmed.to_ascii_lowercase();
+        let segments: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if pending_scheme && segments.is_empty() {
+            out_tokens.push(token.to_string());
+            continue;
+        }
+        if pending_scheme && segments.iter().any(|segment| !prose_follower(segment)) {
+            pending_scheme = false;
+            out_tokens.push("[redacted]".to_string());
+            continue;
+        }
+        let scheme_at = segments
             .iter()
-            .any(|p| lower.starts_with(p) || lower.contains(&format!("={}", p.trim_end_matches('='))));
-            let long_token = trimmed.len() >= 40
-                && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                && trimmed.chars().any(|c| c.is_ascii_digit())
-                && trimmed.chars().any(|c| c.is_ascii_alphabetic());
-            let scheme_value = trimmed.len() >= 4
-                && (prev == "bearer"
-                    || (prev == "basic"
-                        && (prev2.contains("authorization")
-                            || trimmed.chars().any(|c| {
-                                c.is_ascii_digit() || matches!(c, '+' | '/' | '=')
-                            })
-                            || (trimmed.chars().any(|c| c.is_ascii_lowercase())
-                                && trimmed
-                                    .chars()
-                                    .any(|c| c.is_ascii_uppercase())))));
-            let out = if known_prefix || long_token || scheme_value {
-                "[redacted]".to_string()
-            } else {
-                token.to_string()
-            };
-            prev2 = std::mem::replace(&mut prev, lower);
-            out
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            .position(|segment| matches!(*segment, "bearer" | "basic"));
+        if let Some(at) = scheme_at {
+            if segments[at + 1..]
+                .iter()
+                .any(|segment| !prose_follower(segment))
+            {
+                pending_scheme = false;
+                out_tokens.push("[redacted]".to_string());
+                continue;
+            }
+        }
+        pending_scheme = matches!(segments.last(), Some(&"bearer" | &"basic"));
+        let known_prefix = [
+            "sk-", "sk_", "gsk_", "xai-", "aiza", "ghp_", "github_pat_",
+            "bearer", "api_key=", "apikey=", "key=", "token=", "secret=",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.contains(&format!("={}", p.trim_end_matches('='))));
+        let long_token = trimmed.len() >= 40
+            && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && trimmed.chars().any(|c| c.is_ascii_digit())
+            && trimmed.chars().any(|c| c.is_ascii_alphabetic());
+        out_tokens.push(if known_prefix || long_token {
+            "[redacted]".to_string()
+        } else {
+            token.to_string()
+        });
+    }
+    out_tokens.join(" ")
 }
 
 /// Recursively scrub structured error detail: secret-shaped keys drop,
@@ -2413,9 +2457,9 @@ mod tests {
         // `openai-compatible-acme` is dynamic: the registry only knows the ids
         // that `static_registry()` lists, so a plain `openai-compatible-*` name
         // is not registered until someone adds one the way admin does.
-        let mut reg = crate::registry::Registry::new(crate::registry::static_registry());
+        let reg = crate::registry::Registry::new(crate::registry::static_registry());
         reg.register_dynamic(
-            "openai-compatible-acme".into(),
+            "openai-compatible-acme",
             Some("https://acme.test/v1".into()),
             None,
             None,
@@ -2471,6 +2515,34 @@ mod tests {
             assert!(!scrubbed.contains(leaked), "{text} -> {scrubbed}");
         }
         assert!(scrub_credentials("a basic understanding").contains("understanding"));
+        // Scheme normalization: the previous token had to be
+        // exactly `bearer`/`basic` and the value at least 4 chars,
+        // so attached, quoted, colon-joined, short and
+        // lowercase-basic credentials leaked verbatim.
+        for (text, leaked) in [
+            ("Authorization:Bearer canary9f8e rejected", "canary9f8e"),
+            ("authorization:bearer canary9f8e rejected", "canary9f8e"),
+            ("\"Authorization\":\"Bearer canary9f8e\" rejected", "canary9f8e"),
+            ("Bearer: canary9f8e rejected", "canary9f8e"),
+            ("'Bearer' canary9f8e rejected", "canary9f8e"),
+            ("Bearer \"canary9f8e\" rejected", "canary9f8e"),
+            ("Bearer x9z rejected", "x9z"),
+            ("Basic x9z rejected", "x9z"),
+            ("Basic abcdefgh rejected", "abcdefgh"),
+            ("basic abcdefgh rejected", "abcdefgh"),
+            ("Authorization:Basic abcdefgh rejected", "abcdefgh"),
+            ("Basic: abcdefgh rejected", "abcdefgh"),
+            ("Authorization:Bearer:canary9f8e rejected", "canary9f8e"),
+            ("Basic:abcdefgh rejected", "abcdefgh"),
+            ("Bearer - canary9f8e rejected", "canary9f8e"),
+        ] {
+            let scrubbed = scrub_credentials(text);
+            assert!(!scrubbed.contains(leaked), "{text} -> {scrubbed}");
+        }
+        // English prose after a scheme word is not a credential.
+        assert!(scrub_credentials("basic authentication is enabled")
+            .contains("authentication"));
+        assert!(scrub_credentials("Bearer required for this route").contains("required"));
         // Structured details: credential-shaped keys drop by the
         // shared predicate, non-secret identifiers survive.
         let details = scrub_error_details(

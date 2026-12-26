@@ -127,14 +127,12 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
     // tool_config is removed after reading; only toolConfig is
     // forwarded.
     let mut fcc_variants: Vec<Value> = Vec::new();
-    let mut config_slots = 0usize;
     let mut malformed_config = false;
     for top_key in ["toolConfig", "tool_config"] {
         let Some(tool_config) = request.get(top_key).filter(|v| !v.is_null()) else {
             continue;
         };
         let Some(tool_config) = tool_config.as_object() else {
-            config_slots += 1;
             malformed_config = true;
             continue;
         };
@@ -142,7 +140,6 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
             let Some(fcc) = tool_config.get(inner_key).filter(|v| !v.is_null()) else {
                 continue;
             };
-            config_slots += 1;
             if fcc.is_object() {
                 fcc_variants.push(fcc.clone());
             } else {
@@ -172,6 +169,21 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
         .cloned()
         .flatten()
         .and_then(|mode| mode.as_str().map(str::to_string));
+    // A present mode that is not a known mode string is a
+    // restriction this lane cannot read (`mode: 123`,
+    // `mode: ["NONE"]`, blank/padded/unknown spellings):
+    // overwriting it with VALIDATED laundered it into
+    // unrestricted tool use, so it is malformed like a
+    // non-object config.
+    if mode_obs.iter().flatten().any(|mode| {
+        !mode.as_str().is_some_and(|mode| {
+            ["MODE_UNSPECIFIED", "AUTO", "ANY", "NONE", "VALIDATED"]
+                .iter()
+                .any(|known| mode.eq_ignore_ascii_case(known))
+        })
+    }) {
+        malformed_config = true;
+    }
     // Every name-list spelling occurrence, plus an absent
     // observation for a variant carrying no list while other
     // spellings are present: restricted vs unrestricted is a
@@ -234,12 +246,13 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
             })
             .unwrap_or_default()
     });
-    // Disagreeing spellings, a malformed config beside another
-    // spelling, or a present-but-unusable restriction (empty
-    // name list) all fail closed.
+    // Disagreeing spellings, any malformed config (a single
+    // `{toolConfig: "NONE"}` included — requiring a second slot
+    // laundered it into VALIDATED), or a present-but-unusable
+    // restriction (empty name list) all fail closed.
     let fail_closed = !modes_agree
         || !allowed_agree
-        || (malformed_config && config_slots > 1)
+        || malformed_config
         || matches!(&allowed_names, Some(names) if names.is_empty());
     let allowed_names = allowed_names.unwrap_or_default();
     // One budget across every declaration plus responseSchema: this
@@ -814,6 +827,34 @@ mod antigravity_tool_config_tests {
             request["toolConfig"]["functionCallingConfig"]["mode"],
             "NONE"
         );
+    }
+
+    /// A single malformed config slot fails closed too: requiring
+    /// a second slot let `{toolConfig: "NONE"}` launder into
+    /// unrestricted VALIDATED with every declaration callable.
+    #[test]
+    fn single_malformed_config_fails_closed() {
+        for extra in [
+            json!({"toolConfig": "NONE"}),
+            json!({"toolConfig": 123}),
+            json!({"toolConfig": ["NONE"]}),
+            json!({"toolConfig": true}),
+            json!({"tool_config": "NONE"}),
+            json!({"toolConfig": {"functionCallingConfig": "NONE"}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": 123}}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": ["NONE"]}}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": ""}}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": " NONE "}}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": "DISABLED"}}}),
+        ] {
+            let request = shaped_with(extra.clone());
+            assert!(request.get("tools").is_none(), "{extra} -> {request}");
+            assert!(request.get("tool_config").is_none(), "{extra} -> {request}");
+            assert_eq!(
+                request["toolConfig"]["functionCallingConfig"]["mode"], "NONE",
+                "{extra} -> {request}"
+            );
+        }
     }
 
     /// Dual declaration keys both prune, and a sibling built-in

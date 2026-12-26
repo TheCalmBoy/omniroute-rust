@@ -1569,6 +1569,10 @@ fn merge_prompt(prompt: &str, existing: Option<&serde_json::Value>) -> String {
 /// One entry of an `allowed_tools` subset, kind included: a custom or
 /// server entry named `read` is not the official function tool, and a
 /// function entry must not keep a same-named custom/server tool.
+/// Entries collect into a hash set (duplicates collapse) so
+/// matching an offered tool is a few lookups, never a scan of the
+/// whole subset per tool.
+#[derive(PartialEq, Eq, Hash)]
 enum AllowedToolEntry {
     Function(String),
     Custom(String),
@@ -1580,7 +1584,7 @@ enum AllowedToolEntry {
 /// not an `allowed_tools` restriction. Blank names/types name nothing.
 fn allowed_tools_subset(
     object: &serde_json::Map<String, serde_json::Value>,
-) -> Option<Vec<AllowedToolEntry>> {
+) -> Option<std::collections::HashSet<AllowedToolEntry>> {
     fn nonblank(value: Option<&serde_json::Value>) -> Option<String> {
         value
             .and_then(|value| value.as_str())
@@ -1640,7 +1644,10 @@ fn allowed_tools_subset(
 /// name spelling present (flat, `function.name`, `custom.name`) must
 /// agree: a declaration whose spellings differ is ambiguous about
 /// which tool it declares, so no entry keeps it.
-fn allowed_tool_entry_matches(tool: &serde_json::Value, entries: &[AllowedToolEntry]) -> bool {
+fn allowed_tool_entry_matches(
+    tool: &serde_json::Value,
+    entries: &std::collections::HashSet<AllowedToolEntry>,
+) -> bool {
     let ty = tool
         .get("type")
         .and_then(|ty| ty.as_str())
@@ -1670,23 +1677,33 @@ fn allowed_tool_entry_matches(tool: &serde_json::Value, entries: &[AllowedToolEn
     .filter_map(|name| name.as_str())
     .filter(|name| !name.trim().is_empty())
     .all(|name| Some(name) == offered_name);
-    spellings_agree
-        && entries.iter().any(|entry| match entry {
-            AllowedToolEntry::Function(name) => {
-                !is_server && ty != Some("custom") && offered_name == Some(name)
-            }
-            AllowedToolEntry::Custom(name) => {
-                !is_server && ty == Some("custom") && offered_name == Some(name)
-            }
-            AllowedToolEntry::Named(name) => !is_server && offered_name == Some(name),
-            AllowedToolEntry::Server { ty: want_ty, name } => {
-                is_server
-                    && ty == Some(want_ty.as_str())
-                    && name
-                        .as_deref()
-                        .is_none_or(|name| offered_name == Some(name))
-            }
+    if !spellings_agree {
+        return false;
+    }
+    // The entries that could keep this tool, by kind: a server tool
+    // is kept by a type-only entry or one naming it; a function/
+    // custom tool by its kind entry or a name-only entry.
+    if is_server {
+        let ty = ty.unwrap_or_default().to_string();
+        entries.contains(&AllowedToolEntry::Server {
+            ty: ty.clone(),
+            name: None,
+        }) || offered_name.is_some_and(|name| {
+            entries.contains(&AllowedToolEntry::Server {
+                ty,
+                name: Some(name.to_string()),
+            })
         })
+    } else {
+        offered_name.is_some_and(|name| {
+            entries.contains(&AllowedToolEntry::Named(name.to_string()))
+                || entries.contains(&if ty == Some("custom") {
+                    AllowedToolEntry::Custom(name.to_string())
+                } else {
+                    AllowedToolEntry::Function(name.to_string())
+                })
+        })
+    }
 }
 
 /// Prune tool declarations nested inside a kept declaration —
@@ -1696,10 +1713,31 @@ fn allowed_tool_entry_matches(tool: &serde_json::Value, entries: &[AllowedToolEn
 /// value that is not an array cannot be pruned entry-wise, so it
 /// goes entirely rather than ride along unexamined; an array left
 /// empty goes too, so no empty declaration list reaches the wire.
+/// Cross-kind containers go per type, mirroring the generic Chat
+/// lane: a function tool carrying a `custom` container also
+/// declares a custom tool the subset never allowed, and vice
+/// versa; a server tool declares neither.
 fn prune_nested_tools(tool: &mut serde_json::Value, keep: &dyn Fn(&serde_json::Value) -> bool) {
     let Some(object) = tool.as_object_mut() else {
         return;
     };
+    match object
+        .get("type")
+        .and_then(|ty| ty.as_str())
+        .filter(|ty| !ty.trim().is_empty())
+    {
+        Some("function") => {
+            object.remove("custom");
+        }
+        Some("custom") => {
+            object.remove("function");
+        }
+        Some(_) => {
+            object.remove("function");
+            object.remove("custom");
+        }
+        None => {}
+    }
     let drop_tools = match object.get_mut("tools") {
         Some(serde_json::Value::Array(children)) => {
             children.retain(|child| keep(child));
@@ -1726,7 +1764,10 @@ fn prune_nested_tools(tool: &mut serde_json::Value, keep: &dyn Fn(&serde_json::V
 /// are function-kind, so a custom/server child of an allowed name
 /// is a kind collision, not a match, and every name spelling
 /// present must be allowed, not just one of them.
-fn legacy_nested_tool_kept(tool: &serde_json::Value, allowed_function_names: &[String]) -> bool {
+fn legacy_nested_tool_kept(
+    tool: &serde_json::Value,
+    allowed_function_names: &std::collections::HashSet<String>,
+) -> bool {
     if !matches!(
         tool.get("type")
             .and_then(|ty| ty.as_str())
@@ -1747,7 +1788,7 @@ fn legacy_nested_tool_kept(tool: &serde_json::Value, allowed_function_names: &[S
     .filter(|name| !name.trim().is_empty())
     {
         named = true;
-        if !allowed_function_names.iter().any(|allowed| allowed == name) {
+        if !allowed_function_names.contains(name) {
             return false;
         }
     }
@@ -1766,7 +1807,7 @@ fn legacy_nested_tool_kept(tool: &serde_json::Value, allowed_function_names: &[S
 /// upstream honours is not ours to guess.
 fn legacy_top_level_kept(
     function: &serde_json::Value,
-    allowed_function_names: &[String],
+    allowed_function_names: &std::collections::HashSet<String>,
 ) -> bool {
     if !matches!(
         function
@@ -1784,7 +1825,7 @@ fn legacy_top_level_kept(
     else {
         return false;
     };
-    allowed_function_names.iter().any(|allowed| allowed == name)
+    allowed_function_names.contains(name)
         && [
             function.pointer("/function/name"),
             function.pointer("/custom/name"),
@@ -1796,13 +1837,9 @@ fn legacy_top_level_kept(
         .all(|spelling| spelling == name)
 }
 
-fn subset_names_read(entries: &[AllowedToolEntry]) -> bool {
-    entries.iter().any(|entry| match entry {
-        AllowedToolEntry::Function(name) | AllowedToolEntry::Named(name) => {
-            name == READ_TOOL_NAME
-        }
-        _ => false,
-    })
+fn subset_names_read(entries: &std::collections::HashSet<AllowedToolEntry>) -> bool {
+    entries.contains(&AllowedToolEntry::Function(READ_TOOL_NAME.to_string()))
+        || entries.contains(&AllowedToolEntry::Named(READ_TOOL_NAME.to_string()))
 }
 
 /// Whether a request body's `allowed_tools` subset excludes the official
@@ -1836,7 +1873,7 @@ fn choice_is_none(object: &serde_json::Map<String, serde_json::Value>) -> bool {
 /// entirely, so no legacy declaration stays callable under `none`.
 fn prune_legacy_functions(
     object: &mut serde_json::Map<String, serde_json::Value>,
-    allowed_function_names: &[String],
+    allowed_function_names: &std::collections::HashSet<String>,
     fail_closed: bool,
 ) {
     if fail_closed {
@@ -1844,7 +1881,7 @@ fn prune_legacy_functions(
         object.remove("function_call");
         return;
     }
-    let mut kept_names: Vec<String> = Vec::new();
+    let mut kept_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(functions) = object
         .get_mut("functions")
         .and_then(|functions| functions.as_array_mut())
@@ -1879,7 +1916,7 @@ fn prune_legacy_functions(
         }
         Some(serde_json::Value::Object(_)) => object.get("function_call").is_some_and(|choice| {
             let flat = choice.get("name").and_then(|name| name.as_str());
-            flat.is_some_and(|name| kept_names.iter().any(|kept| kept == name))
+            flat.is_some_and(|name| kept_names.contains(name))
                 && [
                     choice.pointer("/function/name"),
                     choice.pointer("/custom/name"),
@@ -1947,7 +1984,7 @@ fn inject_official_read_tool(
             for tool in kept.iter_mut() {
                 prune_nested_tools(tool, &|child| allowed_tool_entry_matches(child, entries));
             }
-            let allowed_function_names: Vec<String> = entries
+            let allowed_function_names: std::collections::HashSet<String> = entries
                 .iter()
                 .filter_map(|entry| match entry {
                     AllowedToolEntry::Function(name) | AllowedToolEntry::Named(name) => {
@@ -3842,6 +3879,49 @@ mod tests {
         let shaped = chat.clone();
         apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
         assert_eq!(chat, shaped);
+    }
+
+    /// Cross-kind containers on a kept declaration go per type,
+    /// mirroring the generic Chat lane: a function tool carrying
+    /// `custom: {name: read}` also declares a custom `read` the
+    /// subset never allowed, and vice versa.
+    #[test]
+    fn agent_shape_strips_cross_kind_containers() {
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function",
+                 "function": {"name": "read",
+                              "parameters": {"type": "object", "properties": {}}},
+                 "custom": {"name": "read"}},
+                {"type": "custom", "name": "grep",
+                 "custom": {"name": "grep"},
+                 "function": {"name": "grep"}},
+                {"type": "web_search", "name": "search",
+                 "function": {"name": "search"},
+                 "custom": {"name": "search"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "read"},
+                          {"type": "custom", "name": "grep"},
+                          {"type": "web_search", "name": "search"}]}
+        });
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        let tools = chat["tools"].as_array().unwrap();
+        let by_name = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| {
+                    tool.get("name").and_then(|n| n.as_str()) == Some(name)
+                        || tool.pointer("/function/name").and_then(|n| n.as_str())
+                            == Some(name)
+                })
+                .unwrap_or_else(|| panic!("{name} missing: {chat}"))
+        };
+        assert!(by_name("read").get("custom").is_none(), "{chat}");
+        assert!(by_name("grep").get("function").is_none(), "{chat}");
+        assert!(by_name("search").get("function").is_none(), "{chat}");
+        assert!(by_name("search").get("custom").is_none(), "{chat}");
     }
 
     /// Server-typed hybrid / nested-named server entry /

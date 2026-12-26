@@ -3512,45 +3512,64 @@ fn run_sqlite_writer(
             *conn = open_connection(&path).ok();
         }
         let result = conn.as_ref().map(|c| {
-            let tx = c.unchecked_transaction()?;
-            let mut inserted = 0u64;
-            {
-                let mut stmt = tx.prepare(INSERT_HISTORY)?;
-                for record in batch.iter() {
-                    inserted += stmt.execute(rusqlite::params![
-                        record.v as i64,
-                        i64_of(record.seq as u128),
-                        i64_of(record.boot),
-                        i64_of(record.ts_ms),
-                        record.model,
-                        record.combo,
-                        record.combo_known as i64,
-                        record.routed_model,
-                        record.provider,
-                        record.account,
-                        record.requester,
-                        record.endpoint,
-                        record.reasoning_effort,
-                        record.client_ip,
-                        record.status as i64,
-                        i64_of(record.latency_ms as u128),
-                        record.tokens_saved,
-                        record.compressed as i64,
-                        i64_of(record.prompt_tokens as u128),
-                        i64_of(record.completion_tokens as u128),
-                        i64_of(record.cache_read_tokens as u128),
-                        i64_of(record.cache_write_tokens as u128),
-                        i64_of(record.reasoning_tokens as u128),
-                        record.neurons,
-                        record.stream as i64,
-                        record.selection_reason,
-                        record.source_key,
-                        record.request_id,
-                        record.is_fallback.map(|v| v as i64),
-                    ])? as u64;
+            // IMMEDIATE for the same reason as the import path: a
+            // deferred transaction whose snapshot another connection
+            // (audit inserts ride the store connection) commits past
+            // cannot upgrade to a write — SQLITE_BUSY_SNAPSHOT drops
+            // the whole batch and busy_timeout never retries it.
+            // Taking the reserved lock up front lets busy_timeout
+            // arbitrate instead.
+            c.execute_batch("BEGIN IMMEDIATE")?;
+            let inserted = (|| -> rusqlite::Result<u64> {
+                let mut inserted = 0u64;
+                {
+                    let mut stmt = c.prepare(INSERT_HISTORY)?;
+                    for record in batch.iter() {
+                        inserted += stmt.execute(rusqlite::params![
+                            record.v as i64,
+                            i64_of(record.seq as u128),
+                            i64_of(record.boot),
+                            i64_of(record.ts_ms),
+                            record.model,
+                            record.combo,
+                            record.combo_known as i64,
+                            record.routed_model,
+                            record.provider,
+                            record.account,
+                            record.requester,
+                            record.endpoint,
+                            record.reasoning_effort,
+                            record.client_ip,
+                            record.status as i64,
+                            i64_of(record.latency_ms as u128),
+                            record.tokens_saved,
+                            record.compressed as i64,
+                            i64_of(record.prompt_tokens as u128),
+                            i64_of(record.completion_tokens as u128),
+                            i64_of(record.cache_read_tokens as u128),
+                            i64_of(record.cache_write_tokens as u128),
+                            i64_of(record.reasoning_tokens as u128),
+                            record.neurons,
+                            record.stream as i64,
+                            record.selection_reason,
+                            record.source_key,
+                            record.request_id,
+                            record.is_fallback.map(|v| v as i64),
+                        ])? as u64;
+                    }
                 }
-            }
-            tx.commit()?;
+                Ok(inserted)
+            })();
+            let inserted = match inserted {
+                Ok(n) => {
+                    c.execute_batch("COMMIT")?;
+                    n
+                }
+                Err(e) => {
+                    let _ = c.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            };
             // Size cap checked per commit batch (<=64 rows), not
             // only at the daily retention pass: a runaway day must
             // not write gigabytes before the cap notices. The check
@@ -3820,7 +3839,7 @@ pub fn import_history_rows_progress(
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(usize, usize, usize), String> {
     let path = data_dir.join(DB_FILE);
-    let conn = open_connection(&path)
+    let mut conn = open_connection(&path)
         .map_err(|e| format!("history.db could not be opened for import: {e}"))?;
     ensure_schema(&conn).map_err(|e| format!("history.db schema failed: {e}"))?;
     let _ = crate::set_file_mode_600(&path);
@@ -3831,8 +3850,15 @@ pub fn import_history_rows_progress(
         "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; \
          PRAGMA mmap_size = 268435456;",
     );
+    // IMMEDIATE, not deferred: this transaction reads (existing /
+    // max id) before it writes, and a deferred read snapshot cannot
+    // upgrade to a write if the live writer committed in between —
+    // SQLite returns SQLITE_BUSY_SNAPSHOT at once and busy_timeout
+    // never retries it ("database is locked" on the insert).
+    // Taking the reserved lock up front makes busy_timeout arbitrate
+    // instead, which is what importing into a live gateway needs.
     let tx = conn
-        .unchecked_transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("history import transaction failed: {e}"))?;
     // Only defer when the batch (or a replace's delete) is big
     // enough to pay for the rebuild; small imports keep the
@@ -4744,6 +4770,54 @@ mod tests {
         assert!(writer
             .analytics_snapshot(36_500, None, Some(now - 120_000), 2)
             .is_none());
+    }
+
+    #[test]
+    fn import_into_a_live_database_survives_concurrent_commits() {
+        // Regression: the import transaction read before writing
+        // under a deferred BEGIN, so a commit from another
+        // connection in between made the insert fail at once with
+        // SQLITE_BUSY_SNAPSHOT ("database is locked"), which
+        // busy_timeout does not retry. Hammer the database with
+        // short write transactions while importing repeatedly;
+        // every import must land.
+        let dir = tempfile::tempdir().unwrap();
+        let _writer = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hammer = {
+            let path = dir.path().join(DB_FILE);
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let conn = open_connection(&path).unwrap();
+                let mut seq = 0i64;
+                while !stop.load(Ordering::Relaxed) {
+                    seq += 1;
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO history (v, seq, boot, ts_ms, model) \
+                         VALUES (1, ?1, 99, ?2, 'hammer')",
+                        rusqlite::params![seq, now_ms() as i64],
+                    );
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            })
+        };
+        let now = now_ms();
+        for round in 0..30u64 {
+            let records: Vec<HistoryRecord> = (0..4u64)
+                .map(|seq| {
+                    HistoryRecord::from_entry(
+                        &entry(now - 60_000, 200, 10, 5),
+                        round * 4 + seq,
+                        7,
+                    )
+                })
+                .collect();
+            let (inserted, _, _) = import_history_rows(dir.path(), &records, false)
+                .unwrap_or_else(|e| panic!("import round {round} failed: {e}"));
+            assert_eq!(inserted, 4, "round {round}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        hammer.join().unwrap();
     }
 
     #[test]

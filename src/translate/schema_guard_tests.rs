@@ -608,6 +608,57 @@ fn claude_flatten_in_place_preserves_root_wins_and_odd_shapes() {
     assert_eq!(plain, json!({"type": "object", "properties": {"x": {}}}));
 }
 
+/// Root flatten merges more than branch `properties`:
+/// `patternProperties` and `dependentSchemas` are name-to-schema
+/// maps like `properties` (root and earlier branches win), and
+/// `dependentRequired` follows `required` — only `allOf`, whose
+/// branches all apply, contributes it. Dropping them silently
+/// widened the flattened schema past the branch constraints.
+#[test]
+fn claude_flatten_merges_pattern_and_dependent_maps() {
+    let schema = json!({
+        "patternProperties": {"^root_": {"type": "string"}},
+        "dependentSchemas": {"a": {"required": ["root_dep"]}},
+        "dependentRequired": {"a": ["root_req"]},
+        "allOf": [
+            {"type": "object",
+             "properties": {"a": {"type": "string"}},
+             "patternProperties": {"^root_": {"type": "integer"},
+                                   "^x_": {"type": "boolean"}},
+             "dependentSchemas": {"a": {"required": ["other"]},
+                                  "b": {"required": ["c"]}},
+             "dependentRequired": {"a": ["root_req", "b"], "b": ["c"]}},
+            {"type": "object",
+             "patternProperties": {"^x_": {"type": "null"}},
+             "dependentRequired": {"a": ["d"]}}
+        ]
+    });
+    let out = normalize_claude_tool_input_schema(&schema);
+    assert!(out.get("allOf").is_none(), "{out}");
+    assert_eq!(out["patternProperties"]["^root_"], json!({"type": "string"}), "{out}");
+    assert_eq!(out["patternProperties"]["^x_"], json!({"type": "boolean"}), "{out}");
+    assert_eq!(out["dependentSchemas"]["a"], json!({"required": ["root_dep"]}), "{out}");
+    assert_eq!(out["dependentSchemas"]["b"], json!({"required": ["c"]}), "{out}");
+    assert_eq!(out["dependentRequired"]["a"], json!(["root_req", "b", "d"]), "{out}");
+    assert_eq!(out["dependentRequired"]["b"], json!(["c"]), "{out}");
+
+    // anyOf branches contribute the schema maps (like
+    // `properties`) but not `dependentRequired`: an alternative's
+    // dependency must not reject calls the other branch accepts.
+    let schema = json!({
+        "anyOf": [
+            {"type": "object",
+             "patternProperties": {"^x_": {"type": "boolean"}},
+             "dependentSchemas": {"b": {"required": ["c"]}},
+             "dependentRequired": {"b": ["c"]}}
+        ]
+    });
+    let out = normalize_claude_tool_input_schema(&schema);
+    assert_eq!(out["patternProperties"]["^x_"], json!({"type": "boolean"}), "{out}");
+    assert_eq!(out["dependentSchemas"]["b"], json!({"required": ["c"]}), "{out}");
+    assert!(out.get("dependentRequired").is_none(), "{out}");
+}
+
 /// The wire-in only rewrites Claude bodies; a body without tools is a no-op.
 #[test]
 fn claude_wire_in_is_scoped_to_tools() {

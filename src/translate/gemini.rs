@@ -97,6 +97,9 @@ pub fn openai_file_to_gemini_part(p: &Value) -> Option<Value> {
 /// when given; a name-only entry (no type) matches function/custom by
 /// name. Blank names/types name nothing and never shadow a real nested
 /// name or a server type (validation accepts either spelling).
+/// Entries match through a hash set (duplicates collapse) so an
+/// offered tool costs a few lookups, never a subset scan per tool.
+#[derive(PartialEq, Eq, Hash)]
 enum AllowedTool {
     Function(String),
     Custom(String),
@@ -193,30 +196,39 @@ fn offered_tool_name(tool: &Value) -> Option<&str> {
     spellings.all(|other| other == name).then_some(name)
 }
 
-/// Whether one subset entry keeps one offered tool. Kinds must agree,
-/// not just names.
-fn allowed_tool_keeps(entry: &AllowedTool, tool: &Value) -> bool {
+/// Whether the subset keeps one offered tool. Kinds must agree,
+/// not just names: a server tool is kept by a type-only entry or
+/// one naming it; a function/custom tool by its kind entry or a
+/// name-only entry.
+fn allowed_tool_kept(
+    entries: &std::collections::HashSet<&AllowedTool>,
+    tool: &Value,
+) -> bool {
     let ty = tool
         .get("type")
         .and_then(Value::as_str)
         .filter(|ty| !ty.trim().is_empty());
-    let is_server = offered_tool_is_server(tool);
     let offered_name = offered_tool_name(tool);
-    match entry {
-        AllowedTool::Function(name) => {
-            !is_server && ty != Some("custom") && offered_name == Some(name.as_str())
-        }
-        AllowedTool::Custom(name) => {
-            !is_server && ty == Some("custom") && offered_name == Some(name.as_str())
-        }
-        AllowedTool::Named(name) => !is_server && offered_name == Some(name.as_str()),
-        AllowedTool::Server { ty: want_ty, name } => {
-            is_server
-                && ty == Some(want_ty.as_str())
-                && name
-                    .as_deref()
-                    .is_none_or(|name| offered_name == Some(name))
-        }
+    if offered_tool_is_server(tool) {
+        let ty = ty.unwrap_or_default().to_string();
+        entries.contains(&AllowedTool::Server {
+            ty: ty.clone(),
+            name: None,
+        }) || offered_name.is_some_and(|name| {
+            entries.contains(&AllowedTool::Server {
+                ty,
+                name: Some(name.to_string()),
+            })
+        })
+    } else {
+        offered_name.is_some_and(|name| {
+            entries.contains(&AllowedTool::Named(name.to_string()))
+                || entries.contains(&if ty == Some("custom") {
+                    AllowedTool::Custom(name.to_string())
+                } else {
+                    AllowedTool::Function(name.to_string())
+                })
+        })
     }
 }
 
@@ -227,15 +239,31 @@ fn allowed_tool_keeps(entry: &AllowedTool, tool: &Value) -> bool {
 /// to is known only from the offered set.
 fn allowed_function_names(body: &Value, entries: &[AllowedTool]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    // Hashed dedupe and one offered-tools scan per server type:
+    // duplicate entries (or duplicate type-only server entries)
+    // must not multiply the work per entry.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut scanned_types: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for entry in entries {
         match entry {
             AllowedTool::Function(name)
             | AllowedTool::Custom(name)
-            | AllowedTool::Named(name) => names.push(name.clone()),
+            | AllowedTool::Named(name) => {
+                if seen.insert(name.clone()) {
+                    names.push(name.clone());
+                }
+            }
             AllowedTool::Server {
                 name: Some(name), ..
-            } => names.push(name.clone()),
+            } => {
+                if seen.insert(name.clone()) {
+                    names.push(name.clone());
+                }
+            }
             AllowedTool::Server { ty, name: None } => {
+                if !scanned_types.insert(ty.as_str()) {
+                    continue;
+                }
                 if let Some(tools) = body.get("tools").and_then(Value::as_array) {
                     for tool in tools {
                         if offered_tool_is_server(tool)
@@ -244,7 +272,7 @@ fn allowed_function_names(body: &Value, entries: &[AllowedTool]) -> Vec<String> 
                             if let Some(name) = offered_tool_name(tool)
                                 .filter(|name| !name.trim().is_empty())
                             {
-                                if !names.iter().any(|kept| kept == name) {
+                                if seen.insert(name.to_string()) {
                                     names.push(name.to_string());
                                 }
                             }
@@ -589,8 +617,12 @@ fn composition_rejects_null(fields: &serde_json::Map<String, Value>) -> bool {
 /// or `format` — keeps the base value instead of letting the overlay
 /// erase it. Only annotations (`title`/`description`/`default`/
 /// `example`) take the sibling's value. Set membership is hashed on
-/// the serialized entry, so merge work stays linear in the charged
-/// payload bytes instead of quadratic in list width.
+/// the serialized entry, and re-serializing the base list to build
+/// that set is charged to the budget on every merge: the base list
+/// was charged once when cleaned, but an `allOf` chain merges into
+/// it repeatedly, so uncharged rehashing was quadratic in branch
+/// count times list width. An unaffordable rehash exhausts the
+/// budget and keeps the base list, like other truncation here.
 fn merge_cleaned_schema(
     mut base: serde_json::Map<String, Value>,
     overlay: serde_json::Map<String, Value>,
@@ -605,8 +637,25 @@ fn merge_cleaned_schema(
     // schema admits null past that composition. Precomputed from
     // both sides as given, so the outcome does not depend on which
     // of `nullable`/`anyOf` the overlay iterates first.
-    let base_rejects_null = composition_rejects_null(&base);
-    let overlay_rejects_null = composition_rejects_null(&overlay);
+    // The null-rejection scan walks each side's `anyOf` variants
+    // (and their `enum` lists); repeated merges into the same base
+    // would rescan it uncharged, so the scan is charged by payload
+    // like the rehash below. Unaffordable counts as rejecting
+    // (narrowing) rather than admitting null past the composition.
+    // A side with no `anyOf` cannot reject this way, so it is not
+    // scanned or charged.
+    let base_rejects_null = match base.get("anyOf") {
+        Some(any_of) if charge_payload(any_of, budget) => composition_rejects_null(&base),
+        Some(_) => true,
+        None => false,
+    };
+    let overlay_rejects_null = match overlay.get("anyOf") {
+        Some(any_of) if charge_payload(any_of, budget) => {
+            composition_rejects_null(&overlay)
+        }
+        Some(_) => true,
+        None => false,
+    };
     for (key, value) in overlay {
         // A malformed sibling keyword must not erase a valid base
         // constraint: `"minimum": "x"` beside a `$ref` (or in a later
@@ -667,20 +716,31 @@ fn merge_cleaned_schema(
             }
             // Both lists apply: union, overlay-wins would drop the
             // base's required names (or its property ordering).
-            "required" | "propertyOrdering" => match (base.get_mut(&key), value) {
-                (Some(Value::Array(required)), Value::Array(extra)) => {
-                    let mut seen: std::collections::HashSet<String> =
-                        required.iter().map(entry_key).collect();
-                    for name in extra {
-                        if seen.insert(entry_key(&name)) {
-                            required.push(name);
+            "required" | "propertyOrdering" => {
+                // Charge re-serializing the base list into the
+                // seen set (see the fn doc); unaffordable keeps
+                // the base list and exhausts the budget.
+                if value.is_array()
+                    && base.get(&key).is_some_and(Value::is_array)
+                    && !charge_payload(base.get(&key).unwrap(), budget)
+                {
+                    continue;
+                }
+                match (base.get_mut(&key), value) {
+                    (Some(Value::Array(required)), Value::Array(extra)) => {
+                        let mut seen: std::collections::HashSet<String> =
+                            required.iter().map(entry_key).collect();
+                        for name in extra {
+                            if seen.insert(entry_key(&name)) {
+                                required.push(name);
+                            }
                         }
                     }
+                    (_, value) => {
+                        base.insert(key, value);
+                    }
                 }
-                (_, value) => {
-                    base.insert(key, value);
-                }
-            },
+            }
             // Conflicting scalar constraints keep the base: overlay-
             // wins erased the target's `pattern`/`type`/`format`
             // outright. `integer` is the one representable narrowing
@@ -728,24 +788,34 @@ fn merge_cleaned_schema(
                     }
                 }
             }
-            "enum" => match (base.get("enum"), value) {
-                (Some(Value::Array(allowed)), Value::Array(extra)) => {
-                    let allowed: std::collections::HashSet<String> =
-                        allowed.iter().map(entry_key).collect();
-                    let mut seen = std::collections::HashSet::new();
-                    let kept: Vec<Value> = extra
-                        .into_iter()
-                        .filter(|entry| {
-                            let key = entry_key(entry);
-                            allowed.contains(&key) && seen.insert(key)
-                        })
-                        .collect();
-                    base.insert(key, Value::Array(kept));
+            "enum" => {
+                // Charge re-serializing the base list into the
+                // allowed set, as for `required` above.
+                if value.is_array()
+                    && base.get("enum").is_some_and(Value::is_array)
+                    && !charge_payload(base.get("enum").unwrap(), budget)
+                {
+                    continue;
                 }
-                (_, value) => {
-                    base.insert(key, value);
+                match (base.get("enum"), value) {
+                    (Some(Value::Array(allowed)), Value::Array(extra)) => {
+                        let allowed: std::collections::HashSet<String> =
+                            allowed.iter().map(entry_key).collect();
+                        let mut seen = std::collections::HashSet::new();
+                        let kept: Vec<Value> = extra
+                            .into_iter()
+                            .filter(|entry| {
+                                let key = entry_key(entry);
+                                allowed.contains(&key) && seen.insert(key)
+                            })
+                            .collect();
+                        base.insert(key, Value::Array(kept));
+                    }
+                    (_, value) => {
+                        base.insert(key, value);
+                    }
                 }
-            },
+            }
             "properties" => match (base.get_mut("properties"), value) {
                 (Some(Value::Object(properties)), Value::Object(extra)) => {
                     for (name, schema) in extra {
@@ -1436,6 +1506,47 @@ mod sanitize_tool_schema_tests {
     }
 
     #[test]
+    fn merge_rehash_of_wide_lists_is_charged() {
+        // Merging re-serialized and re-hashed the whole base
+        // `required`/`propertyOrdering`/`enum` list on every merge,
+        // uncharged: one wide list (charged once) plus hundreds of
+        // tiny allOf branches rehashed it per branch (~26.8M entry
+        // serializations per schema at budget-optimal widths).
+        // The rehash is charged like other repeated work, so the
+        // budget exhausts and later branches truncate instead.
+        for key in ["required", "propertyOrdering"] {
+            let wide: Vec<Value> = (0..4096).map(|i| json!(format!("e{i}"))).collect();
+            let mut branches = vec![json!({key: wide})];
+            for _ in 0..512 {
+                branches.push(json!({key: ["e0"]}));
+            }
+            let started = std::time::Instant::now();
+            let (_out, budget) = budget_after(&json!({"allOf": branches}));
+            eprintln!("wide {key} merge: {:?}, budget left {budget}", started.elapsed());
+            assert_eq!(budget, 0, "{key} merge rehash must exhaust the budget");
+        }
+        // `enum` intersects, so the first merge shrinks the wide
+        // base to the shared entry and later rehashes are cheap:
+        // the one wide rehash is charged (budget drops), but it
+        // does not exhaust, and the result is exact.
+        let wide: Vec<Value> = (0..4096).map(|i| json!(format!("e{i}"))).collect();
+        let mut branches = vec![json!({"enum": wide})];
+        for _ in 0..512 {
+            branches.push(json!({"enum": ["e0"]}));
+        }
+        let (out, budget) = budget_after(&json!({"allOf": branches}));
+        assert_eq!(out["enum"], json!(["e0"]));
+        assert!(budget < MAX_SCHEMA_UNITS, "enum rehash must be charged, left {budget}");
+        // Legitimate small merges still union/intersect exactly.
+        let out = sanitize_tool_schema(&json!({"allOf": [
+            {"required": ["a"], "enum": ["x", "y"]},
+            {"required": ["b"], "enum": ["y", "z"]}
+        ]}));
+        assert_eq!(out["required"], json!(["a", "b"]));
+        assert_eq!(out["enum"], json!(["y"]));
+    }
+
+    #[test]
     fn fixed_key_precedence_is_input_order_independent() {
         // Known-key lookup replaces key-order iteration, so these
         // precedences no longer depend on input key order.
@@ -1983,6 +2094,8 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
         // rewrite toolConfig (Antigravity VALIDATED) or only honour
         // allowedFunctionNames under ANY.
         let allowed = allowed_tools(body);
+        let allowed_set: Option<std::collections::HashSet<&AllowedTool>> =
+            allowed.as_ref().map(|entries| entries.iter().collect());
         let mut declarations: Vec<Value> = Vec::new();
         for tool in tools {
             let f = tool.get("function").unwrap_or(tool);
@@ -1990,9 +2103,9 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
             // `custom.name`; disagreeing spellings name nothing.
             let name = offered_tool_name(tool).unwrap_or("");
             if name.is_empty()
-                || allowed.as_ref().is_some_and(|entries| {
-                    !entries.iter().any(|entry| allowed_tool_keeps(entry, tool))
-                })
+                || allowed_set
+                    .as_ref()
+                    .is_some_and(|entries| !allowed_tool_kept(entries, tool))
             {
                 continue;
             }

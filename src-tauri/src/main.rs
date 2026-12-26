@@ -363,6 +363,46 @@ fn reap_in_background(
     std::thread::spawn(move || child.wait())
 }
 
+/// The only form of a URL that may reach a log: scheme and host.
+/// Path, query, fragment, userinfo and port can carry tokens,
+/// and opaque schemes (`data:`/`blob:` downloads) carry the
+/// payload itself, so they log as the scheme alone. Anything
+/// without a recognisable scheme logs as `unknown:` rather than
+/// echoing the input.
+fn url_for_log(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return "unknown:".into();
+    };
+    let scheme_ok = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && scheme.as_bytes()[0].is_ascii_alphabetic();
+    if !scheme_ok {
+        return "unknown:".into();
+    }
+    let Some(authority) = rest.strip_prefix("//") else {
+        return format!("{scheme}:");
+    };
+    let authority = authority
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // Strip userinfo, then the port (bracketed IPv6 keeps its
+    // brackets, drops only a `:port` after them).
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = if let Some(end) = host.strip_prefix('[').and_then(|h| h.find(']')) {
+        &host[..end + 2]
+    } else {
+        host.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() {
+        format!("{scheme}:")
+    } else {
+        format!("{scheme}://{host}")
+    }
+}
+
 /// Open a URL in the system browser. Linux is the shipped platform;
 /// the macOS/Windows arms keep the code honest if those builds ever
 /// happen, they are not a productization claim.
@@ -402,7 +442,10 @@ fn open_external(url: &str) {
         Ok(child) => {
             let _ = reap_in_background(child);
         }
-        Err(e) => eprintln!("[omniroute-gui] cannot open {url} in system browser: {e}"),
+        Err(e) => eprintln!(
+            "[omniroute-gui] cannot open {} in system browser: {e}",
+            url_for_log(url)
+        ),
     }
 }
 
@@ -2067,7 +2110,10 @@ fn create_main_window(
                     || classify_url(url.scheme(), url.host_str(), url.port(), port)
                         == NavAction::InWindow;
                 if !allowed {
-                    eprintln!("[omniroute-gui] denied download from {url}");
+                    eprintln!(
+                        "[omniroute-gui] denied download from {}",
+                        url_for_log(url.as_str())
+                    );
                     return false;
                 }
                 let downloads = std::env::var_os("HOME")
@@ -2088,10 +2134,13 @@ fn create_main_window(
                         "[omniroute-gui] download finished: {}",
                         path.as_ref()
                             .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| url.to_string())
+                            .unwrap_or_else(|| url_for_log(url.as_str()))
                     );
                 } else {
-                    eprintln!("[omniroute-gui] download failed: {url}");
+                    eprintln!(
+                        "[omniroute-gui] download failed: {}",
+                        url_for_log(url.as_str())
+                    );
                 }
                 true
             }
@@ -2449,6 +2498,25 @@ mod tests {
     fn r30f_version_long_carries_build_id() {
         assert!(VERSION_LONG.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")));
         assert!(VERSION_LONG.len() > env!("CARGO_PKG_VERSION").len() + 1);
+    }
+
+    #[test]
+    fn url_log_form_is_scheme_and_host_only() {
+        // Path, query, fragment, userinfo and port can all carry
+        // tokens or payload; none of them reach the log.
+        assert_eq!(
+            url_for_log("https://user:secret@example.com:8443/path?token=abc#frag"),
+            "https://example.com"
+        );
+        assert_eq!(url_for_log("http://127.0.0.1:20129/dashboard"), "http://127.0.0.1");
+        assert_eq!(url_for_log("http://[::1]:20129/dashboard"), "http://[::1]");
+        // Opaque schemes (data:/blob: downloads carry the payload
+        // itself) log as the scheme alone.
+        assert_eq!(url_for_log("data:text/plain;base64,SGVsbG8="), "data:");
+        assert_eq!(url_for_log("blob:https://example.com/550e8400"), "blob:");
+        assert_eq!(url_for_log("mailto:someone@example.com"), "mailto:");
+        assert_eq!(url_for_log("not a url"), "unknown:");
+        assert_eq!(url_for_log(""), "unknown:");
     }
 
     #[test]
