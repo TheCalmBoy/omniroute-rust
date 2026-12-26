@@ -8,6 +8,10 @@ name: Phase 3 baselines (suspect-only)
 # unfixed findings in them. Treat artifact contents as public.
 on:
   workflow_dispatch:
+  schedule:
+    # Weekly; scheduled runs use the default branch workflow,
+    # jobs below check out catchup/main explicitly.
+    - cron: "31 2 * * 3"
   pull_request:
     paths:
       - ".github/workflows/phase3-baselines.yml"
@@ -32,6 +36,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'catchup/main' || '' }}
       - name: Init CodeQL (Rust, default suite, no autobuild)
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
@@ -62,6 +67,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'catchup/main' || '' }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -93,9 +99,10 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'catchup/main' || '' }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          toolchain: 1.100.1
       - name: Install cargo-deny pinned
         run: cargo install --locked --version 0.22.3 cargo-deny
       - name: Check licenses bans sources (advisories stay cargo-audit)

@@ -1,0 +1,78 @@
+name: Remote cargo
+
+# Dispatchable 4-core cargo button for pushed code. Note:
+# dispatch/schedule workflows are only offered once this file
+# is on the default branch; until then this is unproven.
+# Command is a choice enum dispatched via case, never
+# interpolated into run:. Filter arrives via env, is
+# allowlist-validated, and is passed as one quoted argument.
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "What to run"
+        required: true
+        type: choice
+        options: [check, test-filter, clippy, full-test]
+      filter:
+        description: "Test name filter (test-filter only)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: remote-cargo-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  remote:
+    name: Remote cargo (${{ inputs.command }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Restore-only: dispatch must not write branch caches.
+          shared-key: linux-dev
+          save-if: false
+      - name: Run requested command
+        env:
+          COMMAND: ${{ inputs.command }}
+          FILTER: ${{ inputs.filter }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$FILTER" ]]; then
+            [[ ${#FILTER} -le 128 ]] || { echo "filter too long" >&2; exit 1; }
+            [[ "$FILTER" =~ ^[A-Za-z0-9_:./-]+$ ]] || { echo "filter charset not allowed" >&2; exit 1; }
+            [[ "$FILTER" != -* ]] || { echo "filter must not start with -" >&2; exit 1; }
+          fi
+          case "$COMMAND" in
+            check) cargo check --locked --all-targets ;;
+            clippy) cargo clippy --locked --all-targets ;;
+            test-filter)
+              [[ -n "$FILTER" ]] || { echo "filter required" >&2; exit 1; }
+              cargo test --locked -- "$FILTER" ;;
+            full-test)
+              if [[ -n "$FILTER" ]]; then
+                cargo test --locked -- "$FILTER"
+              else
+                cargo test --locked
+              fi ;;
+            *) echo "unknown command" >&2; exit 1 ;;
+          esac
