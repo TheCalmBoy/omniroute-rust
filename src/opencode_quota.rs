@@ -491,6 +491,29 @@ async fn egress_get(
     if admin_triggered && !admin_target_still_allowed(state, target) {
         return Err("quota dial skipped: target no longer admin-refreshable".to_string());
     }
+    // A literal internal dial URL needs the row's allowInternal
+    // opt-in on every trigger, operator and background included —
+    // the same refusal test/sync/provider-sync return. Base-derived
+    // usage probes (StepFun, Xiaomi token-plan) build the URL from
+    // the stored base, so a stored/imported internal base reached
+    // this dial with the credential attached. Judged on the fresh
+    // row: opting out mid-fetch stops the next dial, and a deleted
+    // row is not dialled. The env-fallback target has no row; its
+    // base is operator config, gated for admin at collection.
+    if !target.connection_id.is_empty()
+        && crate::server::providers_admin::url_host_is_internal(url)
+    {
+        let opted_in = state
+            .provider_connections
+            .get(&target.connection_id)
+            .is_some_and(|row| row.allow_internal_effective());
+        if !opted_in {
+            return Err(
+                "quota dial skipped: base URL host is an internal/loopback address; set allowInternal to reach it deliberately"
+                    .to_string(),
+            );
+        }
+    }
     let (exit, headers) = state
         .exit_for_egress(
             &target.provider,
@@ -850,6 +873,19 @@ fn credential_targets_scoped(
             continue;
         };
         managed_any = true;
+        // A literal internal base without the per-connection
+        // allowInternal opt-in is not dialled for any caller,
+        // operator and background cadence included — the same
+        // refusal test/sync/provider-sync return. Only base-derived
+        // usage probes (StepFun, Xiaomi token-plan) can carry an
+        // internal base this far; fixed-host probes already failed
+        // probe_for_host above. Skip before credential dedupe so a
+        // public twin of the same key still refreshes.
+        if crate::server::providers_admin::url_host_is_internal(&base)
+            && !conn.allow_internal_effective()
+        {
+            continue;
+        }
         // Admin-triggered refresh must not dial an internal endpoint
         // or egress, nor an operator-designated free-lane credential;
         // skip before credential dedupe so a public twin of the same
@@ -1507,6 +1543,66 @@ mod tests {
         let admin_targets = credential_targets_scoped(&state, true);
         assert_eq!(admin_targets.len(), 1);
         assert_eq!(admin_targets[0].connection_id, "c-pub");
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_skips_literal_internal_base_without_opt_in() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Base-derived usage probes (StepFun, Xiaomi token-plan)
+        // build the dial URL from the stored base, so a stored
+        // literal-internal base reached the quota dial — background
+        // cadence and operator refresh included — with the
+        // credential attached and no allowInternal opt-in.
+        for (id, provider, key, base, allow_internal) in [
+            ("c-step-in", "stepfun", "key-shared", "http://127.0.0.1:9/v1", Some(false)),
+            ("c-step-pub", "stepfun", "key-shared", "https://api.stepfun.com/v1", Some(false)),
+            ("c-xiaomi-in", "xiaomi-mimo-token-plan", "key-xiaomi", "http://192.168.1.9/v1", None),
+            ("c-step-opted", "stepfun", "key-opted", "http://127.0.0.1:9/v1", Some(true)),
+        ] {
+            state
+                .provider_connections
+                .upsert(ProviderConnection {
+                    id: id.into(),
+                    provider: provider.into(),
+                    name: id.into(),
+                    api_key: Some(key.into()),
+                    base_url: Some(base.into()),
+                    allow_internal,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        // Operator/background and admin alike: internal rows without
+        // the opt-in are skipped before dedupe, so the public twin
+        // of the shared key still refreshes; the opted-in internal
+        // row stays a target.
+        // Admin additionally skips the opted-in internal row under
+        // its existing internal-dial gate.
+        for (admin_triggered, want) in [
+            (false, vec!["c-step-pub", "c-step-opted"]),
+            (true, vec!["c-step-pub"]),
+        ] {
+            let ids: Vec<String> = credential_targets_scoped(&state, admin_triggered)
+                .iter()
+                .map(|t| t.connection_id.clone())
+                .collect();
+            assert_eq!(ids, want, "admin={admin_triggered}");
+        }
+        // Per-dial re-gate: a target snapshot collected while opted
+        // in must not dial once the row opts out.
+        let mut target = credential_targets_scoped(&state, false)
+            .into_iter()
+            .find(|t| t.connection_id == "c-step-opted")
+            .unwrap();
+        target.probe = crate::usage_probe::probe_for("stepfun");
+        let mut row = state.provider_connections.get("c-step-opted").unwrap();
+        row.allow_internal = Some(false);
+        state.provider_connections.upsert(row).unwrap();
+        let err = fetch_probe(&state, &target, false).await.unwrap_err();
+        assert!(err.contains("allowInternal"), "{err}");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 (function () {
   'use strict';
   const CSS = `
-.pv2-page{padding:0 0 var(--sp-6);max-width:none;width:100%} .pv2-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
+.pv2-page{padding:0 0 var(--sp-6);max-width:none;width:100%}
 .pv2-search{flex:1 1 220px;max-width:360px;min-width:0} .pv2-popwrap{position:relative}
 .pv2-pop{position:absolute;top:calc(100% + 6px);left:0;z-index:40;width:300px;max-width:calc(100vw - 40px);padding:var(--sp-3);display:grid;gap:var(--sp-3);background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--r-2);box-shadow:0 12px 32px rgba(0,0,0,.35)}
 .pv2-legend{display:flex;flex-wrap:wrap;gap:6px;margin:var(--sp-3) 0}
@@ -90,7 +90,7 @@
 .pv2-route-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:var(--sp-3)}
 .pv2-route-card{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
 .pv2-route-card h3{margin:0;font-size:var(--fs-3)} .pv2-actual{font-size:var(--fs-2);color:var(--color-text-muted)}
-.pv2-actual b{color:var(--color-primary)} .pv2-cap-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:var(--sp-3)}
+.pv2-actual b{color:var(--color-primary)}
 .pv2-kindrow{display:flex;flex-wrap:wrap;gap:4px}
 .pv2-kind{border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:999px;padding:4px 10px;font:inherit;font-size:var(--fs-2);font-weight:600;cursor:pointer;min-height:28px}
 .pv2-kind:hover{color:var(--color-text-main);border-color:var(--color-primary)}
@@ -100,8 +100,7 @@
 .pv2-matrix label{display:flex;align-items:center;gap:6px;min-height:28px;cursor:pointer}
 .pv2-limits{display:grid;grid-template-columns:1fr 1fr;gap:var(--sp-3)}
 @media(max-width:560px){.pv2-limits{grid-template-columns:1fr}}
-.pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
-.pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
+.pv2-grow{flex:1;min-width:0}
 .pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));grid-auto-rows:1fr;gap:10px;padding:12px}
 .pv2-acct{border:1px solid var(--color-border);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:7px;height:100%;background:var(--color-surface);min-width:0;overflow:hidden;transition:border-color .15s,box-shadow .15s}
 .pv2-acct:hover{border-color:rgba(229,172,130,.45);box-shadow:0 8px 24px rgba(0,0,0,.24)}
@@ -118,12 +117,10 @@
 .pv2-acct-sub button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;min-height:24px;display:inline-flex;align-items:center} .pv2-acct-sub button:hover{color:var(--color-primary)}
 .pv2-acct .pv2-chips{flex-wrap:wrap;overflow:hidden;min-height:22px;gap:6px}
 .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
-.pv2-acct .pv2-proxybadge{flex:0 1 auto;min-width:0}
 .pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:12px;justify-content:flex-start;flex-wrap:wrap;gap:3px;min-width:0;align-items:center}
 .pv2-acct .pv2-acts .ui-btn{padding:0 6px;flex:0 0 auto;border-radius:8px;font-size:12.5px} .pv2-acct .pv2-acts .ui-iconbtn{flex:0 0 auto;width:24px;min-width:24px;height:28px;border-radius:8px}
 .pv2-acct .ui-switch{margin-left:auto;gap:5px;font-size:12.5px;color:var(--color-text-muted);white-space:nowrap}
 .pv2-acct .ui-switch input{width:38px;height:24px;flex:none} .pv2-acct .ui-switch input::after{width:13px;height:13px} .pv2-acct .ui-switch input:checked::after{transform:translateX(15px)} .pv2-acct .ui-switch input:checked{background:#249e5f;border-color:#249e5f} .pv2-acct .ui-switch input:checked::after{background:#fff}
-.pv2-acct .pv2-actspace{flex:1 1 8px}
 @media(max-width:560px){.pv2-acct .ui-switch .pv2-enlabel{display:none}.pv2-acct .pv2-acts{gap:3px}.pv2-acct .pv2-acts .ui-btn{padding:0 5px;font-size:12px}.pv2-acct .pv2-acts .ui-iconbtn{width:24px;min-width:24px}}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
 .pv2-acct.off,.pv2-row.off,.pv2-tile.off{opacity:.55;filter:grayscale(.7)}
@@ -210,8 +207,6 @@
 .pv2-modal h2{margin:0;font-size:var(--fs-5)}
 .pv2-modal .pv2-desc{-webkit-line-clamp:unset;line-clamp:unset;min-height:0}
 .pv2-modal-models{max-height:220px;overflow:auto;display:grid;gap:4px;font-size:var(--fs-2)}
-.pv2-known summary{cursor:pointer;list-style:none}
-.pv2-known summary::-webkit-details-marker{display:none}
 .pv2-tiletitle{display:block;max-width:100%;background:none;border:0;padding:0;margin:0;color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-tiletitle:hover{color:var(--color-primary)} .pv2-tiletitle:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
 .pv2-masked{-webkit-text-security:disc}
@@ -512,7 +507,7 @@
         return m === pre || m.indexOf(pre + '/') === 0 ? m : pre + '/' + m; };
       // Shared by List tiles and the Detail header — must live at App scope,
       // not inside List, or Detail throws ReferenceError and renders blank.
-      const BAD_ICONS = new Set(['proxy','dahl','server','opencode','openference','vector_polygon','unorouter']);
+      const BAD_ICONS = new Set(['proxy','dahl','server','opencode','openference','vector_polygon','unorouter','auto_fix_high','business','cloud_queue']);
       const ProvIcon = ({ p }) => (p.iconText || BAD_ICONS.has(p.icon))
         ? html`<span class="pv2-logo-text" aria-hidden="true">${p.iconText || (p.name || p.id || '?').slice(0, 2)}</span>`
         : html`<${Icon} name=${p.icon || 'dns'} />`;
@@ -1660,8 +1655,16 @@
           // Tightest upstream account-quota window, when reported.
           let tight = null;
           g.conns.forEach((c) => { const a = data.acct[c.id];
-            arr(a && a.windows).forEach((w) => { if (w && w.remainingPercent != null
-              && (!tight || num(w.remainingPercent) < num(tight.remainingPercent))) tight = w; }); });
+            arr(a && a.windows).forEach((w) => {
+              // A window whose reset instant already passed is
+              // history, not a current reading: its percent must not
+              // become the tile's tightest quota. No reset reported =
+              // unknown expiry, stays eligible — never invented.
+              const rawReset = w && (w.resetsAtMs ?? w.resetAtMs);
+              const reset = typeof rawReset === 'boolean' ? null : Number(rawReset);
+              if (reset != null && Number.isFinite(reset) && reset > 0 && reset <= Date.now()) return;
+              if (w && w.remainingPercent != null
+                && (!tight || num(w.remainingPercent) < num(tight.remainingPercent))) tight = w; }); });
           // Green is earned by a passing key test, not by configuration.
           const tone = g.st.err ? 'err' : cd > 0 || quota.severity === 'warning' ? 'warn'
             : g.st.ok && probedOk >= g.st.ok ? 'ok' : '';
@@ -4082,7 +4085,6 @@
               const donor = grp && (grp.conns.find(isSetupConn)
                 || grp.conns.find((x) => cBase(x)));
               if (donor) { body.base_url = cBase(donor);
-                if (donor.allowInternal || donor.allow_internal) body.allowInternal = true;
                 if (!models.length && cModels(donor).length) body.models = cModels(donor); }
             }
             if (meta(provider).customKind) body.custom_kind = meta(provider).customKind;

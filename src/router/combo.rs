@@ -18,6 +18,37 @@ pub const MAX_GLOBAL_ATTEMPTS: usize = 30;
 /// does not bound branching: 10 steps x 10 steps x 10 leaves is 1,000
 /// candidates built per request. Expansion stops at the cap instead.
 pub const MAX_EXPANDED_CANDIDATES: usize = 256;
+/// Hard cap on spec visits one top-level combo expansion may make, in
+/// either expander (dispatch or configured-members). The candidate/member
+/// caps bound what expansion *materialises*; they do not bound what it
+/// *examines*: a diamond of nested combos whose leaves are all pruned
+/// (schedule, local lane, cycle, depth, empty inner) yields no candidate
+/// to charge, so traversal grew with the planted graph. Every spec
+/// iteration is charged against this budget before any skip path, so one
+/// expansion's *spec traversal* is bounded by a constant independent of
+/// the graph. Costs outside that bound are once per top-level expansion
+/// rather than per node: the lazy combo-definition snapshot clones the
+/// managed store (plus config combos) on first nested lookup, and the
+/// local-lane opt-in set snapshots `providers_with_keys` on first
+/// local-lane spec, so both are proportional to store size. One
+/// request resolution shares a single context across every root it
+/// tries (named mirrors, then combos declaring a bare model), so
+/// planted diamond roots cannot multiply the budget — or the store
+/// snapshot — by root count; a caller listing many combos (models
+/// listing) still pays per combo it lists. Sized
+/// well above any legal single combo (1024 providers + 1024 targets)
+/// and the configured-member cap, so only pathological graphs reach it;
+/// exhaustion truncates honestly (dispatch: `expansion_truncated`;
+/// configured: `unprovable`, which denies).
+pub const MAX_EXPANSION_VISITS: usize = 16_384;
+/// Disabled/empty step-metadata entries scanned per visit charged.
+/// Scanning one is a flag/emptiness check, far cheaper than a spec
+/// visit, so charging them 1:1 false-truncated legal disabled-heavy
+/// aggregators (16 nested combos x 1024 mostly-disabled targets); not
+/// charging them at all left the scan an uncharged amplifier. At this
+/// rate total scan work stays within a constant factor of the visit
+/// budget while a legal disabled-heavy graph fits comfortably.
+const DISABLED_SCAN_PER_VISIT: usize = 16;
 pub const MAX_GLOBAL_ATTEMPTS_HARD: usize = 200;
 pub const MAX_FALLBACK_WAIT_MS: u64 = 5_000;
 pub const COMBO_LOOP_SAFETY_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
@@ -975,15 +1006,126 @@ struct StepGroup {
     order_locked: bool,
 }
 
-fn allowed_accounts(
-    state: &AppState,
-    candidate: &Candidate,
-) -> Vec<crate::state::AccountCredential> {
-    state
-        .accounts_for(&candidate.provider)
-        .into_iter()
-        .filter(|account| candidate.account_allowed(&account.connection_id))
-        .collect()
+/// Roster inputs for lane truth, snapshotted once per listing call.
+///
+/// Judging every candidate of every combo in combo health / studio
+/// repaid the same per-provider scans per candidate: `accounts_for`
+/// clones the provider's whole pool (credentials included),
+/// `config_credential_available` walks the whole registry through
+/// `providers_with_keys` for every account-less candidate, the free
+/// lane re-unions both Zen alias pools, and a no-lane pin reason
+/// linear-scans + clones a whole connection row. Candidates sharing
+/// a provider (the common case: many models, overlapping combos)
+/// paid all of that again for the identical roster.
+///
+/// One snapshot per call caches exactly those roster verdicts, lazily
+/// per provider/connection actually judged. Live gates — circuit,
+/// model ban/cooldown, quota, pacing, rate queue, free-lane
+/// budget/denial, subscription reading — are NOT cached: every
+/// candidate still judges them fresh, so a gate that trips mid-poll
+/// is named by the next candidate exactly as before. The only
+/// verdict a snapshot can change is one a concurrent roster/config
+/// edit lands in the middle of the same poll; that poll then answers
+/// from one consistent roster instead of mixing two, and the next
+/// poll is fresh. Dispatch/single-candidate callers keep the old
+/// behaviour: their wrappers build a throwaway snapshot per call.
+pub struct CandidateTruthSnapshot {
+    inner: std::cell::RefCell<CandidateTruthSnapshotInner>,
+}
+
+#[derive(Default)]
+struct CandidateTruthSnapshotInner {
+    accounts: std::collections::HashMap<
+        String,
+        std::rc::Rc<Vec<crate::state::AccountCredential>>,
+    >,
+    config_credential: std::collections::HashMap<String, bool>,
+    free_lane_accounts: Option<std::rc::Rc<Vec<crate::state::AccountCredential>>>,
+    connections: std::collections::HashMap<String, Option<ConnectionFacts>>,
+}
+
+/// The connection fields a no-lane reason judges, without cloning
+/// the whole connection row (synced model lists included) per pin.
+#[derive(Clone)]
+struct ConnectionFacts {
+    provider: String,
+    enabled: bool,
+    free_lane_account: bool,
+}
+
+impl CandidateTruthSnapshot {
+    pub fn new() -> Self {
+        Self {
+            inner: std::cell::RefCell::new(CandidateTruthSnapshotInner::default()),
+        }
+    }
+
+    fn accounts(
+        &self,
+        state: &AppState,
+        provider: &str,
+    ) -> std::rc::Rc<Vec<crate::state::AccountCredential>> {
+        if let Some(accounts) = self.inner.borrow().accounts.get(provider) {
+            return accounts.clone();
+        }
+        let accounts = std::rc::Rc::new(state.accounts_for(provider));
+        self.inner
+            .borrow_mut()
+            .accounts
+            .insert(provider.to_string(), accounts.clone());
+        accounts
+    }
+
+    fn config_credential_available(&self, state: &AppState, provider: &str) -> bool {
+        if let Some(available) = self.inner.borrow().config_credential.get(provider) {
+            return *available;
+        }
+        let available = state.config_credential_available(provider);
+        self.inner
+            .borrow_mut()
+            .config_credential
+            .insert(provider.to_string(), available);
+        available
+    }
+
+    fn free_lane_accounts(
+        &self,
+        state: &AppState,
+    ) -> std::rc::Rc<Vec<crate::state::AccountCredential>> {
+        if let Some(accounts) = &self.inner.borrow().free_lane_accounts {
+            return accounts.clone();
+        }
+        let accounts =
+            std::rc::Rc::new(crate::opencode_free_budget::free_lane_accounts(state));
+        self.inner.borrow_mut().free_lane_accounts = Some(accounts.clone());
+        accounts
+    }
+
+    fn connection(&self, state: &AppState, id: &str) -> Option<ConnectionFacts> {
+        if let Some(facts) = self.inner.borrow().connections.get(id) {
+            return facts.clone();
+        }
+        let facts = state
+            .provider_connections
+            .get(id)
+            .map(|connection| ConnectionFacts {
+                provider: connection.provider,
+                enabled: connection.enabled,
+                free_lane_account: connection.free_lane_account,
+            });
+        self.inner
+            .borrow_mut()
+            .connections
+            .insert(id.to_string(), facts.clone());
+        facts
+    }
+
+}
+
+impl Default for CandidateTruthSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// One dispatch lane of a candidate: a managed account the step
@@ -1036,6 +1178,14 @@ pub fn is_free_lane_candidate(candidate: &Candidate) -> bool {
 }
 
 pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<CandidateLane> {
+    candidate_lanes_in(state, candidate, &CandidateTruthSnapshot::new())
+}
+
+fn candidate_lanes_in(
+    state: &AppState,
+    candidate: &Candidate,
+    snapshot: &CandidateTruthSnapshot,
+) -> Vec<CandidateLane> {
     if !state.registry.contains(&candidate.provider) {
         return Vec::new();
     }
@@ -1053,12 +1203,13 @@ pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<Candidate
         }
         let mode = state.config.opencode_free_credential_mode;
         let now = crate::time::now_ms_u128();
-        return crate::opencode_free_budget::lane_plan_credentials(
+        return crate::opencode_free_budget::lane_plan_credentials_with_accounts(
             state,
             &candidate.provider,
             &candidate.model,
             mode,
             now,
+            &snapshot.free_lane_accounts(state),
         )
         .into_iter()
         .filter(|credential| match &credential.account {
@@ -1091,7 +1242,7 @@ pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<Candidate
         })
         .collect();
     }
-    let accounts = state.accounts_for(&candidate.provider);
+    let accounts = snapshot.accounts(state, &candidate.provider);
     let mut lanes: Vec<CandidateLane> = accounts
         .iter()
         .filter(|account| candidate.account_allowed(&account.connection_id))
@@ -1106,7 +1257,7 @@ pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<Candidate
     if candidate.account_restricted() {
         return lanes;
     }
-    if lanes.is_empty() && state.config_credential_available(&candidate.provider) {
+    if lanes.is_empty() && snapshot.config_credential_available(state, &candidate.provider) {
         lanes.push(CandidateLane {
             connection_id: None,
             account_label: None,
@@ -1120,6 +1271,14 @@ pub fn candidate_lanes(state: &AppState, candidate: &Candidate) -> Vec<Candidate
 
 /// Why a candidate has no dispatch lane at all, in operator words.
 pub fn candidate_no_lane_reason(state: &AppState, candidate: &Candidate) -> String {
+    candidate_no_lane_reason_in(state, candidate, &CandidateTruthSnapshot::new())
+}
+
+fn candidate_no_lane_reason_in(
+    state: &AppState,
+    candidate: &Candidate,
+    snapshot: &CandidateTruthSnapshot,
+) -> String {
     if !state.registry.contains(&candidate.provider) {
         return format!("unknown provider {}", candidate.provider);
     }
@@ -1149,7 +1308,7 @@ pub fn candidate_no_lane_reason(state: &AppState, candidate: &Candidate) -> Stri
                 .to_string();
         }
         if let Some(pin) = &candidate.pinned_connection_id {
-            return match state.provider_connections.get(pin) {
+            return match snapshot.connection(state, pin) {
                 None => format!("pinned connection {pin} does not exist"),
                 Some(connection) if !connection.free_lane_account => {
                     format!("pinned connection {pin} is not a designated free-lane account")
@@ -1167,9 +1326,8 @@ pub fn candidate_no_lane_reason(state: &AppState, candidate: &Candidate) -> Stri
         }
         if !candidate.allowed_connection_ids.is_empty() {
             let any_designated = candidate.allowed_connection_ids.iter().any(|id| {
-                state
-                    .provider_connections
-                    .get(id)
+                snapshot
+                    .connection(state, id)
                     .is_some_and(|connection| connection.free_lane_account)
             });
             if !any_designated {
@@ -1188,7 +1346,7 @@ pub fn candidate_no_lane_reason(state: &AppState, candidate: &Candidate) -> Stri
             // designated account": key mode still refuses the
             // anonymous fallback while it exists, and the operator
             // fix is the credential, not the designation.
-            if crate::opencode_free_budget::free_lane_accounts(state).is_empty() {
+            if snapshot.free_lane_accounts(state).is_empty() {
                 return "key credential mode with no designated free-lane account".to_string();
             }
             return "key credential mode: designated free-lane account(s) have no usable credential"
@@ -1202,7 +1360,7 @@ pub fn candidate_no_lane_reason(state: &AppState, candidate: &Candidate) -> Stri
         {
             return format!("pinned connection {pin} is outside the allowed subset");
         }
-        return match state.provider_connections.get(pin) {
+        return match snapshot.connection(state, pin) {
             None => format!("pinned connection {pin} does not exist"),
             Some(connection) if connection.provider != candidate.provider => format!(
                 "pinned connection {pin} belongs to provider {}, not {}",
@@ -1258,6 +1416,26 @@ pub fn subscription_lane_wait_ms(
     {
         return None;
     }
+    // Config lanes judge the provider reading alone; only a managed
+    // lane needs its account row (for the credential reading key).
+    let accounts = if lane.connection_id.is_some() {
+        state.accounts_for(&candidate.provider)
+    } else {
+        Vec::new()
+    };
+    subscription_lane_wait_in(candidate, lane, &accounts)
+}
+
+/// [`subscription_lane_wait_ms`] with the subscription-applies
+/// verdict and the provider pool already resolved by the caller:
+/// lane truth judges every lane of one candidate, and re-deriving
+/// both per lane cloned the whole pool (and re-stated the free
+/// catalog) once per account.
+fn subscription_lane_wait_in(
+    candidate: &Candidate,
+    lane: &CandidateLane,
+    accounts: &[crate::state::AccountCredential],
+) -> Option<Option<i64>> {
     let now = crate::usage_probe::now_ms();
     // The provider-keyed reading is the tightest credential's, not
     // every credential's: it gates only the config lane it was
@@ -1271,9 +1449,10 @@ pub fn subscription_lane_wait_ms(
         );
     }
     let connection_id = lane.connection_id.as_deref()?;
-    let account = allowed_accounts(state, candidate)
-        .into_iter()
-        .find(|account| account.connection_id == connection_id)?;
+    let account = accounts.iter().find(|account| {
+        account.connection_id == connection_id
+            && candidate.account_allowed(&account.connection_id)
+    })?;
     let key = account.api_key.as_deref().filter(|k| !k.trim().is_empty())?;
     subscription_reading_wait(
         crate::usage_probe::snapshot_for(&crate::usage_probe::credential_id(key)),
@@ -1873,15 +2052,38 @@ pub fn candidate_truth(state: &AppState, candidate: &Candidate) -> CandidateTrut
     candidate_truth_with_reserve(state, candidate, None)
 }
 
+/// [`candidate_truth`] against a roster snapshot the caller took
+/// once for a whole listing (combo health / studio): candidates
+/// sharing a provider judge lanes from the one pool clone instead
+/// of re-cloning it — and re-walking the registry for the config
+/// credential — per candidate. Live gates stay fresh per candidate
+/// (see [`CandidateTruthSnapshot`]).
+pub fn candidate_truth_in(
+    state: &AppState,
+    candidate: &Candidate,
+    snapshot: &CandidateTruthSnapshot,
+) -> CandidateTruth {
+    candidate_truth_with_reserve_in(state, candidate, None, snapshot)
+}
+
 pub fn candidate_truth_with_reserve(
     state: &AppState,
     candidate: &Candidate,
     reserve: Option<crate::router::quota::TokenReserve>,
 ) -> CandidateTruth {
+    candidate_truth_with_reserve_in(state, candidate, reserve, &CandidateTruthSnapshot::new())
+}
+
+fn candidate_truth_with_reserve_in(
+    state: &AppState,
+    candidate: &Candidate,
+    reserve: Option<crate::router::quota::TokenReserve>,
+    snapshot: &CandidateTruthSnapshot,
+) -> CandidateTruth {
     let now_ms = crate::router::quota::now_ms();
-    let lanes = candidate_lanes(state, candidate);
+    let lanes = candidate_lanes_in(state, candidate, snapshot);
     let no_lane_reason = if lanes.is_empty() {
-        Some(candidate_no_lane_reason(state, candidate))
+        Some(candidate_no_lane_reason_in(state, candidate, snapshot))
     } else {
         None
     };
@@ -1902,6 +2104,39 @@ pub fn candidate_truth_with_reserve(
     let warm_probe_possible = free_candidate
         && state.config.opencode_free_session_fallback
         && !crate::opencode_free::warm_session_candidates(&candidate.provider).is_empty();
+    // Candidate-invariant gate inputs, resolved once instead of per
+    // lane: the model ban is one verdict for every lane, the
+    // free-lane gate park and budget limits do not vary by lane, and
+    // subscription applicability plus its account pool are the
+    // candidate's, not each lane's. Per-lane gates below stay fresh.
+    let model_ban_remaining_ms = if state
+        .circuits
+        .is_model_banned(&candidate.provider, &candidate.model)
+    {
+        Some(
+            state
+                .circuits
+                .model_ban_remaining_ms(&candidate.provider, &candidate.model)
+                .max(0),
+        )
+    } else {
+        None
+    };
+    let free_lane_gate_until = if free_candidate {
+        crate::opencode_free::lane_gate_until(now_ms as u128)
+    } else {
+        None
+    };
+    let free_budget_limits =
+        crate::opencode_free_budget::BudgetLimits::from_config(&state.config);
+    let subscription_applies = !lanes.is_empty()
+        && candidate.provider == "opencode-go"
+        && !is_free_model(state, &candidate.provider, &candidate.model);
+    let subscription_accounts = if subscription_applies {
+        Some(snapshot.accounts(state, &candidate.provider))
+    } else {
+        None
+    };
     let lane_truths = lanes
         .into_iter()
         .map(|lane| {
@@ -1951,15 +2186,9 @@ pub fn candidate_truth_with_reserve(
                     2,
                 ));
             }
-            if state
-                .circuits
-                .is_model_banned(&candidate.provider, &candidate.model)
-            {
+            if let Some(ban_remaining_ms) = model_ban_remaining_ms {
                 components.push(LaneComponent::new(
-                    state
-                        .circuits
-                        .model_ban_remaining_ms(&candidate.provider, &candidate.model)
-                        .max(0),
+                    ban_remaining_ms,
                     "model-banned",
                     "model",
                     LaneBlockClass::Hard,
@@ -1973,9 +2202,7 @@ pub fn candidate_truth_with_reserve(
                 // gates are not charged or enforced on this lane;
                 // judging them here reported blocked lanes dispatch
                 // would serve (and vice versa).
-                if let Some(until) =
-                    crate::opencode_free::lane_gate_until(now_ms as u128)
-                {
+                if let Some(until) = free_lane_gate_until {
                     components.push(LaneComponent::new(
                         until
                             .saturating_sub(now_ms as u128)
@@ -2011,10 +2238,11 @@ pub fn candidate_truth_with_reserve(
                     component.unknown_reset = decision.denial.is_none();
                     components.push(component);
                 }
-                let limits =
-                    crate::opencode_free_budget::BudgetLimits::from_config(&state.config);
-                if let Some((wait, reason)) =
-                    crate::opencode_free_budget::bucket_wait(bucket, &limits, now_ms as u128)
+                if let Some((wait, reason)) = crate::opencode_free_budget::bucket_wait(
+                    bucket,
+                    &free_budget_limits,
+                    now_ms as u128,
+                )
                 {
                     components.push(LaneComponent::new(
                         wait.min(i64::MAX as u128) as i64,
@@ -2116,7 +2344,9 @@ pub fn candidate_truth_with_reserve(
                         ))
                     }
                 }
-                if let Some(reset_wait) = subscription_lane_wait_ms(state, candidate, &lane) {
+                if let Some(reset_wait) = subscription_accounts.as_deref().and_then(|accounts| {
+                    subscription_lane_wait_in(candidate, &lane, accounts)
+                }) {
                     let mut component = LaneComponent::new(
                         reset_wait.unwrap_or(0),
                         "subscription-quota",
@@ -2579,6 +2809,29 @@ fn partition_groups_by_truth(state: &AppState, groups: &mut [StepGroup]) {
     }
 }
 
+/// For the share-based strategies, a zero/negative/non-finite weight
+/// is no share: while any member declares a finite positive share,
+/// no-share members are last-resort failover, never head and never
+/// ahead of a positive member on failover. Slot/draw logic alone
+/// cannot promise that: `rotate_left` leaves a no-share member
+/// mid-chain, and `order_locked` roster blocks (or a lone unlocked
+/// member beside them) bypass slots entirely, so a zero-weight
+/// `auto/free` step could head the chain forever. Stable, so
+/// positive order and roster ranking inside each class survive.
+/// With no positive member there is no declared share anywhere and
+/// the equal-rotation/uniform fallbacks keep the declared order.
+/// Runs before the truth partition: a blocked positive still
+/// demotes below a serviceable no-share member.
+fn partition_no_share_tail(strategy: &str, groups: &mut [StepGroup]) {
+    if !matches!(normalize_strategy(strategy), "round-robin" | "weighted") {
+        return;
+    }
+    let has_share = |group: &StepGroup| group.weight.is_finite() && group.weight > 0.0;
+    if groups.iter().any(has_share) && groups.iter().any(|group| !has_share(group)) {
+        groups.sort_by_key(|group| !has_share(group));
+    }
+}
+
 fn order_groups_with_affinity(
     state: &AppState,
     strategy: &str,
@@ -2606,6 +2859,7 @@ fn order_groups_with_affinity(
         return groups;
     }
     if slots.len() <= 1 && !single_pinnable {
+        partition_no_share_tail(strategy, &mut groups);
         partition_groups_by_truth(state, &mut groups);
         return groups;
     }
@@ -2627,15 +2881,19 @@ fn order_groups_with_affinity(
                 let slots: Vec<u64> = sub
                     .iter()
                     .map(|group| {
-                        if min_weight.is_finite()
-                            && group.weight.is_finite()
-                            && group.weight > 0.0
-                        {
-                            (group.weight / min_weight).round() as u64
-                        } else {
+                        if !min_weight.is_finite() {
+                            // No positive weight declared: equal rotation,
+                            // mirroring the weighted all-zero fallback.
                             1
+                        } else if group.weight.is_finite() && group.weight > 0.0 {
+                            ((group.weight / min_weight).round() as u64).clamp(1, 100)
+                        } else {
+                            // Zero/negative/non-finite weight is no share,
+                            // as in `weighted`: it must not lead the chain
+                            // while a positive member exists. It stays in
+                            // the chain as failover tail.
+                            0
                         }
-                        .clamp(1, 100)
                     })
                     .collect();
                 let total: u64 = slots.iter().sum();
@@ -2926,6 +3184,7 @@ fn order_groups_with_affinity(
     for (slot, idx) in slots.iter().enumerate() {
         groups[*idx] = sub[slot].clone();
     }
+    partition_no_share_tail(strategy, &mut groups);
     partition_groups_by_truth(state, &mut groups);
     groups
 }
@@ -2994,9 +3253,9 @@ fn candidates_for_combo(
     targets: &[ComboTarget],
     model_str: &str,
     parsed: &crate::model::ParsedModel,
-    fit: Option<RequestFit>,
     features: Option<&RequestFeatures>,
     affinity: Option<&OrderAffinity>,
+    ctx: &mut ExpansionCtx,
 ) -> Option<Vec<Candidate>> {
     let requested_name = model_str.strip_prefix("combo/").unwrap_or(model_str);
     let parsed_name = parsed.model.clone();
@@ -3056,7 +3315,7 @@ fn candidates_for_combo(
         model_str.to_string()
     };
     let mut chain = vec![combo_name.to_string()];
-    let groups = expand_groups(
+    let (groups, expansion_truncated) = expand_groups_in(
         state,
         providers,
         targets,
@@ -3064,9 +3323,9 @@ fn candidates_for_combo(
         0,
         &mut chain,
         combo_name,
-        fit,
         features,
         affinity,
+        ctx,
     );
     // Hidden models are excluded from combo dispatch as well as catalog
     // discovery. Otherwise a failed visible target can fall through to a
@@ -3090,10 +3349,16 @@ fn candidates_for_combo(
     if groups.is_empty() {
         return None;
     }
-    if groups
-        .iter()
-        .flat_map(|g| g.candidates.iter())
-        .any(|c| c.expansion_truncated)
+    // Truncation (visit budget, candidate cap, depth) may have
+    // stamped a candidate that the visible/bare-model filtering or
+    // dedupe above then dropped; the context-level expansion flag
+    // re-stamps the first survivor so truncation is never silent
+    // while any candidate remains.
+    if expansion_truncated
+        || groups
+            .iter()
+            .flat_map(|g| g.candidates.iter())
+            .any(|c| c.expansion_truncated)
     {
         if let Some(first) = groups.first_mut().and_then(|g| g.candidates.first_mut()) {
             first.expansion_truncated = true;
@@ -3143,30 +3408,255 @@ struct ComboRef {
     strategy: Option<String>,
 }
 
-/// Look up a combo by name: dashboard-managed (enabled) first, then the
-/// read-only config file. Accepts the `combo/<name>` spelling the request path
-/// already supports.
-fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
-    let bare = name.strip_prefix("combo/").unwrap_or(name);
-    for combo in state.combos.list().into_iter().filter(|c| c.enabled) {
-        if combo.name == bare {
-            return Some(ComboRef {
-                providers: combo.providers,
-                targets: combo.targets,
-                strategy: combo.strategy,
-            });
+/// Visits to charge for scanning `targets` step metadata: enabled
+/// entries full price (each is indexed / yielded as a spec and charged
+/// again there), disabled or empty entries at
+/// [`DISABLED_SCAN_PER_VISIT`] per visit. Counting is itself the scan
+/// being charged; that is sound because the charge is deducted before
+/// any further expansion, so across occurrences total scan work is at
+/// most `DISABLED_SCAN_PER_VISIT` x the visit budget plus one final
+/// combo's targets (itself capped at ingestion).
+fn target_scan_charge(targets: &[ComboTarget]) -> usize {
+    let mut enabled = 0usize;
+    let mut skipped = 0usize;
+    for target in targets {
+        if target.enabled && !target.target.trim().is_empty() {
+            enabled += 1;
+        } else {
+            skipped += 1;
         }
     }
-    for combo in &state.config.combos {
-        if combo.name == bare {
-            return Some(ComboRef {
-                providers: combo.providers.clone(),
-                targets: Vec::new(),
-                strategy: combo.strategy.clone(),
-            });
+    enabled + skipped.div_ceil(DISABLED_SCAN_PER_VISIT)
+}
+
+/// Visits to charge for the entries a configured-expansion target scan
+/// filters out (disabled/empty): yielded entries are charged as specs
+/// in the recursion, filtered ones only at the discounted scan rate.
+fn target_filtered_scan_charge(targets: &[ComboTarget]) -> usize {
+    targets
+        .iter()
+        .filter(|t| !t.enabled || t.target.trim().is_empty())
+        .count()
+        .div_ceil(DISABLED_SCAN_PER_VISIT)
+}
+
+/// State shared by one top-level combo expansion, threaded through both
+/// expanders (dispatch [`expand_groups_budgeted`] and configured
+/// [`expand_configured`]) in place of the old bare candidate budget.
+///
+/// Constructed per top-level expansion and never reused across requests:
+/// that lifetime is what makes its memos sound. The combo-definition
+/// index snapshots definitions that cannot change mid-expansion, the
+/// auto roster is keyed by canonical name because `fit` is fixed for the
+/// life of the context (stored here at construction, so a future caller
+/// cannot silently vary it mid-expansion and poison the memo), and the
+/// keyed-provider set snapshots local-lane opt-in at first local spec.
+struct ExpansionCtx {
+    /// Dispatch candidates still allowed to materialise
+    /// ([`MAX_EXPANDED_CANDIDATES`]); semantics unchanged.
+    candidates_left: usize,
+    /// Spec visits still allowed ([`MAX_EXPANSION_VISITS`] in
+    /// production; tests inject a small limit).
+    visits_left: usize,
+    visits_used: usize,
+    /// Expansion dropped work it would otherwise have materialised,
+    /// from any source: visit-budget exhaustion, a spec that would
+    /// materialise past the candidate cap (including auto-roster
+    /// overflow), or a depth-blocked step that would yield members.
+    /// One flag for all three, returned to the caller, because
+    /// stamping the last materialised candidate is lossy — that
+    /// candidate can be hidden-filtered, bare-model-filtered, or
+    /// deduped away, and a depth drop can happen with no candidate
+    /// materialised at all. The caller re-stamps the first survivor,
+    /// so truncation is never silent while any candidate remains.
+    /// A full candidate cap alone is NOT truncation: specs after an
+    /// exact fit are still examined (visit-charged) so a trailing
+    /// pruned/cycle/empty spec completes the unfolding, and only a
+    /// spec that would actually materialise past the cap sets this.
+    /// Cycle skips do NOT set this: a cycle step's members are
+    /// already being expanded by the ancestor that named it, so the
+    /// acyclic unfolding is member-complete (the cycle occurrence's
+    /// pin/subset/label variant and weight share are not fielded;
+    /// configured expansion still calls a cycle `unprovable` —
+    /// deny-whole needs proof, a stricter standard).
+    /// Schedule/local-lane pruning and depth-blocked empty steps
+    /// likewise yield nothing to drop, so they are not truncation.
+    truncated: bool,
+    /// One warning per expansion, not per blocked spec: a planted
+    /// diamond must not amplify into a log flood either.
+    warned: bool,
+    fit: Option<RequestFit>,
+    /// Lazy combo-definition snapshot: built on first nested lookup, so
+    /// leaf-only combos pay nothing. One store clone total per
+    /// expansion, replacing a deep clone per nested spec. Its cost is
+    /// proportional to store size and sits outside the visit bound
+    /// (see [`MAX_EXPANSION_VISITS`]); under a concurrent edit nested
+    /// definitions can come from a newer store generation than the
+    /// top-level specs the caller fetched earlier — at most two
+    /// generations per expansion, where per-node cloning mixed many.
+    index: Option<std::collections::HashMap<String, std::rc::Rc<ComboRef>>>,
+    /// Managed-store clone the caller already fetched (configured
+    /// top-level), consumed by the lazy index build instead of cloning
+    /// the store a second time.
+    seed: Option<Vec<ManagedCombo>>,
+    /// Auto rosters built once per canonical name per expansion;
+    /// per-occurrence weight/metadata mutation applies to clones.
+    auto_rosters: std::collections::HashMap<&'static str, std::rc::Rc<Vec<Candidate>>>,
+    /// Keyed/opted-in provider ids, snapshotted lazily on the first
+    /// local-lane spec. `providers_with_keys` scans credentials,
+    /// registry ids, and every provider connection with allocations;
+    /// calling it per local spec made a pruned local-lane diamond
+    /// graph-x-store work charged as one visit per spec. Non-local
+    /// specs never build it. Like the definition index, the snapshot
+    /// is fixed for the expansion: a concurrent opt-in change applies
+    /// from the next expansion, not mid-traversal.
+    keyed_providers: Option<std::collections::HashSet<String>>,
+    /// Builds of `keyed_providers` (0 or 1): the scan bound, pinned
+    /// by tests the way `visits_used` pins the visit bound.
+    keyed_provider_scans: usize,
+    /// Provider-token resolutions memoised per token. The dynamic
+    /// fallback in `resolve_provider_token` scans known provider ids
+    /// (registry + connections); a diamond repeating one unknown or
+    /// legacy-slug token — including one resolving to a pruned local
+    /// lane, which materialises nothing to cap against — would pay
+    /// that scan per spec. Distinct tokens still resolve once each.
+    resolved_tokens: std::collections::HashMap<String, String>,
+}
+
+impl ExpansionCtx {
+    fn new(visit_limit: usize) -> Self {
+        Self {
+            candidates_left: MAX_EXPANDED_CANDIDATES,
+            visits_left: visit_limit,
+            visits_used: 0,
+            truncated: false,
+            warned: false,
+            fit: None,
+            index: None,
+            seed: None,
+            auto_rosters: std::collections::HashMap::new(),
+            keyed_providers: None,
+            keyed_provider_scans: 0,
+            resolved_tokens: std::collections::HashMap::new(),
         }
     }
-    None
+
+    fn with_fit(mut self, fit: Option<RequestFit>) -> Self {
+        self.fit = fit;
+        self
+    }
+
+    /// Charge `n` visits. `false` means the budget is exhausted (and
+    /// `truncated` is set): the caller must stop expanding and surface
+    /// the truncation honestly rather than examine one more spec.
+    fn charge(&mut self, n: usize) -> bool {
+        if n > self.visits_left {
+            self.visits_used += self.visits_left;
+            self.visits_left = 0;
+            self.truncated = true;
+            return false;
+        }
+        self.visits_left -= n;
+        self.visits_used += n;
+        true
+    }
+
+    /// `true` exactly once per expansion: gate for depth/cycle/cap
+    /// warnings so a blocked-spec diamond warns once, not per spec.
+    fn warn_once(&mut self) -> bool {
+        !std::mem::replace(&mut self.warned, true)
+    }
+
+    /// Nested-combo lookup through the lazy snapshot, with root
+    /// resolution's precedence exactly: first enabled managed
+    /// mirror wins, config combos only when the name is absent.
+    fn combo(&mut self, state: &AppState, name: &str) -> Option<std::rc::Rc<ComboRef>> {
+        if self.index.is_none() {
+            let managed = self.seed.take().unwrap_or_else(|| state.combos.list());
+            let mut index: std::collections::HashMap<String, std::rc::Rc<ComboRef>> =
+                std::collections::HashMap::new();
+            for combo in managed.into_iter().filter(|c| c.enabled) {
+                let ManagedCombo {
+                    name,
+                    providers,
+                    targets,
+                    strategy,
+                    ..
+                } = combo;
+                index.entry(name).or_insert_with(|| {
+                    std::rc::Rc::new(ComboRef {
+                        providers,
+                        targets,
+                        strategy,
+                    })
+                });
+            }
+            for combo in &state.config.combos {
+                index
+                    .entry(combo.name.clone())
+                    .or_insert_with(|| {
+                        std::rc::Rc::new(ComboRef {
+                            providers: combo.providers.clone(),
+                            targets: Vec::new(),
+                            strategy: combo.strategy.clone(),
+                        })
+                    });
+            }
+            self.index = Some(index);
+        }
+        let bare = name.strip_prefix("combo/").unwrap_or(name);
+        self.index.as_ref().and_then(|index| index.get(bare).cloned())
+    }
+
+    /// The `auto/*` roster for one canonical name, built once per
+    /// expansion. Sound because `fit` is fixed on the context.
+    fn auto_roster(
+        &mut self,
+        state: &AppState,
+        canonical: &'static str,
+    ) -> std::rc::Rc<Vec<Candidate>> {
+        if let Some(roster) = self.auto_rosters.get(canonical) {
+            return roster.clone();
+        }
+        let roster = std::rc::Rc::new(auto_candidates(state, canonical, self.fit));
+        self.auto_rosters.insert(canonical, roster.clone());
+        roster
+    }
+
+    /// [`local_lane_opted_in`] against the memoised keyed-provider
+    /// set: one store scan per expansion, however many local-lane
+    /// specs the graph plants. The registry `is_local` check stays
+    /// per spec (a hash lookup) so non-local leaves never pay the
+    /// scan at all.
+    fn local_lane_opted_in(&mut self, state: &AppState, provider: &str) -> bool {
+        if !state
+            .registry
+            .get(provider)
+            .is_some_and(|entry| entry.is_local)
+        {
+            return true;
+        }
+        if self.keyed_providers.is_none() {
+            self.keyed_provider_scans += 1;
+            self.keyed_providers =
+                Some(state.providers_with_keys().into_iter().collect());
+        }
+        self.keyed_providers
+            .as_ref()
+            .is_some_and(|ids| ids.contains(provider))
+    }
+
+    /// `AppState::resolve_provider_token` memoised per token for
+    /// the life of the expansion (see `resolved_tokens`).
+    fn resolve_provider_token(&mut self, state: &AppState, token: &str) -> String {
+        if let Some(provider) = self.resolved_tokens.get(token) {
+            return provider.clone();
+        }
+        let provider = state.resolve_provider_token(token);
+        self.resolved_tokens
+            .insert(token.to_string(), provider.clone());
+        provider
+    }
 }
 
 /// Configured members of the combo a request names, for deny-whole
@@ -3185,11 +3675,18 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
 /// only ever serve the named model, judged as a candidate.
 /// `auto/*` members are the live roster with no request-fit filter.
 /// Nested combos expand recursively; a cycle, depth overflow, or a
-/// member count past the cap sets `unprovable` — the caller must
-/// deny rather than guess the tail was in scope.
+/// distinct-member count past the cap sets `unprovable` — the caller
+/// must deny rather than guess the tail was in scope. Duplicate
+/// members count once: the providers/targets union mirrors every
+/// structured step, and a repeated nested step re-fields its members,
+/// so counting occurrences false-denied provable combos whose
+/// distinct members fit the cap. Traversal itself stays bounded by
+/// the visit budget, so an unexamined tail is still `unprovable`
+/// however many duplicates were seen before it.
 pub struct ConfiguredMembers {
     pub members: Vec<(String, String)>,
     pub unprovable: bool,
+    seen: std::collections::HashSet<(String, String)>,
 }
 
 const MAX_CONFIGURED_MEMBERS: usize = 4096;
@@ -3206,10 +3703,20 @@ pub fn configured_members(state: &AppState, model_str: &str) -> Option<Configure
     let mut out = ConfiguredMembers {
         members: Vec::new(),
         unprovable: false,
+        seen: std::collections::HashSet::new(),
     };
+    let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
     if let Some(canonical) = canonical_auto_name(model_str) {
-        for candidate in auto_candidates(state, canonical, None) {
-            push_configured(&mut out, candidate.provider, candidate.model);
+        let roster = ctx.auto_roster(state, canonical);
+        for candidate in roster.iter() {
+            if !ctx.charge(1) {
+                out.unprovable = true;
+                break;
+            }
+            push_configured(&mut out, candidate.provider.clone(), candidate.model.clone());
+            if out.unprovable {
+                break;
+            }
         }
         return Some(out);
     }
@@ -3217,12 +3724,12 @@ pub fn configured_members(state: &AppState, model_str: &str) -> Option<Configure
     // Every enabled mirror of the named combo: resolution serves
     // the first mirror that fields a candidate, so judging only one
     // mirror could bless a chain another mirror actually serves.
-    let mut found = false;
-    for combo in state.combos.list().into_iter().filter(|c| c.enabled) {
-        if combo.name != requested {
-            continue;
-        }
-        found = true;
+    // Mirror spec lists are collected first so the store clone fetched
+    // here can seed the expansion index instead of being cloned again
+    // per nested lookup.
+    let managed = state.combos.list();
+    let mut mirror_specs: Vec<Vec<String>> = Vec::new();
+    for combo in managed.iter().filter(|c| c.enabled && c.name == requested) {
         // Dispatch expands `providers`; stale `targets` are
         // metadata. Judge the union or a providers-only member
         // escapes deny-whole scope entirely.
@@ -3234,37 +3741,97 @@ pub fn configured_members(state: &AppState, model_str: &str) -> Option<Configure
                 .filter(|t| t.enabled && !t.target.trim().is_empty())
                 .map(|t| t.target.clone()),
         );
-        let mut chain = vec![requested.to_string()];
-        expand_configured(state, &specs, requested, 0, &mut chain, &mut out);
+        mirror_specs.push(specs);
     }
-    for combo in &state.config.combos {
-        if combo.name != requested {
-            continue;
+    let config_specs: Vec<&Vec<String>> = state
+        .config
+        .combos
+        .iter()
+        .filter(|combo| combo.name == requested)
+        .map(|combo| &combo.providers)
+        .collect();
+    let found = !mirror_specs.is_empty() || !config_specs.is_empty();
+    if !found {
+        return None;
+    }
+    ctx.seed = Some(managed);
+    // Once `unprovable` is set the verdict is deny regardless of the
+    // partial member list, so every level returns immediately instead
+    // of burning CPU after the answer is already known.
+    for specs in &mirror_specs {
+        if out.unprovable {
+            break;
         }
-        found = true;
         let mut chain = vec![requested.to_string()];
-        expand_configured(state, &combo.providers, requested, 0, &mut chain, &mut out);
+        expand_configured(
+            state,
+            &mut specs.iter().map(|spec| spec.as_str()),
+            requested,
+            0,
+            &mut chain,
+            &mut out,
+            &mut ctx,
+        );
     }
-    found.then_some(out)
+    for specs in config_specs {
+        if out.unprovable {
+            break;
+        }
+        let mut chain = vec![requested.to_string()];
+        expand_configured(
+            state,
+            &mut specs.iter().map(|spec| spec.as_str()),
+            requested,
+            0,
+            &mut chain,
+            &mut out,
+            &mut ctx,
+        );
+    }
+    Some(out)
 }
 
 fn push_configured(out: &mut ConfiguredMembers, provider: String, model: String) {
+    let member = (provider, model);
+    if out.seen.contains(&member) {
+        return;
+    }
     if out.members.len() >= MAX_CONFIGURED_MEMBERS {
         out.unprovable = true;
         return;
     }
-    out.members.push((provider, model));
+    out.seen.insert(member.clone());
+    out.members.push(member);
 }
 
 fn expand_configured(
     state: &AppState,
-    specs: &[String],
+    // Type-erased: the recursive call chains provider+target
+    // iterators, and a generic parameter made each recursion level
+    // instantiate a deeper Chain type until the compiler's
+    // recursion limit rejected the crate.
+    specs: &mut dyn Iterator<Item = &str>,
     member_model: &str,
     depth: usize,
     chain: &mut Vec<String>,
     out: &mut ConfiguredMembers,
+    ctx: &mut ExpansionCtx,
 ) {
     for spec in specs {
+        if out.unprovable {
+            return;
+        }
+        // Charge before any skip path (empty, auto, cycle, depth): a
+        // diamond of pruned specs materialises no member to charge, so
+        // the visit itself is what bounds the traversal. Exhaustion is
+        // `unprovable` — deny, never guess the tail was in scope.
+        if !ctx.charge(1) {
+            out.unprovable = true;
+            if ctx.warn_once() {
+                tracing::warn!("configured combo expansion visit budget exhausted; members unprovable");
+            }
+            return;
+        }
         let spec = spec.trim();
         if spec.is_empty() {
             continue;
@@ -3278,36 +3845,117 @@ fn expand_configured(
         let is_provider = state.registry.contains(&provider);
         if !is_provider {
             if let Some(canonical) = canonical_auto_name(spec_name) {
-                if depth >= MAX_COMBO_DEPTH {
-                    out.unprovable = true;
+                // An empty roster yields no member at any depth, so
+                // depth-blocking it proves nothing is missing; only a
+                // roster that would field members is `unprovable`.
+                // The roster is memoised, so checking first costs one
+                // build per expansion, not per occurrence.
+                let roster = ctx.auto_roster(state, canonical);
+                if roster.is_empty() {
                     continue;
                 }
-                for candidate in auto_candidates(state, canonical, None) {
-                    push_configured(out, candidate.provider, candidate.model);
+                if depth >= MAX_COMBO_DEPTH {
+                    out.unprovable = true;
+                    return;
+                }
+                for candidate in roster.iter() {
+                    if !ctx.charge(1) {
+                        out.unprovable = true;
+                        return;
+                    }
+                    push_configured(
+                        out,
+                        candidate.provider.clone(),
+                        candidate.model.clone(),
+                    );
+                    if out.unprovable {
+                        return;
+                    }
                 }
                 continue;
             }
-            if let Some(nested) = combo_reference(state, spec_name) {
-                let bare = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
-                if depth >= MAX_COMBO_DEPTH || chain.iter().any(|name| name == bare) {
-                    out.unprovable = true;
-                    continue;
-                }
-                let mut specs: Vec<String> = nested.providers;
-                specs.extend(
-                    nested
+            let bare = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
+            // Chain membership is decided by the name alone, before the
+            // index lookup; chain spelling (bare name) is unchanged.
+            if chain.iter().any(|name| name == bare) {
+                out.unprovable = true;
+                return;
+            }
+            if let Some(nested) = ctx.combo(state, spec_name) {
+                // An inner combo with no yieldable spec (empty, or
+                // only disabled/empty targets — configured expansion
+                // skips empty specs) has no member to prove at any
+                // depth. Charge the scans that prove it (empty specs
+                // at the per-spec rate recursion would have charged,
+                // filtered targets at the discounted rate) or a
+                // disabled-heavy empty diamond scans for free per
+                // occurrence. A non-empty inner past the depth cap
+                // stays `unprovable`: probing it would recurse past
+                // the bound that keeps planted chains off the stack.
+                if nested.providers.iter().all(|spec| spec.trim().is_empty())
+                    && nested
                         .targets
                         .iter()
-                        .filter(|t| t.enabled && !t.target.trim().is_empty())
-                        .map(|t| t.target.clone()),
-                );
+                        .all(|t| !t.enabled || t.target.trim().is_empty())
+                {
+                    if !ctx.charge(
+                        target_filtered_scan_charge(&nested.targets)
+                            + nested.providers.len(),
+                    ) {
+                        out.unprovable = true;
+                        if ctx.warn_once() {
+                            tracing::warn!("configured combo expansion visit budget exhausted; members unprovable");
+                        }
+                        return;
+                    }
+                    continue;
+                }
+                if depth >= MAX_COMBO_DEPTH {
+                    out.unprovable = true;
+                    return;
+                }
+                // The target filter below scans every target but only
+                // yields enabled ones; charge the filtered entries at
+                // the discounted scan rate or a disabled-heavy nested
+                // combo is an uncharged amplifier per occurrence.
+                if !ctx.charge(target_filtered_scan_charge(&nested.targets)) {
+                    out.unprovable = true;
+                    if ctx.warn_once() {
+                        tracing::warn!("configured combo expansion visit budget exhausted; members unprovable");
+                    }
+                    return;
+                }
                 chain.push(bare.to_string());
-                expand_configured(state, &specs, member_model, depth + 1, chain, out);
+                // Providers first, then enabled targets — the same union
+                // order as before, iterated in place instead of building
+                // a fresh spec vector per occurrence.
+                expand_configured(
+                    state,
+                    &mut nested
+                        .providers
+                        .iter()
+                        .map(|spec| spec.as_str())
+                        .chain(
+                            nested
+                                .targets
+                                .iter()
+                                .filter(|t| t.enabled && !t.target.trim().is_empty())
+                                .map(|t| t.target.as_str()),
+                        ),
+                    member_model,
+                    depth + 1,
+                    chain,
+                    out,
+                    ctx,
+                );
                 chain.pop();
+                if out.unprovable {
+                    return;
+                }
                 continue;
             }
         }
-        let provider = state.resolve_provider_token(&provider);
+        let provider = ctx.resolve_provider_token(state, &provider);
         push_configured(
             out,
             provider,
@@ -3321,7 +3969,9 @@ fn expand_configured(
 /// connection or credential — exactly the set `providers_with_keys`
 /// reports. Registration alone, an env key, or a disabled credential must
 /// never turn an unrestricted API key into a POST to the operator's
-/// loopback runtime.
+/// loopback runtime. Single-check callers use this directly; combo
+/// expansion uses [`ExpansionCtx::local_lane_opted_in`], the same
+/// verdict against a per-expansion memoised set.
 fn local_lane_opted_in(state: &AppState, provider: &str) -> bool {
     !state
         .registry
@@ -3333,24 +3983,64 @@ fn local_lane_opted_in(state: &AppState, provider: &str) -> bool {
 /// Drop duplicate leaf steps (same provider/model/account restriction),
 /// summing their weights so a weighted combo keeps the declared share.
 /// Duplicates otherwise burn attempt budget re-trying an identical target.
+///
+/// `quota_only` is not part of the identity: the same target named
+/// normally and as a quota-only reserve is one set of lanes, not two.
+/// Keeping both let the reserve copy redraw the exact credential the
+/// normal copy just dispatched — its soft cooldowns only soft-skip the
+/// reserve in the normal pass, and the half-open probe then dispatches
+/// it. The normal copy wins in either declaration order (a reserve
+/// declared first must not park a target the operator also named
+/// normally); distinct pins/subsets — a reserve on a sibling
+/// connection — stay separate. The subset is a membership set, so it
+/// compares canonicalised (sorted, deduped) exactly as
+/// [`Candidate::identity`] spells it: `[b, a, a]` and `[a, b]` restrict
+/// to the same lanes.
 fn dedupe_groups(groups: Vec<StepGroup>) -> Vec<StepGroup> {
+    fn same_subset(a: &[String], b: &[String]) -> bool {
+        fn canonical(ids: &[String]) -> Vec<&str> {
+            let mut ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        }
+        canonical(a) == canonical(b)
+    }
     let mut out: Vec<StepGroup> = Vec::with_capacity(groups.len());
-    for group in groups {
+    for mut group in groups {
         if group.candidates.len() == 1 && !group.order_locked {
             let candidate = &group.candidates[0];
-            if let Some(existing) = out.iter_mut().find(|g: &&mut StepGroup| {
+            if let Some(index) = out.iter().position(|g: &StepGroup| {
                 g.candidates.len() == 1
                     && !g.order_locked
                     && g.candidates[0].provider == candidate.provider
                     && g.candidates[0].model == candidate.model
                     && g.candidates[0].pinned_connection_id == candidate.pinned_connection_id
-                    && g.candidates[0].allowed_connection_ids == candidate.allowed_connection_ids
-                    && g.candidates[0].quota_only == candidate.quota_only
+                    && same_subset(
+                        &g.candidates[0].allowed_connection_ids,
+                        &candidate.allowed_connection_ids,
+                    )
                     && g.candidates[0].hidden == candidate.hidden
             }) {
-                existing.weight = (existing.weight + group.weight).min(1_000_000.0);
-                existing.candidates[0].weight =
-                    (existing.candidates[0].weight + candidate.weight).min(1_000_000.0);
+                if out[index].candidates[0].quota_only && !candidate.quota_only {
+                    // Normal copy declared after its reserve twin:
+                    // keep the normal copy at its own position, with
+                    // the summed declared weight.
+                    let existing = out.remove(index);
+                    group.weight = (existing.weight + group.weight).min(1_000_000.0);
+                    group.candidates[0].weight = (existing.candidates[0].weight
+                        + group.candidates[0].weight)
+                        .min(1_000_000.0);
+                    group.candidates[0].expansion_truncated |=
+                        existing.candidates[0].expansion_truncated;
+                    out.push(group);
+                } else {
+                    let existing = &mut out[index];
+                    existing.weight = (existing.weight + group.weight).min(1_000_000.0);
+                    existing.candidates[0].weight =
+                        (existing.candidates[0].weight + candidate.weight).min(1_000_000.0);
+                    existing.candidates[0].expansion_truncated |= candidate.expansion_truncated;
+                }
                 continue;
             }
         }
@@ -3366,10 +4056,17 @@ fn dedupe_groups(groups: Vec<StepGroup>) -> Vec<StepGroup> {
 /// * an `auto/*` virtual combo id — expanded by [`auto_candidates`];
 /// * another combo's name (or `combo/<name>`) — expanded recursively.
 ///
-/// Nested expansion is bounded by [`MAX_COMBO_DEPTH`] and by the chain already
-/// on the stack, so a combo that references itself (directly or through a
-/// cycle) resolves to nothing extra instead of looping forever. Weights
-/// multiply down the chain.
+/// Nested expansion is bounded by [`MAX_COMBO_DEPTH`], by the chain already
+/// on the stack, and by the [`ExpansionCtx`] candidate + visit budgets, so
+/// a combo that references itself (directly or through a cycle) or fans
+/// out into a diamond of pruned steps resolves to nothing extra instead
+/// of looping or traversing without bound. Weights multiply down the
+/// chain. Returns the groups and whether the expansion truncated
+/// (visit budget, candidate cap, or depth — see
+/// [`ExpansionCtx::truncated`]; the caller stamps
+/// `expansion_truncated` on the first
+/// surviving candidate; with no candidate there is nothing to stamp and
+/// the empty resolution fails closed as before).
 #[allow(clippy::too_many_arguments)]
 fn expand_groups(
     state: &AppState,
@@ -3382,9 +4079,9 @@ fn expand_groups(
     fit: Option<RequestFit>,
     features: Option<&RequestFeatures>,
     affinity: Option<&OrderAffinity>,
-) -> Vec<StepGroup> {
-    let mut budget = MAX_EXPANDED_CANDIDATES;
-    expand_groups_budgeted(
+) -> (Vec<StepGroup>, bool) {
+    let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS).with_fit(fit);
+    expand_groups_in(
         state,
         specs,
         targets,
@@ -3392,11 +4089,58 @@ fn expand_groups(
         depth,
         chain,
         combo_name,
-        fit,
         features,
         affinity,
-        &mut budget,
+        &mut ctx,
     )
+}
+
+/// One root attempt inside a shared [`ExpansionCtx`]: the visit
+/// budget and every memo (definition snapshot, auto roster,
+/// keyed-provider set, resolved tokens) carry across roots, so a
+/// request trying many planted diamond roots pays one budget and
+/// one store snapshot total, exactly as configured-members shares
+/// its context across mirrors. The candidate cap and truncation
+/// verdict are per root: a mirror whose materialised candidates
+/// were all filtered away must not starve a healthy sibling
+/// mirror of its own cap, and the serving root's truncation flag
+/// describes its own chain. Total materialisation stays bounded
+/// regardless — every materialised candidate is visit-charged
+/// before it exists, so discarded roots cannot clone past the
+/// shared visit budget.
+#[allow(clippy::too_many_arguments)]
+fn expand_groups_in(
+    state: &AppState,
+    specs: &[String],
+    targets: &[ComboTarget],
+    member_model: &str,
+    depth: usize,
+    chain: &mut Vec<String>,
+    combo_name: &str,
+    features: Option<&RequestFeatures>,
+    affinity: Option<&OrderAffinity>,
+    ctx: &mut ExpansionCtx,
+) -> (Vec<StepGroup>, bool) {
+    ctx.candidates_left = MAX_EXPANDED_CANDIDATES;
+    ctx.truncated = false;
+    let mut groups = expand_groups_budgeted(
+        state,
+        specs,
+        targets,
+        member_model,
+        depth,
+        chain,
+        combo_name,
+        features,
+        affinity,
+        ctx,
+    );
+    if ctx.truncated {
+        if let Some(first) = groups.first_mut().and_then(|g| g.candidates.first_mut()) {
+            first.expansion_truncated = true;
+        }
+    }
+    (groups, ctx.truncated)
 }
 
 #[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
@@ -3408,12 +4152,26 @@ fn expand_groups_budgeted(
     depth: usize,
     chain: &mut Vec<String>,
     combo_name: &str,
-    fit: Option<RequestFit>,
     features: Option<&RequestFeatures>,
     affinity: Option<&OrderAffinity>,
-    budget: &mut usize,
+    ctx: &mut ExpansionCtx,
 ) -> Vec<StepGroup> {
     let mut out: Vec<StepGroup> = Vec::new();
+    if specs.is_empty() {
+        return out;
+    }
+    // The metadata index below is rebuilt per recursive call at
+    // O(targets); charge it to the same visit budget or a diamond of
+    // target-carrying combos re-opens the amplifier through the index.
+    // Enabled entries full price, disabled/empty at the discounted
+    // scan rate: 1:1 charging false-truncated legal disabled-heavy
+    // aggregators whose enabled chain is tiny.
+    if !ctx.charge(target_scan_charge(targets)) {
+        if ctx.warn_once() {
+            tracing::warn!(combo = %combo_name, "combo expansion visit budget exhausted; remaining steps skipped");
+        }
+        return out;
+    }
     let now = crate::router::schedule::now_unix();
     // Index step metadata once: imported aggregator combos carry hundreds
     // of steps, and a linear find per spec made expansion quadratic.
@@ -3434,9 +4192,26 @@ fn expand_groups_budgeted(
             .or_default()
             .push_back(target);
     }
-    for spec in specs {
-        if *budget == 0 {
-            tracing::warn!(combo = %combo_name, "combo expansion candidate cap reached; remaining steps skipped");
+    'specs: for spec in specs {
+        // A full candidate cap alone is not truncation: remaining
+        // specs are still examined (visit-charged below) so an exact
+        // fit followed only by pruned/cycle/empty specs completes
+        // whole, and the first spec that would actually materialise
+        // past the cap sets `truncated` at its materialisation point
+        // (leaf guard / auto-roster overflow). Once truncation is
+        // already known and the cap is full, the output cannot grow
+        // and the verdict cannot change, so stop probing — this also
+        // unwinds every enclosing frame the same way.
+        if ctx.candidates_left == 0 && ctx.truncated {
+            break;
+        }
+        // Charge before any skip path (schedule, local lane, cycle,
+        // depth, empty inner): pruned specs materialise no candidate to
+        // charge, so the visit itself bounds the traversal.
+        if !ctx.charge(1) {
+            if ctx.warn_once() {
+                tracing::warn!(combo = %combo_name, "combo expansion visit budget exhausted; remaining steps skipped");
+            }
             if let Some(last) = out.last_mut().and_then(|g| g.candidates.last_mut()) {
                 last.expansion_truncated = true;
             }
@@ -3475,70 +4250,130 @@ fn expand_groups_budgeted(
             _ => weight,
         };
 
-        if !is_provider && canonical_auto_name(spec_name).is_some() {
-            if depth >= MAX_COMBO_DEPTH {
-                tracing::warn!(combo = %combo_name, step = %spec, "combo step exceeds the nesting depth; skipped");
-                if let Some(last) = out.last_mut().and_then(|g| g.candidates.last_mut()) {
-                    last.expansion_truncated = true;
-                }
-                continue;
-            }
-            // The scored free roster's order *is* its ranking: mark those
-            // candidates so the enclosing combo's strategy cannot rotate or
-            // shuffle them away (only this step, not the whole combo).
-            let roster_locked = canonical_auto_name(spec_name) == Some("auto/free");
-            let roster = auto_candidates(
-                state,
-                canonical_auto_name(spec_name).unwrap_or(spec_name),
-                fit,
-            );
-            let roster_len = roster.len().max(1) as f64;
-            for mut candidate in roster {
-                if *budget == 0 {
-                    break;
-                }
-                *budget -= 1;
-                candidate.weight *= weight / roster_len;
-                candidate.combo = Some(combo_name.to_string());
-                candidate.order_locked = roster_locked;
-                if let Some(meta) = meta {
-                    candidate.hidden |= meta.hidden;
-                    candidate.quota_only |= meta.fallback_only_on_quota_exhaustion;
-                    if candidate.label.is_none() {
-                        candidate.label = meta.label.clone();
-                    }
-                    if candidate.pinned_connection_id.is_none() {
-                        candidate.pinned_connection_id = meta.connection_id.clone();
-                    }
-                    // Innermost subset wins: an outer step's subset only
-                    // applies when the expanded candidate carries none.
-                    if candidate.allowed_connection_ids.is_empty() {
-                        candidate.allowed_connection_ids = meta.allowed_connection_ids.clone();
-                    }
-                }
-                out.push(StepGroup {
-                    weight: candidate.weight,
-                    order_locked: roster_locked,
-                    candidates: vec![candidate],
-                });
-            }
-            continue;
-        }
-
         if !is_provider {
-            if let Some(nested) = combo_reference(state, spec_name) {
-                if chain.iter().any(|name| name == spec_name) {
-                    tracing::warn!(combo = %combo_name, step = %spec, "combo step would form a cycle; skipped");
+            if let Some(canonical) = canonical_auto_name(spec_name) {
+                // The roster is built once per expansion and memoised
+                // on the context; each occurrence clones only what it
+                // materialises, so per-occurrence weight/metadata
+                // never leaks back. Checking it before the depth cap
+                // costs that one memoised build: an empty roster
+                // yields nothing at any depth, so depth-blocking it
+                // drops nothing and is not truncation.
+                let roster = ctx.auto_roster(state, canonical);
+                if roster.is_empty() {
                     continue;
                 }
                 if depth >= MAX_COMBO_DEPTH {
-                    tracing::warn!(combo = %combo_name, step = %spec, "combo step exceeds the nesting depth; skipped");
+                    if ctx.warn_once() {
+                        tracing::warn!(combo = %combo_name, step = %spec, "combo step exceeds the nesting depth; skipped");
+                    }
+                    ctx.truncated = true;
                     if let Some(last) = out.last_mut().and_then(|g| g.candidates.last_mut()) {
                         last.expansion_truncated = true;
                     }
                     continue;
                 }
-                chain.push(spec_name.to_string());
+                // The scored free roster's order *is* its ranking: mark
+                // those candidates so the enclosing combo's strategy
+                // cannot rotate or shuffle them away (only this step,
+                // not the whole combo).
+                let roster_locked = canonical == "auto/free";
+                let roster_len = roster.len().max(1) as f64;
+                for roster_candidate in roster.iter() {
+                    if ctx.candidates_left == 0 {
+                        // Roster candidates remain unmaterialised:
+                        // truncation, even when this auto step is the
+                        // last spec and the outer cap check never runs.
+                        ctx.truncated = true;
+                        if let Some(last) =
+                            out.last_mut().and_then(|g| g.candidates.last_mut())
+                        {
+                            last.expansion_truncated = true;
+                        }
+                        break;
+                    }
+                    // Charge the roster scan itself, not only what
+                    // materialises, or repeated auto steps examine the
+                    // whole roster per occurrence for free.
+                    if !ctx.charge(1) {
+                        if ctx.warn_once() {
+                            tracing::warn!(combo = %combo_name, "combo expansion visit budget exhausted; remaining steps skipped");
+                        }
+                        if let Some(last) =
+                            out.last_mut().and_then(|g| g.candidates.last_mut())
+                        {
+                            last.expansion_truncated = true;
+                        }
+                        break 'specs;
+                    }
+                    ctx.candidates_left -= 1;
+                    let mut candidate = roster_candidate.clone();
+                    candidate.weight *= weight / roster_len;
+                    candidate.combo = Some(combo_name.to_string());
+                    candidate.order_locked = roster_locked;
+                    if let Some(meta) = meta {
+                        candidate.hidden |= meta.hidden;
+                        candidate.quota_only |= meta.fallback_only_on_quota_exhaustion;
+                        if candidate.label.is_none() {
+                            candidate.label = meta.label.clone();
+                        }
+                        if candidate.pinned_connection_id.is_none() {
+                            candidate.pinned_connection_id = meta.connection_id.clone();
+                        }
+                        // Innermost subset wins: an outer step's subset only
+                        // applies when the expanded candidate carries none.
+                        if candidate.allowed_connection_ids.is_empty() {
+                            candidate.allowed_connection_ids = meta.allowed_connection_ids.clone();
+                        }
+                    }
+                    out.push(StepGroup {
+                        weight: candidate.weight,
+                        order_locked: roster_locked,
+                        candidates: vec![candidate],
+                    });
+                }
+                continue;
+            }
+
+            // Chain membership is decided by the canonical (bare)
+            // name alone, before the index lookup — the same
+            // spelling the index lookup and configured expansion
+            // use, so `A` and `combo/A` are one chain entry, not
+            // two levels of recursion before the cycle is seen.
+            let bare = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
+            if chain
+                .iter()
+                .any(|name| name.strip_prefix("combo/").unwrap_or(name) == bare)
+            {
+                if ctx.warn_once() {
+                    tracing::warn!(combo = %combo_name, step = %spec, "combo step would form a cycle; skipped");
+                }
+                // Not truncation (see `ExpansionCtx::truncated`): the
+                // ancestor already expanding this combo fields its
+                // members, so nothing is dropped from the unfolding.
+                continue;
+            }
+            if let Some(nested) = ctx.combo(state, spec_name) {
+                // An empty inner combo yields nothing at any depth,
+                // so depth-blocking it drops nothing. A non-empty
+                // inner past the depth cap stays truncation even if
+                // its steps would all prune: probing that would
+                // recurse past the bound that keeps planted chains
+                // off the stack.
+                if nested.providers.is_empty() {
+                    continue;
+                }
+                if depth >= MAX_COMBO_DEPTH {
+                    if ctx.warn_once() {
+                        tracing::warn!(combo = %combo_name, step = %spec, "combo step exceeds the nesting depth; skipped");
+                    }
+                    ctx.truncated = true;
+                    if let Some(last) = out.last_mut().and_then(|g| g.candidates.last_mut()) {
+                        last.expansion_truncated = true;
+                    }
+                    continue;
+                }
+                chain.push(bare.to_string());
                 let inner = expand_groups_budgeted(
                     state,
                     &nested.providers,
@@ -3547,10 +4382,9 @@ fn expand_groups_budgeted(
                     depth + 1,
                     chain,
                     combo_name,
-                    fit,
                     features,
                     affinity,
-                    budget,
+                    ctx,
                 );
                 chain.pop();
                 // The nested combo's own strategy orders its members first;
@@ -3620,15 +4454,31 @@ fn expand_groups_budgeted(
         // (`cf/model`); the candidate carries the canonical provider.
         // Combo/auto steps already expanded above, so this only ever
         // rewrites a leaf provider token.
-        let provider = state.resolve_provider_token(&provider);
+        let provider = ctx.resolve_provider_token(state, &provider);
         // Naming a local lane in a combo is not itself the opt-in: without
         // an enabled connection/credential for it the step is dropped, so
         // an imported or stale combo cannot dial loopback on its own.
-        if !local_lane_opted_in(state, &provider) {
+        // Judged against the context's memoised keyed-provider set, so
+        // a diamond of pruned local steps pays one store scan total.
+        if !ctx.local_lane_opted_in(state, &provider) {
             tracing::debug!(combo = %combo_name, step = %spec, "local lane has no enabled connection/credential; skipped");
             continue;
         }
-        *budget = budget.saturating_sub(1);
+        // Materialisation point for the candidate cap: only a leaf
+        // that would actually field a candidate past the cap is
+        // truncation. Pruned/cycle/empty specs after an exact fit
+        // never reach here, so they complete the unfolding whole.
+        if ctx.candidates_left == 0 {
+            if ctx.warn_once() {
+                tracing::warn!(combo = %combo_name, "combo expansion candidate cap reached; remaining steps skipped");
+            }
+            ctx.truncated = true;
+            if let Some(last) = out.last_mut().and_then(|g| g.candidates.last_mut()) {
+                last.expansion_truncated = true;
+            }
+            break;
+        }
+        ctx.candidates_left -= 1;
         out.push(StepGroup {
             weight,
             order_locked: false,
@@ -3766,14 +4616,23 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
     // free branch already falls back to its unfiltered chain for exactly this
     // reason; the paid `auto/*` branch needs the same, so the caller's own
     // fit test can report `context_length_exceeded` instead.
+    // One grouped connection scan for every keyed provider, shared
+    // by both build passes: `models_for_provider` per provider
+    // rescanned the whole store per provider, and the per-model
+    // `model_is_hidden` filter rescanned it again per model even
+    // though the grouped lists already exclude hidden models.
+    let providers = state.providers_with_keys();
+    let models_by_provider = state.models_for_providers(&providers);
     let build = |fit: Option<RequestFit>| -> Vec<Candidate> {
         let mut out: Vec<Candidate> = Vec::new();
-        for provider in state.providers_with_keys() {
-            let models: Vec<String> = state
-                .models_for_provider(&provider)
-                .into_iter()
-                .filter(|model| !state.model_is_hidden(&provider, model))
-                .filter(|model| candidate_fits(state, &provider, model, fit))
+        for provider in &providers {
+            let models: Vec<String> = models_by_provider
+                .get(provider)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter(|model| candidate_fits(state, provider, model, fit))
+                .cloned()
                 .collect();
             if models.is_empty() {
                 // No model of this provider can hold the request: proposing one
@@ -3781,11 +4640,11 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
                 continue;
             }
             // Rank by context width, then name, and take the provider's best.
-            let Some(model) = rank_models(state, &provider, models).into_iter().next() else {
+            let Some(model) = rank_models(state, provider, models).into_iter().next() else {
                 continue;
             };
             out.push(Candidate {
-                provider,
+                provider: provider.clone(),
                 model,
                 combo: Some(model_str.to_string()),
                 position: out.len(),
@@ -3827,17 +4686,18 @@ pub fn auto_usage_contains(state: &AppState, canonical: &str, provider: &str) ->
     if !state.providers_with_keys().iter().any(|id| id == provider) {
         return false;
     }
+    // models_for_provider already excludes exactly the hidden
+    // models model_is_hidden rescanned the store for per model
+    // (the enabled connections' hidden_models union for this
+    // provider), so no per-model hidden check remains.
     let models = state.models_for_provider(provider);
     if canonical == "auto/free" {
         let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
-        models.iter().any(|model| {
-            !state.model_is_hidden(provider, model)
-                && is_free_model_with(&merged_free, provider, model)
-        })
-    } else {
         models
             .iter()
-            .any(|model| !state.model_is_hidden(provider, model))
+            .any(|model| is_free_model_with(&merged_free, provider, model))
+    } else {
+        !models.is_empty()
     }
 }
 
@@ -3970,11 +4830,14 @@ pub fn rank_models(state: &AppState, provider: &str, models: Vec<String>) -> Vec
 pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
     let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
     let mut pool: Vec<(String, String)> = Vec::new();
-    for provider in state.providers_with_keys() {
-        for model in state.models_for_provider(&provider) {
-            if is_free_model_with(&merged_free, &provider, &model)
-                && !state.model_is_hidden(&provider, &model)
-            {
+    // One grouped connection scan for every keyed provider, not a
+    // store rescan per provider plus one per model for the hidden
+    // check the grouped lists already applied.
+    let providers = state.providers_with_keys();
+    let mut models_by_provider = state.models_for_providers(&providers);
+    for provider in providers {
+        for model in models_by_provider.remove(&provider).unwrap_or_default() {
+            if is_free_model_with(&merged_free, &provider, &model) {
                 pool.push((provider.clone(), model));
             }
         }
@@ -4185,11 +5048,22 @@ pub fn resolve_candidates_with_affinity(
     // mirror there.
     let (named, rest): (Vec<_>, Vec<_>) =
         ordered.partition(|(name, _, providers, _, _)| is_named(name) && !providers.is_empty());
+    // One expansion context for every root this request tries:
+    // named mirrors and bare-model claimants alike. A fresh budget
+    // per root let N planted diamond roots burn N budgets (and N
+    // store snapshots) on one request before a healthy root — or
+    // the bare-provider fallback — was ever reached.
+    let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS).with_fit(fit);
     if !named.is_empty() {
         for (name, strategy, providers, models, targets) in &named {
+            // No root can field a candidate without a visit to
+            // charge its first spec against.
+            if ctx.visits_left == 0 {
+                break;
+            }
             if let Some(cands) = candidates_for_combo(
-                state, name, *strategy, providers, models, targets, model_str, &parsed, fit,
-                features, affinity,
+                state, name, *strategy, providers, models, targets, model_str, &parsed,
+                features, affinity, &mut ctx,
             ) {
                 return cands;
             }
@@ -4205,9 +5079,12 @@ pub fn resolve_candidates_with_affinity(
         return Vec::new();
     }
     for (name, strategy, providers, models, targets) in rest {
+        if ctx.visits_left == 0 {
+            break;
+        }
         if let Some(cands) = candidates_for_combo(
-            state, name, strategy, providers, models, targets, model_str, &parsed, fit, features,
-            affinity,
+            state, name, strategy, providers, models, targets, model_str, &parsed, features,
+            affinity, &mut ctx,
         ) {
             return cands;
         }
@@ -4265,13 +5142,16 @@ pub fn resolve_candidates_with_affinity(
     }
 
     // 3) bare unknown model: every keyed provider advertising it (hidden
-    // models excluded, same as combo dispatch)
-    for id in state.providers_with_keys() {
-        let advertises = state
-            .models_for_provider(&id)
-            .iter()
-            .any(|m| m == &parsed.model);
-        if advertises && !state.model_is_hidden(&id, &parsed.model) {
+    // models excluded by the grouped lists, same as combo dispatch).
+    // One grouped connection scan, not a store rescan per provider
+    // plus a hidden-check rescan per advertising provider.
+    let providers = state.providers_with_keys();
+    let models_by_provider = state.models_for_providers(&providers);
+    for id in providers {
+        let advertises = models_by_provider
+            .get(&id)
+            .is_some_and(|models| models.iter().any(|m| m == &parsed.model));
+        if advertises {
             out.push(Candidate {
                 provider: id,
                 model: parsed.model.clone(),
@@ -4326,6 +5206,7 @@ pub fn resolve_unsaved_combo(state: &AppState, combo: &ManagedCombo) -> Vec<Cand
         return Vec::new();
     }
     let parsed = parse_with_registry(state, name);
+    let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
     candidates_for_combo(
         state,
         name,
@@ -4337,7 +5218,7 @@ pub fn resolve_unsaved_combo(state: &AppState, combo: &ManagedCombo) -> Vec<Cand
         &parsed,
         None,
         None,
-        None,
+        &mut ctx,
     )
     .unwrap_or_default()
 }
@@ -4386,6 +5267,23 @@ pub fn combo_step_skip_reasons(
     } else {
         combo.targets.clone()
     };
+    // Known nested-combo names, snapshotted once: the unknown-step
+    // verdict only needs existence (enabled managed, or config —
+    // the same set nested expansion can resolve), but looking it up
+    // per step cloned the whole managed store per step, so a dry-run
+    // of a 1024-step combo paid 1024 store clones. Provider-token
+    // resolution is memoised per token for the same reason, as in
+    // expansion: its dynamic fallback scans known provider ids.
+    let known_combos: std::collections::HashSet<String> = state
+        .combos
+        .list()
+        .into_iter()
+        .filter(|c| c.enabled)
+        .map(|c| c.name)
+        .chain(state.config.combos.iter().map(|c| c.name.clone()))
+        .collect();
+    let mut resolved_tokens: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for (step_index, step) in steps.iter().enumerate() {
         let spec = step.target.trim();
         if spec.is_empty() {
@@ -4410,20 +5308,22 @@ pub fn combo_step_skip_reasons(
             reasons.push("self-reference (skipped at dispatch)".to_string());
         }
         let (provider, model, _) = parse_provider_spec(spec);
+        let resolved_provider = resolved_tokens
+            .entry(provider.clone())
+            .or_insert_with(|| state.resolve_provider_token(&provider))
+            .clone();
         let is_leaf = state.registry.contains(&provider)
-            || state
-                .registry
-                .contains(&state.resolve_provider_token(&provider));
+            || state.registry.contains(&resolved_provider);
         if !is_leaf
             && !AUTO_COMBO_NAMES.contains(&bare)
-            && combo_reference(state, bare).is_none()
+            && !known_combos.contains(nested_name)
             && nested_name != combo.name.trim()
         {
             reasons.push("unknown provider or combo".to_string());
         }
         if is_leaf {
             if let Some(model) = &model {
-                let provider = state.resolve_provider_token(&provider);
+                let provider = resolved_provider;
                 if state.model_is_hidden(&provider, model) {
                     reasons.push("model hidden".to_string());
                 }
@@ -5646,6 +6546,144 @@ mod tests {
         }
     }
 
+    /// Grouped-scan characterization: the auto, free, and bare-model
+    /// provider loops now share one grouped model scan whose lists
+    /// already exclude hidden models, instead of rescanning per
+    /// provider and per model. A model hidden on one provider must
+    /// stay out of every chain for that provider while the sibling
+    /// provider advertising the same id still fields it.
+    #[test]
+    fn grouped_provider_loops_still_exclude_hidden_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Isolate the fixture from the built-in free lane and the
+        // registry seeds: `for_tests` pins the lane on, and its
+        // catalogued free models (plus groq/openai seed models)
+        // outrank the unknown-context `zz-` ids, so the capped
+        // free pool filled its 12 slots before groq's copy was
+        // reached and the presence assertion below judged catalog
+        // contents, not hidden-model exclusion. A synced list is
+        // authoritative, so each provider fields exactly its two
+        // declared ids.
+        *state.free_lane_opt_in.write().unwrap() =
+            crate::opencode_free::FreeLaneOptIn::disabled();
+        for (provider, hidden) in [
+            ("openai", vec!["zz-shared-hidden-free".to_string()]),
+            ("groq", Vec::new()),
+        ] {
+            state
+                .provider_connections
+                .upsert(crate::server::providers_admin::ProviderConnection {
+                    id: format!("grouped-{provider}"),
+                    provider: provider.into(),
+                    api_key: Some("k".into()),
+                    model_list: vec![
+                        "zz-shared-visible".into(),
+                        "zz-shared-hidden-free".into(),
+                    ],
+                    synced_at_ms: 1,
+                    hidden_models: hidden,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        // Bare model: both providers advertise the visible id; only
+        // groq fields the id openai hides.
+        let visible = resolve_candidates(&state, "zz-shared-visible");
+        let visible_providers: Vec<&str> =
+            visible.iter().map(|c| c.provider.as_str()).collect();
+        assert_eq!(visible_providers, vec!["groq", "openai"], "{visible:?}");
+        let hidden = resolve_candidates(&state, "zz-shared-hidden-free");
+        let hidden_providers: Vec<&str> =
+            hidden.iter().map(|c| c.provider.as_str()).collect();
+        assert_eq!(hidden_providers, vec!["groq"], "{hidden:?}");
+        // Auto roster: one candidate per keyed provider. The hide
+        // is openai-local, so openai must field its visible id;
+        // groq, which does not hide the `-free` id, may field it.
+        let auto = resolve_candidates(&state, "auto/best");
+        assert!(
+            auto.iter().any(|c| c.provider == "openai"
+                && c.model == "zz-shared-visible"),
+            "{auto:?}"
+        );
+        assert!(
+            !auto.iter().any(|c| c.provider == "openai"
+                && c.model == "zz-shared-hidden-free"),
+            "{auto:?}"
+        );
+        for provider in ["groq", "openai"] {
+            assert!(
+                auto.iter().any(|c| c.provider == provider),
+                "{provider} missing from auto roster: {auto:?}"
+            );
+        }
+        // Free pool: groq's `-free` id is in, openai's hidden copy out.
+        let free = free_candidates(&state, "auto/free");
+        assert!(
+            free.iter()
+                .any(|c| c.provider == "groq" && c.model == "zz-shared-hidden-free"),
+            "{free:?}"
+        );
+        assert!(
+            !free.iter().any(|c| c.provider == "openai"
+                && c.model == "zz-shared-hidden-free"),
+            "{free:?}"
+        );
+    }
+
+    /// auto_usage_contains characterization: the model list it
+    /// judges already excludes hidden models, so dropping the
+    /// per-model hidden rescan changes nothing — a provider whose
+    /// only (synced) model is hidden serves neither auto roster, a
+    /// visible `-free` model serves both, a visible paid-only model
+    /// serves `auto/best` but not `auto/free`, and an unkeyed
+    /// provider serves neither.
+    #[test]
+    fn auto_usage_contains_still_excludes_hidden_only_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (provider, model, hidden) in [
+            ("openai", "zz-usage-hidden-free", true),
+            ("groq", "zz-usage-hidden-free", false),
+            ("anthropic", "zz-usage-paid", false),
+        ] {
+            state
+                .provider_connections
+                .upsert(crate::server::providers_admin::ProviderConnection {
+                    id: format!("usage-{provider}"),
+                    provider: provider.into(),
+                    api_key: Some("k".into()),
+                    model_list: vec![model.into()],
+                    synced_at_ms: 1,
+                    hidden_models: if hidden {
+                        vec![model.into()]
+                    } else {
+                        Vec::new()
+                    },
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(!auto_usage_contains(&state, "auto/best", "openai"));
+        assert!(!auto_usage_contains(&state, "auto/free", "openai"));
+        assert!(auto_usage_contains(&state, "auto/best", "groq"));
+        assert!(auto_usage_contains(&state, "auto/free", "groq"));
+        assert!(auto_usage_contains(&state, "auto/best", "anthropic"));
+        assert!(!auto_usage_contains(&state, "auto/free", "anthropic"));
+        assert!(!auto_usage_contains(
+            &state,
+            "auto/best",
+            "zz-no-such-provider"
+        ));
+        assert!(!auto_usage_contains(
+            &state,
+            "auto/free",
+            "zz-no-such-provider"
+        ));
+    }
+
     #[test]
     fn both_free_ids_resolve_to_the_same_scored_chain() {
         let _roster = crate::opencode_free::test_lock();
@@ -6617,6 +7655,89 @@ mod tests {
     }
 
     #[test]
+    fn truth_snapshot_shares_roster_but_judges_live_gates_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let account = |id: &str| crate::state::AccountCredential {
+            free_lane_account: false,
+            connection_id: id.into(),
+            name: id.into(),
+            api_key: Some(format!("sk-{id}")),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: None,
+        };
+        state.refresh_account_pool("openai", vec![account("conn-a"), account("conn-b")]);
+        let candidate = |model: &str, pin: Option<&str>, allowed: Vec<&str>| Candidate {
+            provider: "openai".into(),
+            model: model.into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+            pinned_connection_id: pin.map(str::to_string),
+            allowed_connection_ids: allowed.into_iter().map(str::to_string).collect(),
+            expansion_truncated: false,
+            promoted_over_blocked: false,
+        };
+        let lane_ids = |truth: &CandidateTruth| {
+            truth
+                .lanes
+                .iter()
+                .map(|lane| lane.lane.connection_id.clone())
+                .collect::<Vec<_>>()
+        };
+        // Same verdicts as fresh truth for every restriction shape
+        // sharing the provider, including a pin with no lane whose
+        // reason resolves through the snapshot.
+        let snapshot = CandidateTruthSnapshot::new();
+        for cand in [
+            candidate("gpt-4o", None, Vec::new()),
+            candidate("gpt-4o-mini", Some("conn-b"), Vec::new()),
+            candidate("gpt-4o", None, vec!["conn-a"]),
+            candidate("gpt-4o", Some("missing"), Vec::new()),
+        ] {
+            let fresh = candidate_truth(&state, &cand);
+            let shared = candidate_truth_in(&state, &cand, &snapshot);
+            assert_eq!(lane_ids(&shared), lane_ids(&fresh), "{cand:?}");
+            assert_eq!(shared.serviceable(), fresh.serviceable(), "{cand:?}");
+            assert_eq!(shared.skip_reason(), fresh.skip_reason(), "{cand:?}");
+            assert_eq!(shared.disposition(), fresh.disposition(), "{cand:?}");
+        }
+        // The roster is pinned for the snapshot's call: a pool edit
+        // mid-poll does not mix two rosters into one payload, while
+        // fresh truth (the next poll / dispatch) sees the new pool.
+        state.refresh_account_pool("openai", vec![account("conn-c")]);
+        let shared = candidate_truth_in(&state, &candidate("gpt-4o", None, Vec::new()), &snapshot);
+        assert_eq!(
+            lane_ids(&shared),
+            vec![Some("conn-a".to_string()), Some("conn-b".to_string())]
+        );
+        let fresh = candidate_truth(&state, &candidate("gpt-4o", None, Vec::new()));
+        assert_eq!(lane_ids(&fresh), vec![Some("conn-c".to_string())]);
+        // Live gates are not snapshotted: a circuit failure recorded
+        // after the snapshot still blocks its lanes on re-judge.
+        assert!(shared.serviceable());
+        for key in ["openai#conn-a", "openai#conn-b"] {
+            state.circuits.record_failure(
+                key,
+                crate::errors::FailureKind::RateLimit,
+                false,
+                crate::registry::AuthType::ApiKey,
+            );
+        }
+        let shared = candidate_truth_in(&state, &candidate("gpt-4o", None, Vec::new()), &snapshot);
+        assert!(!shared.serviceable());
+        assert_eq!(shared.disposition(), DispatchDisposition::SoftSkip);
+    }
+
+    #[test]
     fn candidate_identity_distinguishes_sibling_pins_not_duplicates() {
         let base = Candidate {
             provider: "openai".into(),
@@ -6852,6 +7973,77 @@ mod tests {
     }
 
     #[test]
+    fn candidate_promoted_over_blocked_predecessor_is_marked_fallback() {
+        // Lane-truth partition moves a serviceable candidate ahead
+        // of a blocked predecessor in strategy order: whoever then
+        // serves is fallback, even though the blocked head was
+        // never attempted. chat_core ORs this flag into
+        // candidate_is_fallback.
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let account = |id: &str| crate::state::AccountCredential {
+            free_lane_account: false,
+            connection_id: id.into(),
+            name: id.into(),
+            api_key: Some(format!("test-key-{id}")),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: None,
+        };
+        state.refresh_account_pool("openai", vec![account("conn-a"), account("conn-b")]);
+        state.circuits.record_account_model_failure(
+            "openai",
+            "gpt-4o",
+            "openai#conn-a",
+            crate::errors::FailureKind::RateLimit,
+            false,
+        );
+        let pin = |id: &str| Candidate {
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+            pinned_connection_id: Some(id.into()),
+            allowed_connection_ids: Vec::new(),
+            expansion_truncated: false,
+            promoted_over_blocked: false,
+        };
+        let ordered = order_candidates(
+            &state,
+            "priority",
+            vec![pin("conn-a"), pin("conn-b")],
+        );
+        assert_eq!(ordered[0].pinned_connection_id.as_deref(), Some("conn-b"));
+        assert!(
+            ordered[0].promoted_over_blocked,
+            "fresh pin promoted over the blocked head serves as fallback"
+        );
+        assert!(
+            !ordered[1].promoted_over_blocked,
+            "the blocked candidate itself was promoted over nobody"
+        );
+        // Declared fresh-first: no promotion, no fallback mark.
+        let ordered = order_candidates(
+            &state,
+            "priority",
+            vec![pin("conn-b"), pin("conn-a")],
+        );
+        assert_eq!(ordered[0].pinned_connection_id.as_deref(), Some("conn-b"));
+        assert!(
+            !ordered[0].promoted_over_blocked,
+            "first choice serving first is not fallback"
+        );
+    }
+
+    #[test]
     fn subscription_provider_reading_never_gates_a_fresh_managed_pin() {
         let _guard = crate::opencode_quota::serial_test_guard();
         let dir = tempfile::tempdir().unwrap();
@@ -6923,6 +8115,18 @@ mod tests {
     fn an_unsaved_combo_dry_runs_with_skip_reasons_and_stores_nothing() {
         use crate::server::combos_admin::{ComboTarget, ManagedCombo};
         let state = AppState::for_tests(Vec::new(), None);
+        // Nested-name verdicts come from one snapshot of enabled
+        // managed + config names: an enabled nested combo (either
+        // spelling) is known, a disabled-only name is not.
+        managed_combo_unchecked(&state, "known-nested", vec!["openai/gpt-4o".into()]);
+        state.combos.seed_unchecked_for_tests(ManagedCombo {
+            id: "combo_test_disabled-nested".into(),
+            name: "disabled-nested".into(),
+            strategy: Some("priority".into()),
+            providers: vec!["openai/gpt-4o".into()],
+            enabled: false,
+            ..Default::default()
+        });
         let step = |spec: &str, enabled: bool| ComboTarget {
             target: spec.to_string(),
             enabled,
@@ -6936,6 +8140,9 @@ mod tests {
                 step("groq/llama-3.1-8b-instant", false),
                 step("draft", true),
                 step("no-such-provider/model", true),
+                step("known-nested", true),
+                step("combo/known-nested", true),
+                step("disabled-nested", true),
             ],
             max_retries: 2,
             failover_on_429: false,
@@ -6973,6 +8180,16 @@ mod tests {
         assert!(
             reason_for("no-such-provider/model").is_some_and(|r| r.contains("unknown")),
             "{reasons:?}"
+        );
+        for known in ["known-nested", "combo/known-nested"] {
+            assert!(
+                !reason_for(known).is_some_and(|r| r.contains("unknown")),
+                "{known} must be a known nested combo: {reasons:?}"
+            );
+        }
+        assert!(
+            reason_for("disabled-nested").is_some_and(|r| r.contains("unknown")),
+            "disabled-only nested name stays unknown: {reasons:?}"
         );
         assert_eq!(draft.runtime_config().max_retries, 2);
         assert!(!draft.runtime_config().failover_on_429);
@@ -7771,6 +8988,7 @@ mod target_metadata_tests {
         let out: Vec<Candidate> = expand_groups(
             &state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None,
         )
+        .0
         .into_iter()
         .flat_map(|group| group.candidates)
         .collect();
@@ -7829,6 +9047,7 @@ mod target_metadata_tests {
         let out: Vec<Candidate> = expand_groups(
             &state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None,
         )
+        .0
         .into_iter()
         .flat_map(|group| group.candidates)
         .collect();
@@ -7868,6 +9087,7 @@ mod target_metadata_tests {
         let out: Vec<Candidate> = expand_groups(
             &state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None,
         )
+        .0
         .into_iter()
         .flat_map(|group| group.candidates)
         .collect();
@@ -7900,6 +9120,7 @@ mod target_metadata_tests {
             None,
             None,
         )
+        .0
         .into_iter()
         .flat_map(|group| group.candidates)
         .collect();
@@ -8007,8 +9228,1239 @@ mod target_metadata_tests {
     }
 
     #[test]
+    fn round_robin_nonpositive_weight_never_leads() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let mut zero = super::preview_guard_tests::cand("rr-zero");
+        zero.weight = 0.0;
+        let mut negative = super::preview_guard_tests::cand("rr-negative");
+        negative.weight = -5.0;
+        let mut nan = super::preview_guard_tests::cand("rr-nan");
+        nan.weight = f64::NAN;
+        let mut one = super::preview_guard_tests::cand("rr-one");
+        one.weight = 1.0;
+        for _ in 0..12 {
+            let out = order_candidates(
+                &state,
+                "round-robin",
+                vec![zero.clone(), negative.clone(), nan.clone(), one.clone()],
+            );
+            assert_eq!(out[0].provider, "rr-one", "{out:?}");
+            assert_eq!(out.len(), 4, "non-positive members stay as failover tail");
+        }
+        // All non-positive: no share declared anywhere, so rotation
+        // stays equal instead of freezing on the head.
+        let mut heads = std::collections::HashSet::new();
+        for _ in 0..4 {
+            heads.insert(
+                order_candidates(&state, "round-robin", vec![zero.clone(), negative.clone()])[0]
+                    .provider
+                    .clone(),
+            );
+        }
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        // Interleaved: rotation alone left the no-share member
+        // mid-chain, ahead of a positive member on failover.
+        let mut two = super::preview_guard_tests::cand("rr-two");
+        two.weight = 1.0;
+        let mut inf = super::preview_guard_tests::cand("rr-inf");
+        inf.weight = f64::INFINITY;
+        for _ in 0..12 {
+            let out = order_candidates(
+                &state,
+                "round-robin",
+                vec![one.clone(), zero.clone(), inf.clone(), two.clone()],
+            );
+            assert!(
+                ["rr-one", "rr-two"].contains(&out[0].provider.as_str()),
+                "{out:?}"
+            );
+            assert_eq!(out[2].provider, "rr-zero", "{out:?}");
+            assert_eq!(out[3].provider, "rr-inf", "{out:?}");
+        }
+        // Locked roster blocks bypass slots: a zero-weight locked
+        // member must not head the chain, and a lone unlocked
+        // zero beside a locked positive must not either. Same
+        // for the weighted draw.
+        let mut locked_zero = zero.clone();
+        locked_zero.order_locked = true;
+        let mut locked_one = one.clone();
+        locked_one.order_locked = true;
+        for strategy in ["round-robin", "weighted"] {
+            for _ in 0..12 {
+                let out = order_candidates(
+                    &state,
+                    strategy,
+                    vec![locked_zero.clone(), one.clone()],
+                );
+                assert_eq!(out[0].provider, "rr-one", "{strategy} {out:?}");
+                assert_eq!(out[1].provider, "rr-zero", "{strategy} {out:?}");
+                let out = order_candidates(
+                    &state,
+                    strategy,
+                    vec![zero.clone(), locked_one.clone()],
+                );
+                assert_eq!(out[0].provider, "rr-one", "{strategy} {out:?}");
+                assert_eq!(out[1].provider, "rr-zero", "{strategy} {out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn free_name_covers_colon_and_slash_spellings() {
         assert!(is_free_name("vendor/model:free"));
         assert!(is_free_name("vendor/model/free"));
+    }
+}
+
+#[cfg(test)]
+mod expansion_budget_tests {
+    use super::*;
+    use crate::config::ComboConfig;
+
+    fn seed(state: &AppState, name: &str, providers: Vec<String>, targets: Vec<ComboTarget>) {
+        seed_id(state, &format!("combo_test_{name}"), name, providers, targets);
+    }
+
+    fn seed_id(
+        state: &AppState,
+        id: &str,
+        name: &str,
+        providers: Vec<String>,
+        targets: Vec<ComboTarget>,
+    ) {
+        state.combos.seed_unchecked_for_tests(ManagedCombo {
+            id: id.to_string(),
+            name: name.to_string(),
+            strategy: Some("priority".into()),
+            providers,
+            models: vec![],
+            targets,
+            enabled: true,
+            ..Default::default()
+        });
+    }
+
+    fn seed_declaring(
+        state: &AppState,
+        name: &str,
+        providers: Vec<String>,
+        models: Vec<String>,
+    ) {
+        state.combos.seed_unchecked_for_tests(ManagedCombo {
+            id: format!("combo_test_{name}"),
+            name: name.to_string(),
+            strategy: Some("priority".into()),
+            providers,
+            models,
+            targets: vec![],
+            enabled: true,
+            ..Default::default()
+        });
+    }
+
+    fn dispatch(
+        state: &AppState,
+        specs: &[String],
+        visit_limit: usize,
+    ) -> (Vec<StepGroup>, ExpansionCtx) {
+        let mut ctx = ExpansionCtx::new(visit_limit);
+        let mut chain = vec!["top".to_string()];
+        let groups = expand_groups_budgeted(
+            state,
+            specs,
+            &[],
+            "m",
+            0,
+            &mut chain,
+            "top",
+            None,
+            None,
+            &mut ctx,
+        );
+        (groups, ctx)
+    }
+
+    fn flat(groups: Vec<StepGroup>) -> Vec<Candidate> {
+        groups
+            .into_iter()
+            .flat_map(|group| group.candidates)
+            .collect()
+    }
+
+    fn configured(
+        state: &AppState,
+        specs: &[String],
+        visit_limit: usize,
+    ) -> (ConfiguredMembers, ExpansionCtx) {
+        let mut ctx = ExpansionCtx::new(visit_limit);
+        let mut out = ConfiguredMembers {
+            members: Vec::new(),
+            unprovable: false,
+            seen: std::collections::HashSet::new(),
+        };
+        let mut chain = vec!["top".to_string()];
+        expand_configured(
+            state,
+            &mut specs.iter().map(|spec| spec.as_str()),
+            "top",
+            0,
+            &mut chain,
+            &mut out,
+            &mut ctx,
+        );
+        (out, ctx)
+    }
+
+    fn repeat(spec: &str, n: usize) -> Vec<String> {
+        vec![spec.to_string(); n]
+    }
+
+    /// The depth-blocked diamond: every level names the next eight
+    /// times, the real leaf sits past the depth cap, so dispatch
+    /// materialises nothing to charge the candidate cap against.
+    /// Pre-fix this was ~8^8 spec iterations; the visit budget stops
+    /// it at the constant and truncation is honest. Configured denies
+    /// via `unprovable`.
+    #[test]
+    fn depth_blocked_diamond_is_visit_bounded_in_both_expanders() {
+        let state = AppState::for_tests(Vec::new(), None);
+        for level in 0..9 {
+            seed(
+                &state,
+                &format!("dag-l{level}"),
+                repeat(&format!("dag-l{}", level + 1), 8),
+                vec![],
+            );
+        }
+        seed(&state, "dag-l9", repeat("openai/leaf", 8), vec![]);
+
+        let (groups, ctx) = dispatch(&state, &repeat("dag-l1", 8), MAX_EXPANSION_VISITS);
+        assert!(groups.is_empty(), "{groups:?}");
+        assert!(ctx.truncated, "visit exhaustion must be honest");
+        assert!(
+            ctx.visits_used <= MAX_EXPANSION_VISITS,
+            "visits {} over budget",
+            ctx.visits_used
+        );
+        assert!(resolve_candidates(&state, "dag-l0").is_empty());
+
+        let members = configured_members(&state, "dag-l0").expect("named combo");
+        assert!(members.unprovable, "configured diamond must deny");
+    }
+
+    /// Root attempts share one visit budget per request: a fresh
+    /// budget per root let N planted diamond roots (named mirrors
+    /// or bare-model claimants) burn N budgets and N store
+    /// snapshots before a healthy root was reached. Exhaustion
+    /// fails closed for later roots; a small empty root ahead of a
+    /// healthy one still serves.
+    #[test]
+    fn root_attempts_share_one_visit_budget() {
+        // Small empty claimant first: healthy claimant still serves.
+        let state = AppState::for_tests(Vec::new(), None);
+        seed_declaring(
+            &state,
+            "empty-root",
+            vec!["nosuch/m".into()],
+            vec!["claimed-model".into()],
+        );
+        seed_declaring(
+            &state,
+            "healthy-root",
+            vec!["openai/claimed-model".into()],
+            vec!["claimed-model".into()],
+        );
+        let candidates = resolve_candidates(&state, "claimed-model");
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].provider, "openai");
+        assert!(!candidates[0].expansion_truncated);
+
+        // Diamond claimants burn the shared budget: the healthy
+        // claimant behind them is never reached (pre-fix each root
+        // got a fresh budget and the healthy root served).
+        let state = AppState::for_tests(Vec::new(), None);
+        for level in 0..9 {
+            seed(
+                &state,
+                &format!("dag-l{level}"),
+                repeat(&format!("dag-l{}", level + 1), 8),
+                vec![],
+            );
+        }
+        seed(&state, "dag-l9", repeat("openai/leaf", 8), vec![]);
+        for i in 0..4 {
+            seed_declaring(
+                &state,
+                &format!("diamond-root-{i}"),
+                repeat("dag-l1", 8),
+                vec!["claimed-model".into()],
+            );
+        }
+        seed_declaring(
+            &state,
+            "healthy-root",
+            vec!["openai/claimed-model".into()],
+            vec!["claimed-model".into()],
+        );
+        assert!(
+            resolve_candidates(&state, "claimed-model").is_empty(),
+            "shared budget exhausted by diamond roots must fail closed"
+        );
+
+        // Same for named mirrors: diamond mirror first, healthy
+        // mirror behind it.
+        seed_id(
+            &state,
+            "combo_test_dup_diamond",
+            "dup",
+            repeat("dag-l1", 8),
+            vec![],
+        );
+        seed_id(
+            &state,
+            "combo_test_dup_healthy",
+            "dup",
+            vec!["openai/leaf".into()],
+            vec![],
+        );
+        assert!(
+            resolve_candidates(&state, "dup").is_empty(),
+            "shared budget exhausted by diamond mirror must fail closed"
+        );
+    }
+
+    /// One empty-yield variant per free-`continue` family: charging
+    /// precedes every skip, so each is bounded by the same budget
+    /// instead of each family needing its own patch.
+    #[test]
+    fn empty_yield_families_are_visit_bounded() {
+        // Schedule-inactive nested steps.
+        let state = AppState::for_tests(Vec::new(), None);
+        let now = crate::router::schedule::now_unix();
+        let clock = crate::router::schedule::local_clock("UTC", now).expect("UTC must resolve");
+        let closed = crate::router::schedule::TargetSchedule {
+            timezone: "UTC".to_string(),
+            mode: None,
+            windows: vec![crate::router::schedule::ScheduleWindow {
+                days: vec![crate::router::schedule::COMBO_SCHEDULE_DAYS[(clock.day + 3) % 7]
+                    .to_string()],
+                start: "00:00".to_string(),
+                end: "24:00".to_string(),
+            }],
+        };
+        assert!(!closed.is_active_at(now));
+        seed(
+            &state,
+            "scheduled-inner",
+            repeat("openai/m", 4),
+            (0..4)
+                .map(|_| ComboTarget {
+                    target: "openai/m".into(),
+                    enabled: true,
+                    schedule: Some(closed.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let (groups, ctx) = dispatch(&state, &repeat("scheduled-inner", 100), 40);
+        assert!(groups.is_empty() && ctx.truncated && ctx.visits_used <= 40);
+
+        // Local-lane leaves with no opt-in.
+        let state = AppState::for_tests(Vec::new(), None);
+        seed(&state, "local-inner", repeat("ollama/m", 4), vec![]);
+        let (groups, ctx) = dispatch(&state, &repeat("local-inner", 100), 40);
+        assert!(groups.is_empty() && ctx.truncated && ctx.visits_used <= 40);
+
+        // Sibling cycle re-references.
+        let state = AppState::for_tests(Vec::new(), None);
+        seed(&state, "cyc-a", repeat("cyc-b", 4), vec![]);
+        seed(&state, "cyc-b", repeat("cyc-a", 4), vec![]);
+        let (groups, ctx) = dispatch(&state, &repeat("cyc-a", 100), 60);
+        assert!(groups.is_empty() && ctx.truncated && ctx.visits_used <= 60);
+        let members = configured_members(&state, "cyc-a").expect("named combo");
+        assert!(members.unprovable, "configured cycle must deny");
+
+        // Empty inner combos, both expanders.
+        let state = AppState::for_tests(Vec::new(), None);
+        seed(&state, "empty-inner", vec![], vec![]);
+        let (groups, ctx) = dispatch(&state, &repeat("empty-inner", 100), 40);
+        assert!(groups.is_empty() && ctx.truncated && ctx.visits_used <= 40);
+        let (out, ctx) = configured(&state, &repeat("empty-inner", 100), 40);
+        assert!(out.members.is_empty() && out.unprovable && ctx.visits_used <= 40);
+    }
+
+    /// Configured union diamond (providers and targets both naming
+    /// the next level): `unprovable` returns immediately at every
+    /// level, so visits stay a tiny prefix of the full traversal.
+    #[test]
+    fn configured_union_diamond_early_outs() {
+        let state = AppState::for_tests(Vec::new(), None);
+        for level in 0..9 {
+            let next = format!("union-l{}", level + 1);
+            seed(
+                &state,
+                &format!("union-l{level}"),
+                vec![next.clone()],
+                vec![ComboTarget {
+                    target: next,
+                    enabled: true,
+                    ..Default::default()
+                }],
+            );
+        }
+        seed(
+            &state,
+            "union-l9",
+            vec!["openai/leaf".into()],
+            vec![ComboTarget {
+                target: "openai/leaf".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+        );
+        let (out, ctx) = configured(&state, &["union-l1".to_string()], MAX_EXPANSION_VISITS);
+        assert!(out.unprovable);
+        assert!(
+            ctx.visits_used <= 20,
+            "early-out must not walk the diamond: {} visits",
+            ctx.visits_used
+        );
+        let members = configured_members(&state, "union-l0").expect("named combo");
+        assert!(members.unprovable);
+    }
+
+    fn auto_state() -> AppState {
+        let mut state = AppState::for_tests(Vec::new(), None);
+        state.config.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                model_list: vec!["gpt-4o".into()],
+                ..Default::default()
+            },
+        );
+        state
+    }
+
+    /// Repeated `auto/*` steps share one roster build per expansion,
+    /// and per-occurrence weight/label mutation applies to clones:
+    /// the second occurrence must not inherit the first's metadata.
+    /// The roster scan itself is visit-charged.
+    #[test]
+    fn auto_roster_is_memoised_and_occurrence_isolated() {
+        let state = auto_state();
+        let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        let first = ctx.auto_roster(&state, "auto/best");
+        assert!(!first.is_empty(), "seeded roster must field a candidate");
+        let second = ctx.auto_roster(&state, "auto/best");
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &second),
+            "roster must be built once per expansion"
+        );
+
+        let specs = repeat("auto/best", 2);
+        let targets = vec![
+            ComboTarget {
+                target: "auto/best".into(),
+                enabled: true,
+                weight: 2.0,
+                label: Some("first".into()),
+                ..Default::default()
+            },
+            ComboTarget {
+                target: "auto/best".into(),
+                enabled: true,
+                weight: 8.0,
+                label: Some("second".into()),
+                ..Default::default()
+            },
+        ];
+        let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        let mut chain = vec!["top".to_string()];
+        let out = flat(expand_groups_budgeted(
+            &state,
+            &specs,
+            &targets,
+            "m",
+            0,
+            &mut chain,
+            "top",
+            None,
+            None,
+            &mut ctx,
+        ));
+        let roster_len = first.len();
+        assert_eq!(out.len(), roster_len * 2, "{out:?}");
+        assert!(out[..roster_len]
+            .iter()
+            .all(|c| c.label.as_deref() == Some("first")));
+        assert!(out[roster_len..]
+            .iter()
+            .all(|c| c.label.as_deref() == Some("second")));
+        let ratio = out[roster_len].weight / out[0].weight;
+        assert!((ratio - 4.0).abs() < 1e-9, "weights leaked: {out:?}");
+
+        // Scan charging: spec + roster candidate per occurrence.
+        let (groups, ctx) = dispatch(&state, &repeat("auto/best", 100), 10);
+        assert!(ctx.truncated && ctx.visits_used <= 10);
+        assert!(!groups.is_empty());
+    }
+
+    /// Benign graphs resolve exactly as before: nested weights
+    /// multiply, `combo/<name>` spelling, config-file fallback,
+    /// first enabled mirror wins, provider wins over a same-named
+    /// combo.
+    #[test]
+    fn benign_expansion_is_unchanged() {
+        let state = AppState::for_tests(
+            vec![ComboConfig {
+                name: "cfg-inner".into(),
+                strategy: Some("priority".into()),
+                providers: vec!["groq/cfg-model".into()],
+                models: vec![],
+                ..Default::default()
+            }],
+            None,
+        );
+        seed(
+            &state,
+            "weighted-inner",
+            vec!["openai/a=2".into(), "openai/b".into()],
+            vec![],
+        );
+        seed(
+            &state,
+            "weighted-top",
+            vec!["weighted-inner=3".into(), "combo/cfg-inner".into()],
+            vec![],
+        );
+        let candidates = resolve_candidates(&state, "weighted-top");
+        let got: Vec<(&str, &str, f64)> = candidates
+            .iter()
+            .map(|c| (c.provider.as_str(), c.model.as_str(), c.weight))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("openai", "a", 6.0), ("openai", "b", 3.0), ("groq", "cfg-model", 1.0)],
+            "{candidates:?}"
+        );
+        assert!(candidates.iter().all(|c| !c.expansion_truncated));
+
+        // First enabled mirror wins for nested lookup.
+        seed_id(
+            &state,
+            "combo_test_mirror_first",
+            "mirror",
+            vec!["openai/first".into()],
+            vec![],
+        );
+        seed_id(
+            &state,
+            "combo_test_mirror_second",
+            "mirror",
+            vec!["openai/second".into()],
+            vec![],
+        );
+        seed(&state, "mirror-top", vec!["mirror".into()], vec![]);
+        let candidates = resolve_candidates(&state, "mirror-top");
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].model, "first");
+
+        // A registered provider wins over a same-named combo.
+        seed(&state, "openai", vec!["groq/hijack".into()], vec![]);
+        seed(
+            &state,
+            "provider-top",
+            vec!["openai/gpt-4o".into()],
+            vec![],
+        );
+        let candidates = resolve_candidates(&state, "provider-top");
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].provider, "openai");
+        assert_eq!(candidates[0].model, "gpt-4o");
+    }
+
+    /// Legit-large graphs stay under the visit budget: the candidate
+    /// cap (not visits) truncates a 1024-step aggregator — the unified
+    /// truncation flag is set, but visits used stay far under the
+    /// budget — a configured combo at the member cap is provable, and
+    /// a shared nested combo referenced by many siblings resolves
+    /// fully.
+    #[test]
+    fn legit_large_graphs_are_not_visit_truncated() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let specs: Vec<String> = (0..1024).map(|i| format!("openai/m{i}")).collect();
+        let (groups, ctx) = dispatch(&state, &specs, MAX_EXPANSION_VISITS);
+        let out = flat(groups);
+        assert_eq!(out.len(), MAX_EXPANDED_CANDIDATES);
+        assert!(ctx.truncated, "candidate cap truncation must be honest");
+        assert!(
+            ctx.visits_used < MAX_EXPANSION_VISITS,
+            "candidate cap, not visits, truncated: {} visits",
+            ctx.visits_used
+        );
+        assert!(out.iter().any(|c| c.expansion_truncated));
+
+        seed(
+            &state,
+            "at-cap",
+            (0..MAX_CONFIGURED_MEMBERS)
+                .map(|i| format!("openai/m{i}"))
+                .collect(),
+            vec![],
+        );
+        let members = configured_members(&state, "at-cap").expect("named combo");
+        assert_eq!(members.members.len(), MAX_CONFIGURED_MEMBERS);
+        assert!(!members.unprovable);
+
+        seed(
+            &state,
+            "shared-inner",
+            (0..4).map(|i| format!("openai/s{i}")).collect(),
+            vec![],
+        );
+        let (groups, ctx) = dispatch(&state, &repeat("shared-inner", 50), MAX_EXPANSION_VISITS);
+        assert_eq!(flat(groups).len(), 200);
+        assert!(!ctx.truncated);
+        let (out, _ctx) = configured(&state, &repeat("shared-inner", 50), MAX_EXPANSION_VISITS);
+        // Configured members are distinct (provider, model) pairs:
+        // 50 occurrences of the same 4 members prove 4 members.
+        assert_eq!(out.members.len(), 4);
+        assert!(!out.unprovable);
+    }
+
+    /// Duplicate configured members count once toward the member
+    /// cap: the providers/targets union mirrors every structured
+    /// step and a repeated nested step re-fields its members, so
+    /// occurrence counting set `unprovable` (deny-whole) for combos
+    /// whose distinct members fit. Distinct members past the cap
+    /// still deny.
+    #[test]
+    fn configured_duplicates_count_once_toward_member_cap() {
+        let state = AppState::for_tests(Vec::new(), None);
+        // 64 distinct members fielded 100 times: 6,400 occurrences,
+        // past the cap, but only 64 distinct members to prove.
+        seed(
+            &state,
+            "dup-inner",
+            (0..64).map(|i| format!("openai/d{i}")).collect(),
+            vec![],
+        );
+        seed(&state, "dup-top", repeat("dup-inner", 100), vec![]);
+        let members = configured_members(&state, "dup-top").expect("named combo");
+        assert_eq!(members.members.len(), 64);
+        assert!(!members.unprovable);
+
+        // A duplicate after the distinct cap is exactly full is not
+        // a member past the cap.
+        let mut at_cap: Vec<String> = (0..MAX_CONFIGURED_MEMBERS)
+            .map(|i| format!("openai/m{i}"))
+            .collect();
+        at_cap.push("openai/m0".to_string());
+        seed(&state, "at-cap-dup", at_cap, vec![]);
+        let members = configured_members(&state, "at-cap-dup").expect("named combo");
+        assert_eq!(members.members.len(), MAX_CONFIGURED_MEMBERS);
+        assert!(!members.unprovable);
+
+        // Control: one distinct member past the cap still denies.
+        seed(
+            &state,
+            "over-cap",
+            (0..=MAX_CONFIGURED_MEMBERS)
+                .map(|i| format!("openai/m{i}"))
+                .collect(),
+            vec![],
+        );
+        let members = configured_members(&state, "over-cap").expect("named combo");
+        assert_eq!(members.members.len(), MAX_CONFIGURED_MEMBERS);
+        assert!(members.unprovable);
+    }
+
+    /// Deterministic exhaustion at an injected small limit: exactly
+    /// the declared prefix materialises, in both expanders, and the
+    /// per-call metadata-index build is charged to the same budget.
+    #[test]
+    fn small_visit_limit_bounds_both_expanders() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let specs: Vec<String> = (0..10).map(|i| format!("openai/m{i}")).collect();
+        let (groups, ctx) = dispatch(&state, &specs, 3);
+        let models: Vec<String> = flat(groups).iter().map(|c| c.model.clone()).collect();
+        assert_eq!(models, vec!["m0", "m1", "m2"]);
+        assert!(ctx.truncated && ctx.visits_used == 3);
+
+        let (out, ctx) = configured(&state, &specs, 3);
+        assert_eq!(out.members.len(), 3);
+        assert!(out.unprovable && ctx.visits_used == 3);
+
+        let targets: Vec<ComboTarget> = (0..10)
+            .map(|i| ComboTarget {
+                target: format!("openai/m{i}"),
+                enabled: true,
+                ..Default::default()
+            })
+            .collect();
+        let mut ctx = ExpansionCtx::new(5);
+        let mut chain = vec!["top".to_string()];
+        let groups = expand_groups_budgeted(
+            &state,
+            &specs[..1],
+            &targets,
+            "m",
+            0,
+            &mut chain,
+            "top",
+            None,
+            None,
+            &mut ctx,
+        );
+        assert!(groups.is_empty() && ctx.truncated && ctx.visits_used == 5);
+    }
+
+    /// Truncation honesty is one context-level flag for every source
+    /// (visit budget, candidate cap, depth), not a stamp on the last
+    /// materialised candidate: each repro below lost the stamp (or
+    /// never made one) and reached the caller silent. Every survivor
+    /// set must carry `expansion_truncated`.
+    #[test]
+    fn cap_and_depth_truncation_survives_filtering() {
+        // Auto-roster overflow as the last step: the roster loop used
+        // to break on the cap without stamping, and with no spec after
+        // it the outer cap check never ran.
+        let mut state = auto_state();
+        state.config.credentials.insert(
+            "groq".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                model_list: vec!["llama-x".into()],
+                ..Default::default()
+            },
+        );
+        let mut probe = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        assert!(
+            probe.auto_roster(&state, "auto/best").len() >= 2,
+            "roster must overflow the one remaining candidate slot"
+        );
+        let mut specs: Vec<String> = (0..MAX_EXPANDED_CANDIDATES - 1)
+            .map(|i| format!("openai/m{i}"))
+            .collect();
+        specs.push("auto/best".into());
+        seed(&state, "roster-overflow", specs, vec![]);
+        let out = resolve_candidates(&state, "roster-overflow");
+        assert_eq!(out.len(), MAX_EXPANDED_CANDIDATES, "{out:?}");
+        assert!(
+            out.iter().any(|c| c.expansion_truncated),
+            "roster overflow must not be silent"
+        );
+
+        // Depth drop with empty `out`, then a leaf: the stamp used to
+        // land on `out.last_mut()` — nothing — and the leaf resolved
+        // unstamped.
+        let state = AppState::for_tests(Vec::new(), None);
+        for level in 0..8 {
+            seed(
+                &state,
+                &format!("deep-{level}"),
+                vec![format!("deep-{}", level + 1)],
+                vec![],
+            );
+        }
+        seed(&state, "deep-8", vec!["openai/deep-leaf".into()], vec![]);
+        seed(
+            &state,
+            "depth-first",
+            vec!["deep-0".into(), "openai/leaf".into()],
+            vec![],
+        );
+        let out = resolve_candidates(&state, "depth-first");
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].model, "leaf");
+        assert!(
+            out[0].expansion_truncated,
+            "depth drop before the leaf must not be silent"
+        );
+
+        // Stamped duplicate deduped away: cap stamp lands on the
+        // second `openai/a`, dedupe merges it into the first.
+        let state = AppState::for_tests(Vec::new(), None);
+        let mut specs = vec!["openai/a".to_string()];
+        specs.extend((0..254).map(|i| format!("openai/m{i}")));
+        specs.push("openai/a".into());
+        specs.push("openai/dropped".into());
+        seed(&state, "dedupe-stamp", specs, vec![]);
+        let out = resolve_candidates(&state, "dedupe-stamp");
+        assert_eq!(out.len(), MAX_EXPANDED_CANDIDATES - 1, "{out:?}");
+        assert!(
+            out.iter().any(|c| c.expansion_truncated),
+            "dedupe must not swallow the truncation stamp"
+        );
+
+        // Stamped candidate hidden-filtered away: cap stamp lands on
+        // the hidden last candidate, visible filtering drops it.
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "hidden-openai".into(),
+                provider: "openai".into(),
+                hidden_models: vec!["hidden-m".into()],
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut specs: Vec<String> = (0..MAX_EXPANDED_CANDIDATES - 1)
+            .map(|i| format!("openai/m{i}"))
+            .collect();
+        specs.push("openai/hidden-m".into());
+        specs.push("openai/dropped".into());
+        seed(&state, "hidden-stamp", specs, vec![]);
+        let out = resolve_candidates(&state, "hidden-stamp");
+        assert_eq!(out.len(), MAX_EXPANDED_CANDIDATES - 1, "{out:?}");
+        assert!(out.iter().all(|c| c.model != "hidden-m"));
+        assert!(
+            out.iter().any(|c| c.expansion_truncated),
+            "hidden filtering must not swallow the truncation stamp"
+        );
+    }
+
+    /// The same target named normally and as a quota-only reserve is
+    /// one set of lanes: keeping both let the reserve copy redraw the
+    /// exact credential the normal copy just dispatched (soft
+    /// cooldowns soft-skip it, then the half-open probe dispatches
+    /// it). The normal copy wins in either declaration order, at its
+    /// own position, with weights summed; a reserve pinned to a
+    /// sibling connection stays separate, and subset spelling
+    /// (order/duplicates) does not split one restriction in two.
+    #[test]
+    fn normal_and_reserve_twins_collapse_to_the_normal_copy() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let step = |target: &str, reserve: bool, pin: Option<&str>| ComboTarget {
+            target: target.to_string(),
+            enabled: true,
+            weight: if reserve { 3.0 } else { 2.0 },
+            fallback_only_on_quota_exhaustion: reserve,
+            connection_id: pin.map(str::to_string),
+            ..Default::default()
+        };
+        let specs =
+            |targets: &[ComboTarget]| targets.iter().map(|t| t.target.clone()).collect::<Vec<_>>();
+
+        // Normal first, reserve twin second.
+        let targets = vec![
+            step("openai/m", false, Some("conn-1")),
+            step("openai/m", true, Some("conn-1")),
+            step("openai/other", false, None),
+        ];
+        seed(&state, "reserve-twin", specs(&targets), targets);
+        let out = resolve_candidates(&state, "reserve-twin");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].model, "m");
+        assert!(!out[0].quota_only, "normal copy must win: {out:?}");
+        assert_eq!(out[0].weight, 5.0, "declared weights sum: {out:?}");
+
+        // Reserve first: the normal copy keeps its own position,
+        // after the sibling declared between the twins.
+        let targets = vec![
+            step("openai/m", true, Some("conn-1")),
+            step("openai/other", false, None),
+            step("openai/m", false, Some("conn-1")),
+        ];
+        seed(&state, "reserve-first-twin", specs(&targets), targets);
+        let out = resolve_candidates(&state, "reserve-first-twin");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].model, "other", "{out:?}");
+        assert_eq!(out[1].model, "m");
+        assert!(!out[1].quota_only, "normal copy must win: {out:?}");
+        assert_eq!(out[1].weight, 5.0, "declared weights sum: {out:?}");
+
+        // A reserve pinned to a sibling connection is a distinct
+        // credential and stays.
+        let targets = vec![
+            step("openai/m", false, Some("conn-1")),
+            step("openai/m", true, Some("conn-2")),
+        ];
+        seed(&state, "reserve-sibling", specs(&targets), targets);
+        let out = resolve_candidates(&state, "reserve-sibling");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(!out[0].quota_only && out[1].quota_only, "{out:?}");
+
+        // Subset order/duplicates are one restriction, not two.
+        let subset = |reserve: bool, ids: &[&str]| ComboTarget {
+            allowed_connection_ids: ids.iter().map(|id| id.to_string()).collect(),
+            ..step("openai/m", reserve, None)
+        };
+        let targets = vec![
+            subset(false, &["conn-2", "conn-1", "conn-1"]),
+            subset(true, &["conn-1", "conn-2"]),
+        ];
+        seed(&state, "reserve-subset-twin", specs(&targets), targets);
+        let out = resolve_candidates(&state, "reserve-subset-twin");
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(!out[0].quota_only, "normal copy must win: {out:?}");
+    }
+
+    /// Exact fit is not truncation, and a cycle skip is not
+    /// truncation either (the ancestor fields the members; configured
+    /// expansion still denies on a cycle, tested above).
+    #[test]
+    fn exact_fit_and_cycle_are_not_truncation() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let specs: Vec<String> = (0..MAX_EXPANDED_CANDIDATES)
+            .map(|i| format!("openai/m{i}"))
+            .collect();
+        let (groups, ctx) = dispatch(&state, &specs, MAX_EXPANSION_VISITS);
+        assert_eq!(flat(groups).len(), MAX_EXPANDED_CANDIDATES);
+        assert!(!ctx.truncated, "exact candidate-cap fit truncated");
+
+        seed(
+            &state,
+            "selfy",
+            vec!["openai/a".into(), "selfy".into(), "openai/b".into()],
+            vec![],
+        );
+        let out = resolve_candidates(&state, "selfy");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(
+            out.iter().all(|c| !c.expansion_truncated),
+            "cycle skip must not stamp truncation: {out:?}"
+        );
+    }
+
+    /// Disabled-heavy aggregators are legal graphs, not pathological
+    /// ones: 16 nested combos each carrying 1024 targets of which one
+    /// is enabled must resolve whole. Charging the metadata scan 1:1
+    /// spent the entire visit budget on disabled entries and
+    /// false-truncated (and scoped-denied) the tail.
+    #[test]
+    fn disabled_heavy_aggregator_is_not_visit_truncated() {
+        let state = AppState::for_tests(Vec::new(), None);
+        for i in 0..16 {
+            let mut targets = vec![ComboTarget {
+                target: format!("openai/leaf{i}"),
+                enabled: true,
+                ..Default::default()
+            }];
+            targets.extend((0..1023).map(|j| ComboTarget {
+                target: format!("openai/off{j}"),
+                enabled: false,
+                ..Default::default()
+            }));
+            seed(
+                &state,
+                &format!("agg-{i}"),
+                vec![format!("openai/leaf{i}")],
+                targets,
+            );
+        }
+        let specs: Vec<String> = (0..16).map(|i| format!("agg-{i}")).collect();
+        let (groups, ctx) = dispatch(&state, &specs, MAX_EXPANSION_VISITS);
+        assert_eq!(flat(groups).len(), 16);
+        assert!(!ctx.truncated, "disabled-heavy legal graph truncated");
+        assert!(
+            ctx.visits_used < MAX_EXPANSION_VISITS / 4,
+            "scan charge still dominates: {} visits",
+            ctx.visits_used
+        );
+    }
+
+    /// The configured expander's disabled-target filter scan is
+    /// charged (discounted): repeating a nested combo with 1024
+    /// disabled targets must exhaust the budget and deny as
+    /// `unprovable`, not scan for free per occurrence.
+    #[test]
+    fn configured_disabled_target_scan_is_charged() {
+        let state = AppState::for_tests(Vec::new(), None);
+        seed(
+            &state,
+            "disabled-heavy",
+            vec!["openai/leaf".into()],
+            (0..1024)
+                .map(|j| ComboTarget {
+                    target: format!("openai/off{j}"),
+                    enabled: false,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        // Per occurrence: spec + leaf + ceil(1024/16) scan = 66
+        // visits; 300 occurrences cannot fit a 660-visit budget.
+        let (out, ctx) = configured(&state, &repeat("disabled-heavy", 300), 660);
+        assert!(out.unprovable, "disabled scan must exhaust and deny");
+        assert!(ctx.visits_used <= 660, "visits {}", ctx.visits_used);
+        assert!(
+            out.members.len() < 300,
+            "scan was free: {} members",
+            out.members.len()
+        );
+    }
+
+    /// Exact fit plus a trailing spec that yields nothing is a
+    /// complete unfolding, not truncation: the cap check used to
+    /// fire before skip evaluation, so a cycle / schedule-inactive /
+    /// local-lane-unopted / empty-inner tail stamped truncation and
+    /// a restricted key was denied whole for a whole chain. Only a
+    /// trailing spec that would actually materialise truncates.
+    #[test]
+    fn exact_fit_trailing_pruned_specs_are_not_truncation() {
+        let state = AppState::for_tests(Vec::new(), None);
+        seed(&state, "empty-inner", vec![], vec![]);
+        seed(&state, "top", vec!["openai/a".into()], vec![]);
+        let leaves: Vec<String> = (0..MAX_EXPANDED_CANDIDATES)
+            .map(|i| format!("openai/m{i}"))
+            .collect();
+
+        // Cycle (both spellings are one chain entry), local lane
+        // with no opt-in, and empty inner combo.
+        for trailing in ["top", "combo/top", "ollama/m", "empty-inner"] {
+            let mut specs = leaves.clone();
+            specs.push(trailing.to_string());
+            let (groups, ctx) = dispatch(&state, &specs, MAX_EXPANSION_VISITS);
+            let out = flat(groups);
+            assert_eq!(out.len(), MAX_EXPANDED_CANDIDATES, "trailing {trailing}");
+            assert!(
+                !ctx.truncated,
+                "exact fit + trailing {trailing} truncated"
+            );
+            assert!(
+                out.iter().all(|c| !c.expansion_truncated),
+                "trailing {trailing} stamped a candidate"
+            );
+        }
+
+        // `combo/<name>` self-reference is a cycle skip on its own,
+        // not one more level of expansion.
+        let (groups, ctx) = dispatch(&state, &["combo/top".to_string()], MAX_EXPANSION_VISITS);
+        assert!(groups.is_empty() && !ctx.truncated, "{groups:?}");
+
+        // Schedule-inactive trailing leaf (direct step metadata).
+        let now = crate::router::schedule::now_unix();
+        let clock = crate::router::schedule::local_clock("UTC", now).expect("UTC must resolve");
+        let closed = crate::router::schedule::TargetSchedule {
+            timezone: "UTC".to_string(),
+            mode: None,
+            windows: vec![crate::router::schedule::ScheduleWindow {
+                days: vec![crate::router::schedule::COMBO_SCHEDULE_DAYS[(clock.day + 3) % 7]
+                    .to_string()],
+                start: "00:00".to_string(),
+                end: "24:00".to_string(),
+            }],
+        };
+        assert!(!closed.is_active_at(now));
+        let mut specs = leaves.clone();
+        specs.push("openai/sched".to_string());
+        let targets = vec![ComboTarget {
+            target: "openai/sched".into(),
+            enabled: true,
+            schedule: Some(closed),
+            ..Default::default()
+        }];
+        let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        let mut chain = vec!["top".to_string()];
+        let out = flat(expand_groups_budgeted(
+            &state,
+            &specs,
+            &targets,
+            "m",
+            0,
+            &mut chain,
+            "top",
+            None,
+            None,
+            &mut ctx,
+        ));
+        assert_eq!(out.len(), MAX_EXPANDED_CANDIDATES);
+        assert!(!ctx.truncated, "exact fit + schedule-inactive tail truncated");
+
+        // Pruned tail inside a nested combo that fills the cap, and
+        // another pruned spec after it in the enclosing combo.
+        let mut inner = leaves.clone();
+        inner.push("ollama/m".to_string());
+        seed(&state, "inner-exact", inner, vec![]);
+        let specs = vec!["inner-exact".to_string(), "empty-inner".to_string()];
+        let (groups, ctx) = dispatch(&state, &specs, MAX_EXPANSION_VISITS);
+        assert_eq!(flat(groups).len(), MAX_EXPANDED_CANDIDATES);
+        assert!(!ctx.truncated, "nested exact fit + pruned tails truncated");
+
+        // Control: a trailing leaf that would materialise past the
+        // cap still truncates honestly.
+        let mut specs = leaves;
+        specs.push("openai/extra".to_string());
+        let (groups, ctx) = dispatch(&state, &specs, MAX_EXPANSION_VISITS);
+        let out = flat(groups);
+        assert_eq!(out.len(), MAX_EXPANDED_CANDIDATES);
+        assert!(ctx.truncated, "materialising tail past the cap must truncate");
+        assert!(out.iter().any(|c| c.expansion_truncated));
+    }
+
+    /// A diamond of pruned local-lane steps pays one
+    /// `providers_with_keys` store scan per expansion, not one per
+    /// spec: the opt-in set is memoised on the context. Non-local
+    /// leaves never trigger the scan, and an opted-in lane still
+    /// fields candidates from the same snapshot.
+    #[test]
+    fn local_lane_diamond_scans_store_once() {
+        let state = AppState::for_tests(Vec::new(), None);
+        seed(&state, "local-inner", repeat("ollama/m", 4), vec![]);
+        let (groups, ctx) = dispatch(&state, &repeat("local-inner", 100), MAX_EXPANSION_VISITS);
+        assert!(groups.is_empty());
+        assert!(!ctx.truncated, "pruned local diamond truncated");
+        // 100 occurrences x (1 nested spec + 4 local specs).
+        assert_eq!(ctx.visits_used, 500);
+        assert_eq!(
+            ctx.keyed_provider_scans, 1,
+            "local-lane opt-in must be scanned once per expansion"
+        );
+
+        let (groups, ctx) = dispatch(&state, &repeat("openai/m", 4), MAX_EXPANSION_VISITS);
+        assert_eq!(flat(groups).len(), 4);
+        assert_eq!(ctx.keyed_provider_scans, 0, "non-local leaves scanned the store");
+
+        // Repeated unknown tokens resolve once: the dynamic
+        // fallback scan is memoised per token on the context.
+        let (groups, ctx) = dispatch(&state, &repeat("nosuch/m", 20), MAX_EXPANSION_VISITS);
+        assert_eq!(flat(groups).len(), 20);
+        assert_eq!(ctx.resolved_tokens.len(), 1);
+
+        let mut state = AppState::for_tests(Vec::new(), None);
+        state.config.credentials.insert(
+            "ollama".into(),
+            crate::config::ProviderCredentials {
+                ..Default::default()
+            },
+        );
+        let specs = vec![
+            "lmstudio/m".to_string(),
+            "ollama/m".to_string(),
+            "lmstudio/m".to_string(),
+        ];
+        let (groups, ctx) = dispatch(&state, &specs, MAX_EXPANSION_VISITS);
+        let out = flat(groups);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].provider, "ollama");
+        assert!(!ctx.truncated);
+        assert_eq!(ctx.keyed_provider_scans, 1);
+    }
+
+    /// Depth-blocking a step that yields nothing (empty inner
+    /// combo, empty auto roster) drops nothing: no truncation in
+    /// dispatch, no `unprovable` in configured expansion. A
+    /// non-empty auto roster at depth still truncates/denies.
+    #[test]
+    fn depth_blocked_empty_steps_are_not_truncation() {
+        let state = AppState::for_tests(Vec::new(), None);
+        *state.free_lane_opt_in.write().unwrap() =
+            crate::opencode_free::FreeLaneOptIn::disabled();
+        seed(&state, "empty-inner", vec![], vec![]);
+        let specs = vec![
+            "empty-inner".to_string(),
+            "auto/best".to_string(),
+            "openai/leaf".to_string(),
+        ];
+        let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        let mut chain = vec!["top".to_string()];
+        let out = flat(expand_groups_budgeted(
+            &state,
+            &specs,
+            &[],
+            "m",
+            MAX_COMBO_DEPTH,
+            &mut chain,
+            "top",
+            None,
+            None,
+            &mut ctx,
+        ));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].model, "leaf");
+        assert!(!ctx.truncated, "depth-blocked empty steps truncated");
+
+        let mut out = ConfiguredMembers {
+            members: Vec::new(),
+            unprovable: false,
+            seen: std::collections::HashSet::new(),
+        };
+        let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        let mut chain = vec!["top".to_string()];
+        expand_configured(
+            &state,
+            &mut specs[..2].iter().map(|spec| spec.as_str()),
+            "top",
+            MAX_COMBO_DEPTH,
+            &mut chain,
+            &mut out,
+            &mut ctx,
+        );
+        assert!(out.members.is_empty() && !out.unprovable);
+
+        // Proving a disabled-heavy inner empty is charged at the
+        // discounted scan rate, not free per occurrence.
+        seed(
+            &state,
+            "disabled-empty",
+            vec![],
+            (0..1024)
+                .map(|j| ComboTarget {
+                    target: format!("openai/off{j}"),
+                    enabled: false,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let mut out = ConfiguredMembers {
+            members: Vec::new(),
+            unprovable: false,
+            seen: std::collections::HashSet::new(),
+        };
+        let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        let mut chain = vec!["top".to_string()];
+        expand_configured(
+            &state,
+            &mut ["disabled-empty"].into_iter(),
+            "top",
+            MAX_COMBO_DEPTH,
+            &mut chain,
+            &mut out,
+            &mut ctx,
+        );
+        assert!(out.members.is_empty() && !out.unprovable);
+        // Spec visit + ceil(1024/16) disabled-scan visits.
+        assert_eq!(ctx.visits_used, 65);
+
+        // Control: a roster that would field members at depth.
+        let state = auto_state();
+        let specs = vec!["auto/best".to_string()];
+        let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        let mut chain = vec!["top".to_string()];
+        let groups = expand_groups_budgeted(
+            &state,
+            &specs,
+            &[],
+            "m",
+            MAX_COMBO_DEPTH,
+            &mut chain,
+            "top",
+            None,
+            None,
+            &mut ctx,
+        );
+        assert!(groups.is_empty() && ctx.truncated);
+
+        let mut out = ConfiguredMembers {
+            members: Vec::new(),
+            unprovable: false,
+            seen: std::collections::HashSet::new(),
+        };
+        let mut ctx = ExpansionCtx::new(MAX_EXPANSION_VISITS);
+        let mut chain = vec!["top".to_string()];
+        expand_configured(
+            &state,
+            &mut specs.iter().map(|spec| spec.as_str()),
+            "top",
+            MAX_COMBO_DEPTH,
+            &mut chain,
+            &mut out,
+            &mut ctx,
+        );
+        assert!(out.members.is_empty() && out.unprovable);
     }
 }

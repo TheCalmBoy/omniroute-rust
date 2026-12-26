@@ -253,12 +253,6 @@
   function probeLabel(s) {
     return PROBE_LABELS[s] || String(s || 'unknown').replace(/_/g, ' ');
   }
-  function probeCls(s) {
-    if (s === 'ok') return 'ok';
-    if (s === 'failed') return 'err';
-    if (s === 'stale' || isChainState(s)) return 'warn';
-    return ''; // gates, never_probed, unknown: neutral
-  }
   function chainName(id) {
     const px = id && state.proxies.find((x) => x.id === id);
     return px ? (px.name || px.id) : (id || '');
@@ -296,12 +290,6 @@
       || ((st === 'ok' || p.probe_ok === true) && at > 0 && Date.now() - at > ttl);
     if (stale && (st === 'ok' || st === 'stale')) st = 'stale';
     return { st, at, ttl };
-  }
-
-  function probeState(p) {
-    if (!p.enabled) return { k: 'off', label: 'Disabled', cls: '' };
-    const rp = rowProbe(p);
-    return { k: rp.st, label: probeLabel(rp.st), cls: probeCls(rp.st) };
   }
 
   function probeSummary(p) {
@@ -490,7 +478,6 @@
     }
     return `<div class="px-ping" title="${esc(title)}"><span class="px-pnum"><b>—</b><small>${esc(probeLabel(rp.st))}</small></span></div>`;
   }
-  const stateCell = pingCell;
 
   function usedBy(proxyId) {
     return Object.keys(state.assignments || {}).filter((k) => state.assignments[k] === proxyId);
@@ -1352,7 +1339,13 @@
       const proxy = state.proxies.find((x) => x.id === currentId);
       const row = document.querySelector('[data-proxy="' + window.CSS.escape(currentId) + '"]');
       const cell = row && row.querySelector('.px-ping');
-      if (proxy && cell) cell.outerHTML = pingCell(proxy);
+      if (proxy && cell) {
+        // Scratch-node swap, not the outerHTML setter (missing in some
+        // engines); pingCell is a single .px-ping root either way.
+        const tmp = document.createElement('div');
+        tmp.innerHTML = pingCell(proxy);
+        if (tmp.firstElementChild) cell.replaceWith(tmp.firstElementChild);
+      }
       const testBtn = row && row.querySelector('[data-act="test"]');
       if (testBtn) {
         testBtn.disabled = state.testing.has(currentId);

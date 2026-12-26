@@ -109,20 +109,272 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
             contents.pop();
         }
     }
-    if let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) {
-        for tool in tools {
-            let key = if tool.get("functionDeclarations").is_some() { "functionDeclarations" } else { "function_declarations" };
-            if let Some(declarations) = tool.get_mut(key).and_then(Value::as_array_mut) {
-                for declaration in declarations {
-                    if let Some(parameters) = declaration.get_mut("parameters") {
-                        *parameters = crate::translate::gemini::sanitize_tool_schema(parameters);
-                    }
-                }
+    // The VALIDATED overwrite below discards the caller's
+    // functionCallingConfig, so an `allowed_tools` restriction
+    // (allowedFunctionNames) or a NONE mode must be enforced on the
+    // declarations themselves first — otherwise the excluded tools
+    // become callable again on this lane. Every camelCase and
+    // snake_case spelling at every level (toolConfig/tool_config,
+    // functionCallingConfig/function_calling_config,
+    // allowedFunctionNames/allowed_function_names) is read:
+    // honouring only the first laundered a restriction in another
+    // spelling into unrestricted VALIDATED, and the unread
+    // spelling was forwarded for the upstream to honour instead.
+    // When spellings disagree on mode or name list — present vs
+    // absent counts — there is no safe reading, so fail closed as
+    // NONE with no tools, like a restriction that is present but
+    // malformed (not an array, empty, blank/non-string entries).
+    // tool_config is removed after reading; only toolConfig is
+    // forwarded.
+    let mut fcc_variants: Vec<Value> = Vec::new();
+    let mut malformed_config = false;
+    for top_key in ["toolConfig", "tool_config"] {
+        let Some(tool_config) = request.get(top_key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(tool_config) = tool_config.as_object() else {
+            malformed_config = true;
+            continue;
+        };
+        for inner_key in ["functionCallingConfig", "function_calling_config"] {
+            let Some(fcc) = tool_config.get(inner_key).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            if fcc.is_object() {
+                fcc_variants.push(fcc.clone());
+            } else {
+                malformed_config = true;
             }
         }
     }
-    if request.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) {
-        request["toolConfig"] = json!({"functionCallingConfig":{"mode":"VALIDATED"}});
+    if let Some(object) = request.as_object_mut() {
+        object.remove("tool_config");
+    }
+    // One mode observation per variant, so a spelling that omits
+    // the mode disagrees with one that forbids tools.
+    let mode_obs: Vec<Option<Value>> = fcc_variants
+        .iter()
+        .map(|c| c.get("mode").filter(|v| !v.is_null()).cloned())
+        .collect();
+    let modes_agree = mode_obs.windows(2).all(|pair| match (&pair[0], &pair[1]) {
+        (None, None) => true,
+        (Some(a), Some(b)) => match (a.as_str(), b.as_str()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => a == b,
+        },
+        _ => false,
+    });
+    let fcc_mode = mode_obs
+        .first()
+        .cloned()
+        .flatten()
+        .and_then(|mode| mode.as_str().map(str::to_string));
+    // A present mode that is not a known mode string is a
+    // restriction this lane cannot read (`mode: 123`,
+    // `mode: ["NONE"]`, blank/padded/unknown spellings):
+    // overwriting it with VALIDATED laundered it into
+    // unrestricted tool use, so it is malformed like a
+    // non-object config.
+    if mode_obs.iter().flatten().any(|mode| {
+        !mode.as_str().is_some_and(|mode| {
+            ["MODE_UNSPECIFIED", "AUTO", "ANY", "NONE", "VALIDATED"]
+                .iter()
+                .any(|known| mode.eq_ignore_ascii_case(known))
+        })
+    }) {
+        malformed_config = true;
+    }
+    // Every name-list spelling occurrence, plus an absent
+    // observation for a variant carrying no list while other
+    // spellings are present: restricted vs unrestricted is a
+    // disagreement, not a merge.
+    let mut allowed_obs: Vec<Option<Value>> = Vec::new();
+    for c in &fcc_variants {
+        let mut in_variant: Vec<Value> = Vec::new();
+        for key in ["allowedFunctionNames", "allowed_function_names"] {
+            if let Some(names) = c.get(key) {
+                in_variant.push(names.clone());
+            }
+        }
+        if in_variant.is_empty() {
+            if fcc_variants.len() > 1 {
+                allowed_obs.push(None);
+            }
+        } else {
+            allowed_obs.extend(in_variant.into_iter().map(Some));
+        }
+    }
+    let lists_agree = |a: &Value, b: &Value| -> bool {
+        let as_set = |v: &Value| -> Option<Vec<String>> {
+            let mut names: Vec<String> = v
+                .as_array()?
+                .iter()
+                .map(|name| name.as_str().map(str::to_string))
+                .collect::<Option<Vec<String>>>()?;
+            names.sort();
+            names.dedup();
+            Some(names)
+        };
+        match (as_set(a), as_set(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => a == b,
+        }
+    };
+    let allowed_agree = allowed_obs
+        .windows(2)
+        .all(|pair| match (&pair[0], &pair[1]) {
+            (None, None) => true,
+            (Some(a), Some(b)) => lists_agree(a, b),
+            _ => false,
+        });
+    let restriction = allowed_obs.iter().find_map(|obs| obs.as_ref());
+    let allowed_names: Option<Vec<String>> = restriction.map(|names| {
+        names
+            .as_array()
+            .filter(|names| {
+                !names.is_empty()
+                    && names
+                        .iter()
+                        .all(|name| name.as_str().is_some_and(|name| !name.trim().is_empty()))
+            })
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    // Disagreeing spellings, any malformed config (a single
+    // `{toolConfig: "NONE"}` included — requiring a second slot
+    // laundered it into VALIDATED), or a present-but-unusable
+    // restriction (empty name list) all fail closed.
+    let fail_closed = !modes_agree
+        || !allowed_agree
+        || malformed_config
+        || matches!(&allowed_names, Some(names) if names.is_empty());
+    let allowed_names = allowed_names.unwrap_or_default();
+    // One budget across every declaration plus responseSchema: this
+    // is a second pass over already-expanded schemas, so a
+    // per-declaration allowance would re-multiply the aggregate.
+    let mut schema_budget = crate::translate::gemini::MAX_REQUEST_SCHEMA_UNITS;
+    if fail_closed {
+        if let Some(object) = request.as_object_mut() {
+            object.remove("tools");
+        }
+        request["toolConfig"] = json!({"functionCallingConfig":{"mode":"NONE"}});
+    } else {
+        if let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools.iter_mut() {
+                // Prune/sanitize BOTH declaration spellings: an
+                // entry carrying both keys kept the unexamined
+                // one's excluded declarations.
+                for key in ["functionDeclarations", "function_declarations"] {
+                    if let Some(declarations) = tool.get_mut(key).and_then(Value::as_array_mut) {
+                        if !allowed_names.is_empty() {
+                            declarations.retain(|declaration| {
+                                declaration.get("name").and_then(Value::as_str).is_some_and(
+                                    |name| allowed_names.iter().any(|allowed| allowed == name),
+                                )
+                            });
+                        }
+                        for declaration in declarations {
+                            if let Some(parameters) = declaration.get_mut("parameters") {
+                                *parameters =
+                                    crate::translate::gemini::sanitize_tool_schema_with_budget(
+                                        parameters,
+                                        &mut schema_budget,
+                                    );
+                            }
+                        }
+                    }
+                }
+                if !allowed_names.is_empty() {
+                    // Sibling built-in entries (googleSearch etc.)
+                    // in the same tool object are not in the
+                    // subset: only declaration groups survive.
+                    if let Some(object) = tool.as_object_mut() {
+                        object.retain(|key, _| {
+                            matches!(
+                                key.as_str(),
+                                "functionDeclarations" | "function_declarations"
+                            )
+                        });
+                    }
+                }
+            }
+            if !allowed_names.is_empty() {
+                tools.retain(|tool| {
+                    ["functionDeclarations", "function_declarations"]
+                        .iter()
+                        .any(|key| {
+                            tool.get(key)
+                                .and_then(Value::as_array)
+                                .is_some_and(|d| !d.is_empty())
+                        })
+                });
+            }
+        }
+        let has_tools = request
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|t| !t.is_empty());
+        let mode_none = fcc_mode
+            .as_deref()
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("NONE"));
+        if mode_none {
+            // Canonical NONE in the one forwarded spelling:
+            // overwriting it with VALIDATED re-enabled a toolset
+            // the client forbade, and a snake-only or lowercase
+            // none kept verbatim left the forbiddance in a
+            // spelling or case the upstream may not honour
+            // while the declarations rode along.
+            request["toolConfig"] = json!({"functionCallingConfig":{"mode":"NONE"}});
+        } else if has_tools {
+            request["toolConfig"] = json!({"functionCallingConfig":{"mode":"VALIDATED"}});
+        } else if !allowed_names.is_empty() {
+            // The subset named nothing offered: no declarations
+            // survive, so nothing excluded is reachable; keep the
+            // restriction, canonicalized to toolConfig, for the
+            // upstream to judge instead of dropping it into
+            // unrestricted chat. An emptied tools array is
+            // removed rather than sent.
+            if let Some(object) = request.as_object_mut() {
+                object.remove("tools");
+            }
+            let mut fcc = serde_json::Map::new();
+            if let Some(mode) = &fcc_mode {
+                fcc.insert("mode".into(), json!(mode));
+            }
+            fcc.insert("allowedFunctionNames".into(), json!(allowed_names));
+            request["toolConfig"] = json!({"functionCallingConfig": Value::Object(fcc)});
+        } else if request
+            .pointer("/toolConfig/functionCallingConfig")
+            .filter(|v| !v.is_null())
+            .is_some()
+        {
+            // Keep the caller's camel config, minus any snake
+            // duplicates inside it: one spelling forwarded.
+            if let Some(tool_config) = request.get_mut("toolConfig").and_then(Value::as_object_mut)
+            {
+                tool_config.remove("function_calling_config");
+                if let Some(fcc) = tool_config
+                    .get_mut("functionCallingConfig")
+                    .and_then(Value::as_object_mut)
+                {
+                    fcc.remove("allowed_function_names");
+                }
+            }
+        } else if let Some(mode) = &fcc_mode {
+            // Snake-only config (or a camel shell carrying none)
+            // with no tools: forward the mode in canonical
+            // spelling instead of dropping it with tool_config.
+            request["toolConfig"] = json!({"functionCallingConfig":{"mode": mode}});
+        }
+    }
+    if let Some(schema) = request.pointer_mut("/generationConfig/responseSchema") {
+        *schema = crate::translate::gemini::sanitize_tool_schema_with_budget(schema, &mut schema_budget);
     }
     *body = json!({
         "project": project, "model": upstream_model, "request": request,
@@ -188,8 +440,7 @@ pub(crate) async fn dispatch(
             // local and never overwrite a proven quota A.
             let mut api = ApiError::new(502, network_error.to_string());
             if error.is_connect_phase() {
-                api.code =
-                    crate::upstream::executor::CONNECT_PHASE_CODE.to_string();
+                api.code = crate::upstream::executor::CONNECT_PHASE_CODE.to_string();
             }
             api
         })
@@ -315,7 +566,8 @@ pub async fn execute_with_budget(
         ).await.map_err(|error| {
             if error.code == crate::upstream::egress::EGRESS_ERROR_CODE
                 || error.code == "egress_throttle"
-                || error.code == crate::upstream::executor::CONNECT_PHASE_CODE {
+                || error.code == crate::upstream::executor::CONNECT_PHASE_CODE
+            {
                 SubscriptionFailure::local(error)
             } else {
                 SubscriptionFailure::dispatched(error)
@@ -477,4 +729,349 @@ async fn discover_project(
         .map_err(|e| ApiError::new(500, format!("Cannot persist discovered Antigravity project: {e}")))?
         .ok_or_else(|| ApiError::new(500, "Cannot persist discovered Antigravity project"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod antigravity_tool_config_tests {
+    use super::shape_antigravity;
+    use crate::oauth::OAuthCredentials;
+    use serde_json::json;
+
+    fn shaped_body(mut body: serde_json::Value) -> serde_json::Value {
+        let oauth = OAuthCredentials {
+            project_id: Some("proj".into()),
+            ..Default::default()
+        };
+        shape_antigravity(&mut body, "gemini-3.1-pro-high", &oauth, "acct").unwrap();
+        body["request"].clone()
+    }
+
+    fn shaped(tool_config: serde_json::Value) -> serde_json::Value {
+        shaped_with(json!({"toolConfig": tool_config}))
+    }
+
+    /// Standard body (read/search/delete offered) plus the given
+    /// top-level config keys, in whichever spellings.
+    fn shaped_with(extra: serde_json::Value) -> serde_json::Value {
+        let mut body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [
+                {"name": "read", "parameters": {"type": "object"}},
+                {"name": "search", "parameters": {"type": "object"}},
+                {"name": "delete", "parameters": {"type": "object"}}
+            ]}]
+        });
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                body.insert(key.clone(), value.clone());
+            }
+        }
+        shaped_body(body)
+    }
+
+    fn declared(request: &serde_json::Value) -> Vec<&str> {
+        request["tools"][0]["functionDeclarations"].as_array()
+            .map(|a| a.iter().filter_map(|d| d["name"].as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The VALIDATED overwrite used to discard allowedFunctionNames,
+    /// re-enabling every excluded tool. Declarations are now pruned
+    /// to the subset first, for both AUTO and ANY restrictions.
+    #[test]
+    fn allowed_subset_survives_validated_overwrite() {
+        for mode in ["AUTO", "ANY"] {
+            let request = shaped(json!({"functionCallingConfig": {
+                "mode": mode, "allowedFunctionNames": ["read", "search"]}}));
+            assert_eq!(declared(&request), ["read", "search"], "mode {mode}");
+            assert_eq!(
+                request["toolConfig"]["functionCallingConfig"]["mode"],
+                "VALIDATED", "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn none_mode_is_not_overwritten() {
+        let request = shaped(json!({"functionCallingConfig": {"mode": "NONE"}}));
+        assert_eq!(request["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+    }
+
+    #[test]
+    fn unrestricted_tools_keep_validated() {
+        let request = shaped(json!({"functionCallingConfig": {"mode": "AUTO"}}));
+        assert_eq!(declared(&request), ["read", "search", "delete"]);
+        assert_eq!(request["toolConfig"]["functionCallingConfig"]["mode"], "VALIDATED");
+    }
+
+    /// A present-but-malformed restriction fails closed instead
+    /// of laundering into unrestricted VALIDATED.
+    #[test]
+    fn malformed_restriction_fails_closed() {
+        for cfg in [
+            json!({"mode": "ANY", "allowedFunctionNames": [" "]}),
+            json!({"mode": "ANY", "allowedFunctionNames": "read"}),
+            json!({"mode": "ANY", "allowedFunctionNames": [123]}),
+            json!({"mode": "ANY", "allowedFunctionNames": []}),
+        ] {
+            let request = shaped(json!({"functionCallingConfig": cfg}));
+            assert!(request.get("tools").is_none(), "{request}");
+            assert_eq!(
+                request["toolConfig"]["functionCallingConfig"]["mode"], "NONE",
+                "{request}"
+            );
+        }
+        // Lowercase none is still a forbiddance, not VALIDATED,
+        // and is forwarded in canonical case.
+        let request = shaped(json!({"functionCallingConfig": {"mode": "none"}}));
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["mode"],
+            "NONE"
+        );
+    }
+
+    /// A single malformed config slot fails closed too: requiring
+    /// a second slot let `{toolConfig: "NONE"}` launder into
+    /// unrestricted VALIDATED with every declaration callable.
+    #[test]
+    fn single_malformed_config_fails_closed() {
+        for extra in [
+            json!({"toolConfig": "NONE"}),
+            json!({"toolConfig": 123}),
+            json!({"toolConfig": ["NONE"]}),
+            json!({"toolConfig": true}),
+            json!({"tool_config": "NONE"}),
+            json!({"toolConfig": {"functionCallingConfig": "NONE"}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": 123}}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": ["NONE"]}}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": ""}}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": " NONE "}}}),
+            json!({"toolConfig": {"functionCallingConfig": {"mode": "DISABLED"}}}),
+        ] {
+            let request = shaped_with(extra.clone());
+            assert!(request.get("tools").is_none(), "{extra} -> {request}");
+            assert!(request.get("tool_config").is_none(), "{extra} -> {request}");
+            assert_eq!(
+                request["toolConfig"]["functionCallingConfig"]["mode"], "NONE",
+                "{extra} -> {request}"
+            );
+        }
+    }
+
+    /// Dual declaration keys both prune, and a sibling built-in
+    /// entry does not ride beside a restricted declaration group.
+    #[test]
+    fn dual_keys_and_sibling_builtin_prune() {
+        let mut body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "read"}],
+                       "function_declarations": [{"name": "delete"}],
+                       "googleSearch": {}}],
+            "toolConfig": {"functionCallingConfig": {
+                "mode": "ANY", "allowedFunctionNames": ["read"]}}
+        });
+        let oauth = OAuthCredentials {
+            project_id: Some("proj".into()),
+            ..Default::default()
+        };
+        shape_antigravity(&mut body, "gemini-3.1-pro-high", &oauth, "acct").unwrap();
+        let request = &body["request"];
+        assert!(!request.to_string().contains("delete"), "{request}");
+        assert!(!request.to_string().contains("googleSearch"), "{request}");
+        assert_eq!(declared(request), ["read"]);
+    }
+
+    /// A subset naming nothing offered leaves no declarations and
+    /// keeps the restriction instead of unrestricted chat.
+    #[test]
+    fn unoffered_subset_leaves_no_tools() {
+        let request = shaped(json!({"functionCallingConfig": {
+            "mode": "ANY", "allowedFunctionNames": ["ghost"]}}));
+        assert!(request.get("tools").is_none(), "{request}");
+        assert_eq!(request["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+            json!(["ghost"])
+        );
+    }
+
+    /// Both spellings present but contradictory on mode: reading
+    /// only the first laundered the other's forbiddance, and the
+    /// unread spelling was forwarded. Disagreement fails closed
+    /// and only toolConfig survives.
+    #[test]
+    fn both_spellings_contradictory_mode_fails_closed() {
+        for extra in [
+            json!({
+                "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+                "tool_config": {"function_calling_config": {"mode": "NONE"}}
+            }),
+            json!({
+                "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
+                "tool_config": {"function_calling_config": {
+                    "mode": "ANY", "allowed_function_names": ["read"]}}
+            }),
+            // Both inner spellings inside one toolConfig.
+            json!({"toolConfig": {
+                "functionCallingConfig": {"mode": "AUTO"},
+                "function_calling_config": {"mode": "NONE"}
+            }}),
+            // Restricted in one spelling, unrestricted in the
+            // other: present vs absent name list disagrees.
+            json!({
+                "toolConfig": {"functionCallingConfig": {
+                    "mode": "ANY", "allowedFunctionNames": ["read"]}},
+                "tool_config": {"function_calling_config": {"mode": "ANY"}}
+            }),
+        ] {
+            let request = shaped_with(extra);
+            assert!(request.get("tools").is_none(), "{request}");
+            assert!(request.get("tool_config").is_none(), "{request}");
+            assert_eq!(
+                request["toolConfig"]["functionCallingConfig"]["mode"], "NONE",
+                "{request}"
+            );
+            assert!(
+                !request.to_string().contains("function_calling_config"),
+                "{request}"
+            );
+            assert!(
+                !request.to_string().contains("allowed_function_names"),
+                "{request}"
+            );
+        }
+    }
+
+    /// Both spellings carrying name lists: agreeing lists (order
+    /// aside) prune as one restriction; disagreeing lists fail
+    /// closed instead of honouring whichever came first.
+    #[test]
+    fn both_spellings_name_lists() {
+        let request = shaped_with(json!({
+            "toolConfig": {"functionCallingConfig": {
+                "mode": "ANY", "allowedFunctionNames": ["read", "search"]}},
+            "tool_config": {"function_calling_config": {
+                "mode": "ANY", "allowed_function_names": ["search", "read"]}}
+        }));
+        assert_eq!(declared(&request), ["read", "search"]);
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["mode"],
+            "VALIDATED"
+        );
+        assert!(request.get("tool_config").is_none(), "{request}");
+
+        for extra in [
+            json!({
+                "toolConfig": {"functionCallingConfig": {
+                    "mode": "ANY", "allowedFunctionNames": ["read"]}},
+                "tool_config": {"function_calling_config": {
+                    "mode": "ANY", "allowed_function_names": ["search"]}}
+            }),
+            // Both list spellings inside one functionCallingConfig.
+            json!({"toolConfig": {"functionCallingConfig": {
+                "mode": "ANY",
+                "allowedFunctionNames": ["read"],
+                "allowed_function_names": ["delete"]
+            }}}),
+        ] {
+            let request = shaped_with(extra);
+            assert!(request.get("tools").is_none(), "{request}");
+            assert!(request.get("tool_config").is_none(), "{request}");
+            assert_eq!(
+                request["toolConfig"]["functionCallingConfig"]["mode"], "NONE",
+                "{request}"
+            );
+        }
+    }
+
+    /// Snake-only config is read, removed, and forwarded only as
+    /// canonical toolConfig — a snake-only NONE in particular
+    /// must not ride along in a spelling the upstream may ignore
+    /// while declarations stay callable.
+    #[test]
+    fn snake_only_config_canonicalizes() {
+        for mode in ["NONE", "none"] {
+            let request = shaped_with(json!({
+                "tool_config": {"function_calling_config": {"mode": mode}}
+            }));
+            assert_eq!(
+                request["toolConfig"]["functionCallingConfig"]["mode"], "NONE",
+                "mode {mode}: {request}"
+            );
+            assert!(request.get("tool_config").is_none(), "{request}");
+            assert_eq!(declared(&request), ["read", "search", "delete"]);
+        }
+        let request = shaped_with(json!({
+            "tool_config": {"function_calling_config": {
+                "mode": "ANY", "allowed_function_names": ["read"]}}
+        }));
+        assert_eq!(declared(&request), ["read"]);
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["mode"],
+            "VALIDATED"
+        );
+        assert!(request.get("tool_config").is_none(), "{request}");
+
+        let request = shaped_with(json!({
+            "tool_config": {"function_calling_config": {
+                "mode": "ANY", "allowed_function_names": ["ghost"]}}
+        }));
+        assert!(request.get("tools").is_none(), "{request}");
+        assert!(request.get("tool_config").is_none(), "{request}");
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+            json!(["ghost"]));
+    }
+}
+
+#[cfg(test)]
+mod shape_antigravity_budget_tests {
+    use super::shape_antigravity;
+    use crate::oauth::OAuthCredentials;
+    use serde_json::{json, Value};
+
+    fn count_objects(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => 1 + map.values().map(count_objects).sum::<usize>(),
+            Value::Array(items) => items.iter().map(count_objects).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn declarations_and_response_schema_share_one_budget() {
+        // Second pass over already-expanded declarations: a fresh
+        // allowance per declaration re-multiplied the aggregate.
+        let declarations: Vec<Value> = (0..1024)
+            .map(|i| json!({
+                "name": format!("tool{i}"),
+                "parameters": {"type": "object", "properties": {
+                    "p0": {"$ref": "#"}, "p1": {"$ref": "#"}, "p2": {"$ref": "#"}
+                }}
+            }))
+            .collect();
+        let mut body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": declarations}],
+            "generationConfig": {"responseSchema": {"type": "object", "properties": {
+                "p0": {"$ref": "#"}, "p1": {"$ref": "#"}, "p2": {"$ref": "#"}
+            }}}
+        });
+        let oauth = OAuthCredentials {
+            project_id: Some("project".into()),
+            ..Default::default()
+        };
+        shape_antigravity(&mut body, "gemini-3.1-pro-high", &oauth, "account").unwrap();
+        let declarations = body["request"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(declarations.len(), 1024);
+        assert_eq!(declarations[1023]["name"], "tool1023");
+        assert!(count_objects(&body) <= 300_000, "objects {}", count_objects(&body));
+        let bytes = serde_json::to_string(&body).unwrap().len();
+        assert!(bytes <= 8_000_000, "bytes {bytes}");
+    }
 }

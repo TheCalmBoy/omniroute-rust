@@ -18,6 +18,7 @@
 //! Candidate strings are secret-shaped: never log them.
 
 use sha2::{Digest, Sha256};
+#[cfg(any(feature = "secret-detector", test))]
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -971,7 +972,9 @@ pub fn sigmoid(logit: f32) -> f32 {
 // Embedded pair + prob-avg scoring, fail-open.
 // ---------------------------------------------------------------------
 
+#[cfg(any(feature = "secret-detector", test))]
 static EMBEDDED_DIM96: &[u8] = include_bytes!("weights/dim96_full_s2-int8.bin");
+#[cfg(any(feature = "secret-detector", test))]
 static EMBEDDED_NUMX3: &[u8] = include_bytes!("weights/numx3_full_s2-int8.bin");
 
 /// Provenance pin for one embedded blob: exact dims, modes,
@@ -980,6 +983,7 @@ static EMBEDDED_NUMX3: &[u8] = include_bytes!("weights/numx3_full_s2-int8.bin");
 /// disables the pair). Values from `weights/PROVENANCE.md`; a
 /// retrain/repack must update blob, provenance table, and pin
 /// together.
+#[cfg(any(feature = "secret-detector", test))]
 struct ExpectedBlob {
     dims: Dims,
     emb_scale: EmbScale,
@@ -989,6 +993,7 @@ struct ExpectedBlob {
     sha256: [u8; 32],
 }
 
+#[cfg(any(feature = "secret-detector", test))]
 const EXPECTED_DIM96: ExpectedBlob = ExpectedBlob {
     dims: Dims {
         cand_buckets: 12288,
@@ -1007,6 +1012,7 @@ const EXPECTED_DIM96: ExpectedBlob = ExpectedBlob {
         0xda, 0x72,
     ],
 };
+#[cfg(any(feature = "secret-detector", test))]
 const EXPECTED_NUMX3: ExpectedBlob = ExpectedBlob {
     dims: Dims {
         cand_buckets: 20480,
@@ -1029,6 +1035,7 @@ const EXPECTED_NUMX3: ExpectedBlob = ExpectedBlob {
 /// A blob is the pinned model only if length and whole-file
 /// sha256 match the pin *and* the parsed header agrees on dims,
 /// modes, and threshold. Any mismatch -> `None` -> pair disabled.
+#[cfg(any(feature = "secret-detector", test))]
 fn pinned_model<'a>(blob: &'a [u8], expected: &ExpectedBlob) -> Option<Int8Model<'a>> {
     if blob.len() != expected.len || sha256(blob) != expected.sha256 {
         return None;
@@ -1046,6 +1053,7 @@ fn pinned_model<'a>(blob: &'a [u8], expected: &ExpectedBlob) -> Option<Int8Model
 /// pair is all-or-nothing, never silently a single model or a
 /// swapped/edited blob. First call hashes ~3.8 MB; callers should
 /// warm it off the request path.
+#[cfg(any(feature = "secret-detector", test))]
 pub fn embedded_pair() -> Option<[&'static Int8Model<'static>; 2]> {
     static CELL: OnceLock<Option<[Int8Model<'static>; 2]>> = OnceLock::new();
     let cell = CELL.get_or_init(|| {
@@ -1058,6 +1066,11 @@ pub fn embedded_pair() -> Option<[&'static Int8Model<'static>; 2]> {
         }
     });
     cell.as_ref().map(|[a, b]| [a, b])
+}
+
+#[cfg(not(any(feature = "secret-detector", test)))]
+pub fn embedded_pair() -> Option<[&'static Int8Model<'static>; 2]> {
+    None
 }
 
 /// Pair probability from explicit members: mean of member probs.

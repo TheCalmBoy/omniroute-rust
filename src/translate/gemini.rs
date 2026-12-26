@@ -89,6 +89,202 @@ pub fn openai_file_to_gemini_part(p: &Value) -> Option<Value> {
     Some(json!({"fileData": {"fileUri": url, "mimeType": mime}}))
 }
 
+/// One entry of an `allowed_tools` subset, kind included. Matching is
+/// kind-aware like the Claude lane: a function subset entry must not
+/// keep a same-named custom/server tool (or vice versa) — the client
+/// restricted to one kind, the other is an excluded capability that
+/// happens to share the name. Server entries match by type, plus name
+/// when given; a name-only entry (no type) matches function/custom by
+/// name. Blank names/types name nothing and never shadow a real nested
+/// name or a server type (validation accepts either spelling).
+/// Entries match through a hash set (duplicates collapse) so an
+/// offered tool costs a few lookups, never a subset scan per tool.
+#[derive(PartialEq, Eq, Hash)]
+enum AllowedTool {
+    Function(String),
+    Custom(String),
+    Named(String),
+    Server { ty: String, name: Option<String> },
+}
+
+fn nonblank_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+}
+
+/// The subset of an `allowed_tools` choice, or `None` when the choice
+/// is not a subset restriction. Nameless function/custom/name-only
+/// entries name nothing and are dropped here; validation 400s them on
+/// the gateway path, and an all-nameless subset fails closed below. A
+/// server entry needs no name: its type alone identifies the tool.
+fn allowed_tools(body: &Value) -> Option<Vec<AllowedTool>> {
+    let tc = body.get("tool_choice")?;
+    if tc.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return None;
+    }
+    Some(
+        tc.get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| {
+                        // Every name spelling present must agree,
+                        // and any of them can name the entry:
+                        // reading only the flat name for a server
+                        // entry widened
+                        // `{type:web_search,function:{name:other}}`
+                        // to every server tool of that type, and
+                        // resolving a disagreeing entry flat-first
+                        // named a tool it was ambiguous about. A
+                        // disagreeing entry names nothing (a server
+                        // entry does not fall back to type-only).
+                        let mut spellings = [
+                            t.get("name"),
+                            t.pointer("/function/name"),
+                            t.pointer("/custom/name"),
+                        ]
+                        .into_iter()
+                        .filter_map(nonblank_str);
+                        let name = spellings.next();
+                        if spellings.any(|spelling| Some(&spelling) != name.as_ref()) {
+                            return None;
+                        }
+                        match nonblank_str(t.get("type")).as_deref() {
+                            Some("function") => name.map(AllowedTool::Function),
+                            Some("custom") => name.map(AllowedTool::Custom),
+                            Some(ty) => Some(AllowedTool::Server {
+                                ty: ty.to_string(),
+                                name,
+                            }),
+                            None => name.map(AllowedTool::Named),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// Kind is the `type` discriminator alone: a server-typed tool
+/// carrying a `function` container is still a server tool, and a
+/// function/name-only entry must not keep it.
+fn offered_tool_is_server(tool: &Value) -> bool {
+    matches!(
+        tool.get("type")
+            .and_then(Value::as_str)
+            .filter(|ty| !ty.trim().is_empty()),
+        Some(ty) if ty != "function" && ty != "custom"
+    )
+}
+
+fn offered_tool_name(tool: &Value) -> Option<&str> {
+    // Any spelling may carry the name (canonical custom tools nest
+    // it under `custom.name`); disagreement between spellings is
+    // ambiguous and names nothing.
+    let mut spellings = [
+        tool.get("name"),
+        tool.pointer("/function/name"),
+        tool.pointer("/custom/name"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .filter(|name| !name.trim().is_empty());
+    let name = spellings.next()?;
+    spellings.all(|other| other == name).then_some(name)
+}
+
+/// Whether the subset keeps one offered tool. Kinds must agree,
+/// not just names: a server tool is kept by a type-only entry or
+/// one naming it; a function/custom tool by its kind entry or a
+/// name-only entry.
+fn allowed_tool_kept(
+    entries: &std::collections::HashSet<&AllowedTool>,
+    tool: &Value,
+) -> bool {
+    let ty = tool
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|ty| !ty.trim().is_empty());
+    let offered_name = offered_tool_name(tool);
+    if offered_tool_is_server(tool) {
+        let ty = ty.unwrap_or_default().to_string();
+        entries.contains(&AllowedTool::Server {
+            ty: ty.clone(),
+            name: None,
+        }) || offered_name.is_some_and(|name| {
+            entries.contains(&AllowedTool::Server {
+                ty,
+                name: Some(name.to_string()),
+            })
+        })
+    } else {
+        offered_name.is_some_and(|name| {
+            entries.contains(&AllowedTool::Named(name.to_string()))
+                || entries.contains(&if ty == Some("custom") {
+                    AllowedTool::Custom(name.to_string())
+                } else {
+                    AllowedTool::Function(name.to_string())
+                })
+        })
+    }
+}
+
+/// The `allowedFunctionNames` for a subset. Named entries contribute
+/// their name (unoffered names stay for the upstream to judge, as
+/// before); a type-only server entry contributes the names of the
+/// offered server tools it keeps, since the declaration it restricts
+/// to is known only from the offered set.
+fn allowed_function_names(body: &Value, entries: &[AllowedTool]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    // Hashed dedupe and one offered-tools scan per server type:
+    // duplicate entries (or duplicate type-only server entries)
+    // must not multiply the work per entry.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut scanned_types: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for entry in entries {
+        match entry {
+            AllowedTool::Function(name)
+            | AllowedTool::Custom(name)
+            | AllowedTool::Named(name) => {
+                if seen.insert(name.clone()) {
+                    names.push(name.clone());
+                }
+            }
+            AllowedTool::Server {
+                name: Some(name), ..
+            } => {
+                if seen.insert(name.clone()) {
+                    names.push(name.clone());
+                }
+            }
+            AllowedTool::Server { ty, name: None } => {
+                if !scanned_types.insert(ty.as_str()) {
+                    continue;
+                }
+                if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+                    for tool in tools {
+                        if offered_tool_is_server(tool)
+                            && tool.get("type").and_then(Value::as_str) == Some(ty.as_str())
+                        {
+                            if let Some(name) = offered_tool_name(tool)
+                                .filter(|name| !name.trim().is_empty())
+                            {
+                                if seen.insert(name.to_string()) {
+                                    names.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
 /// Map an OpenAI `tool_choice` onto Gemini's `functionCallingConfig`.
 ///
 /// The lane used to hardcode `AUTO` for every request: a client that asked
@@ -108,24 +304,37 @@ fn gemini_tool_mode(body: &Value) -> Value {
                 Some("none") => json!({"mode": "NONE"}),
                 Some("auto") => json!({"mode": "AUTO"}),
                 Some("allowed_tools") => {
-                    let names: Vec<Value> = tc
-                        .get("tools")
-                        .and_then(Value::as_array)
-                        .map(|tools| {
-                            tools
-                                .iter()
-                                .filter_map(|t| {
-                                    t.get("name")
-                                        .or_else(|| t.pointer("/function/name"))
-                                        .cloned()
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if names.is_empty() {
-                        json!({"mode": "ANY"})
+                    let entries = allowed_tools(body).unwrap_or_default();
+                    if entries.is_empty() {
+                        // No nameable subset: ANY without
+                        // allowedFunctionNames would force a call to
+                        // any offered tool — the opposite of a
+                        // restriction. Fail closed.
+                        json!({"mode": "NONE"})
                     } else {
-                        json!({"mode": "ANY", "allowedFunctionNames": names})
+                        // mode:auto may answer in prose. Gemini
+                        // rejects allowedFunctionNames under AUTO
+                        // (only ANY/VALIDATED accept it); VALIDATED
+                        // keeps the may-answer half while enforcing
+                        // the subset upstream too, on top of the
+                        // declaration prune.
+                        let mode = if tc.get("mode").and_then(Value::as_str) == Some("required")
+                        {
+                            "ANY"
+                        } else {
+                            "VALIDATED"
+                        };
+                        let names = allowed_function_names(body, &entries);
+                        if names.is_empty() {
+                            // A type-only server entry that matched
+                            // no offered tool has no declaration
+                            // name to list; the declarations were
+                            // pruned to nothing, so omitting the
+                            // field cannot widen anything.
+                            json!({"mode": mode})
+                        } else {
+                            json!({"mode": mode, "allowedFunctionNames": names})
+                        }
                     }
                 }
                 _ => {
@@ -146,66 +355,1522 @@ fn gemini_tool_mode(body: &Value) -> Value {
     }
 }
 
+/// Per-schema expansion allowance, in budget units (see below).
+pub const MAX_SCHEMA_UNITS: usize = 8192;
+/// Whole-request expansion allowance shared by every tool declaration
+/// plus `responseSchema` (and, on the Antigravity lane, every
+/// declaration plus its `responseSchema`). Sized for large legitimate
+/// toolsets — dozens of described tools cost a few hundred units each —
+/// while keeping worst-case emitted objects and cloned payload bounded
+/// no matter how many declarations a request carries.
+pub const MAX_REQUEST_SCHEMA_UNITS: usize = 131_072;
+/// Cloned allowlisted payload is charged by approximate serialized
+/// size at this rate, so one unit bounds both node count and bytes:
+/// total cloned payload stays under units * this many bytes.
+const PAYLOAD_BYTES_PER_UNIT: usize = 16;
+/// Entries of a `type` array examined per schema node. A legitimate
+/// type union has at most the seven JSON Schema kinds; the array is
+/// re-scanned per `$ref` expansion copy, so its width must not be
+/// attacker-controlled work. Entries past the cap are ignored, like
+/// other silent truncation here.
+const TYPE_ARRAY_SCAN_CAP: usize = 16;
+
+fn charge_units(budget: &mut usize, units: usize) -> bool {
+    if units > *budget {
+        *budget = 0;
+        false
+    } else {
+        *budget -= units;
+        true
+    }
+}
+
+fn charge_text(text: &str, budget: &mut usize) -> bool {
+    let units = text.len().div_ceil(PAYLOAD_BYTES_PER_UNIT).max(1);
+    charge_units(budget, units)
+}
+
+/// Charge a verbatim-cloned allowlisted value by its approximate
+/// serialized size. The size walk stops as soon as the value is known
+/// to be unaffordable, and an unaffordable value exhausts the budget
+/// so repeated expansion attempts cannot re-walk it per copy.
+fn payload_cost(value: &Value, cap: usize, total: &mut usize) {
+    if *total > cap {
+        return;
+    }
+    match value {
+        Value::Null | Value::Bool(_) => *total = total.saturating_add(4),
+        Value::Number(_) => *total = total.saturating_add(8),
+        Value::String(text) => *total = total.saturating_add(text.len() + 2),
+        Value::Array(items) => {
+            *total = total.saturating_add(2);
+            for item in items {
+                payload_cost(item, cap, total);
+                if *total > cap {
+                    return;
+                }
+            }
+        }
+        Value::Object(map) => {
+            *total = total.saturating_add(2);
+            for (key, item) in map {
+                *total = total.saturating_add(key.len() + 3);
+                payload_cost(item, cap, total);
+                if *total > cap {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn charge_payload(value: &Value, budget: &mut usize) -> bool {
+    let cap = budget.saturating_mul(PAYLOAD_BYTES_PER_UNIT);
+    let mut total = 0usize;
+    payload_cost(value, cap, &mut total);
+    if total > cap {
+        *budget = 0;
+        return false;
+    }
+    let units = total.div_ceil(PAYLOAD_BYTES_PER_UNIT).max(1);
+    charge_units(budget, units)
+}
+
+fn clean_schema(schema: &Value, root: &Value, depth: usize, budget: &mut usize) -> Value {
+    // An uncharged stub is only reachable as a single child (root or
+    // `items`) of an already-charged node, or with an empty request
+    // budget; sibling loops below truncate instead of stubbing each
+    // remaining entry, so stubs cannot multiply per counted node.
+    if *budget == 0 {
+        return json!({"type":"object"});
+    }
+    *budget -= 1;
+    if depth > 32 {
+        return json!({"type":"object"});
+    }
+    let Some(object) = schema.as_object() else { return json!({"type":"object"}); };
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')) {
+        // Charge the pointer walk: a long $ref is re-walked per copy.
+        if !charge_text(reference, budget) {
+            return json!({"type":"object"});
+        }
+        if let Some(target) = root.pointer(reference) {
+            let Value::Object(base) = clean_schema(target, root, depth + 1, budget) else {
+                return json!({"type":"object"});
+            };
+            // Keywords beside `$ref` apply alongside the target (JSON
+            // Schema 2020-12): returning the target alone dropped a
+            // sibling `required`/`enum`/`default` outright. Clean the
+            // siblings by known-key lookup (junk width still costs
+            // nothing per copy, every emitted field still charged)
+            // and merge them over the target.
+            let overlay = clean_schema_keywords(object, root, depth, budget);
+            let mut out = merge_cleaned_schema(base, overlay, budget);
+            finalize_cleaned_schema(&mut out);
+            return Value::Object(out);
+        }
+    }
+    let mut out = clean_schema_keywords(object, root, depth, budget);
+    finalize_cleaned_schema(&mut out);
+    Value::Object(out)
+}
+
+fn finalize_cleaned_schema(out: &mut serde_json::Map<String, Value>) {
+    if out.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("array")) && !out.contains_key("items") {
+        out.insert("items".into(), json!({"type":"string"}));
+    }
+}
+
+/// Depth of `anyOf` nesting inside a variant list, following only
+/// `anyOf` edges (merge-created nesting; property nesting is already
+/// depth-capped by `clean_schema`). Iterative with an early stop, so
+/// measuring a deep tree cannot itself overflow the stack.
+fn any_of_depth<'a>(variants: &'a [Value]) -> usize {
+    let mut deepest = 1usize;
+    let mut stack: Vec<(&'a Value, usize)> = variants.iter().map(|v| (v, 1)).collect();
+    while let Some((variant, depth)) = stack.pop() {
+        if let Some(inner) = variant.get("anyOf").and_then(Value::as_array) {
+            deepest = deepest.max(depth + 1);
+            if deepest >= 32 {
+                return deepest;
+            }
+            stack.extend(inner.iter().map(|v| (v, depth + 1)));
+        }
+    }
+    deepest
+}
+
+/// Conjoin two `anyOf` lists that both apply (an `anyOf` beside a
+/// `oneOf`, a `$ref` target's beside its sibling's, ...). Gemini has
+/// one `anyOf` slot and no `allOf`, so one list nests inside every
+/// variant of the other: `(A1|A2) ∧ (B1|B2)` becomes
+/// `(A1∧(B1|B2)) | (A2∧(B1|B2))`. The direction duplicating less
+/// payload wins, the extra copies are charged to the budget, and an
+/// unaffordable or over-deep conjunction degrades to the base list
+/// alone (budget exhausted, like other truncation here) instead of
+/// multiplying output past the charged allowance.
+fn conjoin_any_of(a: Vec<Value>, b: Vec<Value>, budget: &mut usize) -> Value {
+    // An empty disjunction admits nothing; keeping it keeps the
+    // conjunction unsatisfiable instead of widening to the other side.
+    if a.is_empty() || b.is_empty() {
+        return json!(if a.is_empty() { a } else { b });
+    }
+    if *budget == 0 || any_of_depth(&a) >= 32 || any_of_depth(&b) >= 32 {
+        return json!(a);
+    }
+    // Cost of each list as the duplicated inner side, with the walk
+    // capped at what the budget could pay for that direction.
+    let inner_units = |variants: &[Value], outer_len: usize, budget: usize| -> usize {
+        let cap = budget
+            .saturating_mul(PAYLOAD_BYTES_PER_UNIT)
+            / outer_len.saturating_sub(1).max(1);
+        let mut total = 2usize;
+        for variant in variants {
+            payload_cost(variant, cap, &mut total);
+            if total > cap {
+                break;
+            }
+        }
+        total.div_ceil(PAYLOAD_BYTES_PER_UNIT).max(1)
+    };
+    let extra_a_outer = (a.len() - 1).saturating_mul(inner_units(&b, a.len(), *budget));
+    let extra_b_outer = (b.len() - 1).saturating_mul(inner_units(&a, b.len(), *budget));
+    let a_outer = extra_a_outer <= extra_b_outer;
+    let extra = if a_outer { extra_a_outer } else { extra_b_outer };
+    if extra > 0 && !charge_units(budget, extra) {
+        // Unaffordable: budget is now exhausted, so no later copy can
+        // re-attempt this conjunction; keep the base list.
+        return json!(a);
+    }
+    let (outer, inner) = if a_outer { (a, b) } else { (b, a) };
+    let variants: Vec<Value> = outer
+        .into_iter()
+        .map(|variant| match variant {
+            Value::Object(fields) => {
+                let mut overlay = serde_json::Map::new();
+                overlay.insert("anyOf".into(), json!(inner.clone()));
+                Value::Object(merge_cleaned_schema(fields, overlay, budget))
+            }
+            _ => json!({"anyOf": inner.clone()}),
+        })
+        .collect();
+    json!(variants)
+}
+
+/// Whether a cleaned `anyOf` variant admits null on its own: an
+/// explicit `nullable: true` (the cleaned form of a null disjunct), a
+/// `type: "null"` or null `enum` entry reached through a `$ref`, or a
+/// nested `anyOf` with an admitting variant. An explicit
+/// `nullable: false` rejects regardless of the rest.
+fn variant_admits_null(variant: &Value, depth: usize) -> bool {
+    let Some(fields) = variant.as_object() else { return false; };
+    fields_admit_null(fields, depth)
+}
+
+fn fields_admit_null(fields: &serde_json::Map<String, Value>, depth: usize) -> bool {
+    if fields.get("nullable") == Some(&json!(false)) {
+        return false;
+    }
+    if fields.get("nullable") == Some(&json!(true))
+        || fields.get("type").and_then(Value::as_str) == Some("null")
+        || fields
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| entries.iter().any(Value::is_null))
+    {
+        return true;
+    }
+    depth < 64
+        && fields
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|variants| {
+                variants.iter().any(|variant| variant_admits_null(variant, depth + 1))
+            })
+}
+
+/// Whether a cleaned schema's composition rejects null: it carries an
+/// `anyOf` list no variant of which admits null, and no
+/// `nullable: true` disjunct marker of its own. Such a side conjoined
+/// with a `nullable: true` side must win — the marker alone would
+/// admit null past the composition.
+fn composition_rejects_null(fields: &serde_json::Map<String, Value>) -> bool {
+    fields.get("nullable") != Some(&json!(true))
+        && fields
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|variants| {
+                !variants.iter().any(|variant| variant_admits_null(variant, 0))
+            })
+}
+
+/// Merge two already-cleaned (already budget-charged) schemas that both
+/// apply: `$ref` target plus its sibling keywords, an `allOf` branch
+/// plus the node, or a singleton `anyOf`/`oneOf` plus its siblings.
+/// The rule never widens past either side where the merged shape can
+/// represent both: `required`/`propertyOrdering` union, `enum`
+/// intersects, numeric bounds keep the stricter side, `nullable`
+/// intersects, `anyOf` lists conjoin (see `conjoin_any_of`), nested
+/// `properties`/`items` merge recursively, and `integer` narrows
+/// `number`. A conflicting scalar constraint with no representable
+/// intersection in one Gemini schema — a different `type`, `pattern`,
+/// or `format` — keeps the base value instead of letting the overlay
+/// erase it. Only annotations (`title`/`description`/`default`/
+/// `example`) take the sibling's value. Set membership is hashed on
+/// the serialized entry, and re-serializing the base list to build
+/// that set is charged to the budget on every merge: the base list
+/// was charged once when cleaned, but an `allOf` chain merges into
+/// it repeatedly, so uncharged rehashing was quadratic in branch
+/// count times list width. An unaffordable rehash exhausts the
+/// budget and keeps the base list, like other truncation here.
+fn merge_cleaned_schema(
+    mut base: serde_json::Map<String, Value>,
+    overlay: serde_json::Map<String, Value>,
+    budget: &mut usize,
+) -> serde_json::Map<String, Value> {
+    fn entry_key(value: &Value) -> String {
+        serde_json::to_string(value).unwrap_or_default()
+    }
+    // Null must be admitted by both sides. A `nullable: true` marker
+    // is one side's null disjunct; conjoined with a side whose
+    // `anyOf` admits no null it must not survive, or the merged
+    // schema admits null past that composition. Precomputed from
+    // both sides as given, so the outcome does not depend on which
+    // of `nullable`/`anyOf` the overlay iterates first.
+    // The null-rejection scan walks each side's `anyOf` variants
+    // (and their `enum` lists); repeated merges into the same base
+    // would rescan it uncharged, so the scan is charged by payload
+    // like the rehash below. Unaffordable counts as rejecting
+    // (narrowing) rather than admitting null past the composition.
+    // A side with no `anyOf` cannot reject this way, so it is not
+    // scanned or charged.
+    let base_rejects_null = match base.get("anyOf") {
+        Some(any_of) if charge_payload(any_of, budget) => composition_rejects_null(&base),
+        Some(_) => true,
+        None => false,
+    };
+    let overlay_rejects_null = match overlay.get("anyOf") {
+        Some(any_of) if charge_payload(any_of, budget) => {
+            composition_rejects_null(&overlay)
+        }
+        Some(_) => true,
+        None => false,
+    };
+    for (key, value) in overlay {
+        // A malformed sibling keyword must not erase a valid base
+        // constraint: `"minimum": "x"` beside a `$ref` (or in a later
+        // `allOf` branch) would otherwise replace the target's bound
+        // with a value protobuf cannot take, widening the schema and
+        // breaking the request. `default`/`example` accept any shape,
+        // so they always take the overlay.
+        let malformed_over_valid = match key.as_str() {
+            "required" | "enum" | "propertyOrdering" | "anyOf" => {
+                !value.is_array() && base.get(&key).is_some_and(Value::is_array)
+            }
+            "properties" | "items" => {
+                !value.is_object() && base.get(&key).is_some_and(Value::is_object)
+            }
+            "type" | "description" | "title" | "pattern" | "format" => {
+                !value.is_string() && base.get(&key).is_some_and(Value::is_string)
+            }
+            "nullable" => !value.is_boolean() && base.get(&key).is_some_and(Value::is_boolean),
+            "minimum" | "maximum" | "minLength" | "maxLength" | "minItems" | "maxItems"
+            | "minProperties" | "maxProperties" => {
+                !value.is_number() && base.get(&key).is_some_and(Value::is_number)
+            }
+            _ => false,
+        };
+        if malformed_over_valid {
+            continue;
+        }
+        match key.as_str() {
+            // Both bounds apply: keep the stricter one, overlay-wins
+            // would widen the schema past the base constraint.
+            "minimum" | "minLength" | "minItems" | "minProperties" => {
+                let stricter = match (base.get(&key).and_then(Value::as_f64), value.as_f64()) {
+                    (Some(base_bound), Some(overlay_bound)) => base_bound > overlay_bound,
+                    _ => false,
+                };
+                if !stricter {
+                    base.insert(key, value);
+                }
+            }
+            "maximum" | "maxLength" | "maxItems" | "maxProperties" => {
+                let stricter = match (base.get(&key).and_then(Value::as_f64), value.as_f64()) {
+                    (Some(base_bound), Some(overlay_bound)) => base_bound < overlay_bound,
+                    _ => false,
+                };
+                if !stricter {
+                    base.insert(key, value);
+                }
+            }
+            // Null must be admitted by both sides: an overlay marker
+            // does not land on a base composition that rejects null.
+            "nullable" => {
+                if !(value == json!(true)
+                    && (base_rejects_null
+                        || base.get("nullable") == Some(&json!(false))))
+                {
+                    base.insert(key, value);
+                }
+            }
+            // Both lists apply: union, overlay-wins would drop the
+            // base's required names (or its property ordering).
+            "required" | "propertyOrdering" => {
+                // Charge re-serializing the base list into the
+                // seen set (see the fn doc); unaffordable keeps
+                // the base list and exhausts the budget.
+                if value.is_array()
+                    && base.get(&key).is_some_and(Value::is_array)
+                    && !charge_payload(base.get(&key).unwrap(), budget)
+                {
+                    continue;
+                }
+                match (base.get_mut(&key), value) {
+                    (Some(Value::Array(required)), Value::Array(extra)) => {
+                        let mut seen: std::collections::HashSet<String> =
+                            required.iter().map(entry_key).collect();
+                        for name in extra {
+                            if seen.insert(entry_key(&name)) {
+                                required.push(name);
+                            }
+                        }
+                    }
+                    (_, value) => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+            // Conflicting scalar constraints keep the base: overlay-
+            // wins erased the target's `pattern`/`type`/`format`
+            // outright. `integer` is the one representable narrowing
+            // of a base `number`; the reverse keeps `integer`.
+            "type" => {
+                let narrow = match (
+                    base.get("type").and_then(Value::as_str),
+                    value.as_str(),
+                ) {
+                    (Some(base_type), Some(overlay_type)) => {
+                        base_type.eq_ignore_ascii_case("number")
+                            && overlay_type.eq_ignore_ascii_case("integer")
+                    }
+                    (None, _) => true,
+                    _ => false,
+                };
+                if narrow {
+                    base.insert(key, value);
+                }
+            }
+            "pattern" | "format" => {
+                if !base.get(&key).is_some_and(|existing| existing != &value) {
+                    base.insert(key, value);
+                }
+            }
+            // Both disjunctions apply: conjoin, never drop one. An
+            // overlay composition that rejects null also clears a
+            // base `nullable: true` marker (an explicit `false`
+            // stays); the marker was the base side's null disjunct,
+            // and this side does not admit it.
+            "anyOf" => {
+                if overlay_rejects_null
+                    && base.get("nullable") == Some(&json!(true))
+                {
+                    base.remove("nullable");
+                }
+                match (base.remove("anyOf"), value) {
+                    (Some(Value::Array(base_variants)), Value::Array(overlay_variants)) => {
+                        let conjoined =
+                            conjoin_any_of(base_variants, overlay_variants, budget);
+                        base.insert(key, conjoined);
+                    }
+                    (_, value) => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+            "enum" => {
+                // Charge re-serializing the base list into the
+                // allowed set, as for `required` above.
+                if value.is_array()
+                    && base.get("enum").is_some_and(Value::is_array)
+                    && !charge_payload(base.get("enum").unwrap(), budget)
+                {
+                    continue;
+                }
+                match (base.get("enum"), value) {
+                    (Some(Value::Array(allowed)), Value::Array(extra)) => {
+                        let allowed: std::collections::HashSet<String> =
+                            allowed.iter().map(entry_key).collect();
+                        let mut seen = std::collections::HashSet::new();
+                        let kept: Vec<Value> = extra
+                            .into_iter()
+                            .filter(|entry| {
+                                let key = entry_key(entry);
+                                allowed.contains(&key) && seen.insert(key)
+                            })
+                            .collect();
+                        base.insert(key, Value::Array(kept));
+                    }
+                    (_, value) => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+            "properties" => match (base.get_mut("properties"), value) {
+                (Some(Value::Object(properties)), Value::Object(extra)) => {
+                    for (name, schema) in extra {
+                        match (properties.remove(&name), schema) {
+                            (Some(Value::Object(base_prop)), Value::Object(overlay_prop)) => {
+                                properties.insert(
+                                    name,
+                                    Value::Object(merge_cleaned_schema(
+                                        base_prop,
+                                        overlay_prop,
+                                        budget,
+                                    )),
+                                );
+                            }
+                            (_, schema) => {
+                                properties.insert(name, schema);
+                            }
+                        }
+                    }
+                }
+                (_, value) => {
+                    base.insert(key, value);
+                }
+            },
+            "items" => match (base.remove("items"), value) {
+                (Some(Value::Object(base_items)), Value::Object(overlay_items)) => {
+                    base.insert(
+                        key,
+                        Value::Object(merge_cleaned_schema(base_items, overlay_items, budget)),
+                    );
+                }
+                (_, value) => {
+                    base.insert(key, value);
+                }
+            },
+            _ => {
+                base.insert(key, value);
+            }
+        }
+    }
+    base
+}
+
+/// Clean one schema node's own keywords (everything except a resolvable
+/// `$ref`, which `clean_schema` merges this over). No array-`items`
+/// defaulting here: that runs once on the merged result, so a sibling
+/// `type: "array"` cannot stamp a placeholder `items` over the target's.
+fn clean_schema_keywords(
+    object: &serde_json::Map<String, Value>,
+    root: &Value,
+    depth: usize,
+    budget: &mut usize,
+) -> serde_json::Map<String, Value> {
+    // Known keys are looked up directly, never by iterating the node:
+    // junk-key width is attacker-controlled and this node is re-cleaned
+    // per $ref expansion copy, so per-copy work must stay constant in
+    // node width. Unsupported keywords ($schema, exclusiveMinimum,
+    // ...) are simply never looked up and cannot reach protobuf.
+    // Composition branches that all apply at once — `allOf` branches
+    // and a singleton `anyOf`/`oneOf` — merge into `base`, and the
+    // node's own keywords merge over them, exactly like `$ref`
+    // siblings: extending then overwriting dropped a singleton's
+    // `required`/`enum`/`properties` whenever a sibling repeated the
+    // keyword, and `allOf` was never looked up at all, so its whole
+    // constraint vanished. The fixed lookup order also fixes
+    // precedence where key-order iteration was input-dependent: an
+    // explicit `nullable` overwrites an inferred one, and `const`
+    // overwrites a sibling `enum` (intersecting a branch `enum`).
+    let mut base = serde_json::Map::new();
+    let mut out = serde_json::Map::new();
+    for key in ["anyOf", "oneOf"] {
+        let Some(variants) = object.get(key).and_then(Value::as_array) else { continue; };
+        let mut alternatives = Vec::new();
+        let mut saw_null = false;
+        for variant in variants {
+            if *budget == 0 {
+                break;
+            }
+            if variant.get("type").and_then(Value::as_str) == Some("null") {
+                // Charge null variants: they emit no node, so uncharged
+                // a wide null list would be re-scanned per copy.
+                if charge_units(budget, 1) {
+                    saw_null = true;
+                }
+            } else {
+                alternatives.push(clean_schema(variant, root, depth + 1, budget));
+            }
+        }
+        // Build this composition's own schema first, with its null
+        // disjunct as a `nullable: true` marker on that schema, then
+        // merge it into `base` as a conjunct. Stamping the marker
+        // straight onto `base` let one composition's null widen past
+        // another composition beside it (`anyOf: [null, ...]` beside
+        // a `oneOf` with no null variant admitted null the `oneOf`
+        // rejects); merging makes the marker survive only when every
+        // applying side admits null. Merging (rather than writing
+        // `out`) also conjoins a second multi-variant list with the
+        // first instead of overwriting it in the single `anyOf` slot.
+        let singleton = alternatives.len() == 1;
+        let mut composition = if singleton {
+            match alternatives.pop() {
+                Some(Value::Object(fields)) => fields,
+                _ => serde_json::Map::new(),
+            }
+        } else if !alternatives.is_empty() {
+            let mut fields = serde_json::Map::new();
+            fields.insert("anyOf".into(), json!(alternatives));
+            fields
+        } else {
+            serde_json::Map::new()
+        };
+        if saw_null && composition.get("nullable") != Some(&json!(false)) {
+            composition.insert("nullable".into(), json!(true));
+        } else if singleton && !saw_null && !fields_admit_null(&composition, 0) {
+            // A flattened singleton loses the `anyOf` list
+            // `composition_rejects_null` keys on, so its rejection
+            // of null would vanish in the merge: `anyOf: [null,
+            // string]` beside `oneOf: [integer]` (or the reverse,
+            // or either side reached through a `$ref`) kept the
+            // `nullable: true` marker past the singleton. Stamp the
+            // rejection explicitly; the merge's `nullable` arm then
+            // blocks/clears a marker from the other side, in either
+            // order. A singleton that admits null itself (marker,
+            // null `enum` entry, nested admitting `anyOf`) is left
+            // alone above.
+            composition.insert("nullable".into(), json!(false));
+        }
+        if !composition.is_empty() {
+            base = merge_cleaned_schema(base, composition, budget);
+        }
+    }
+    if let Some(branches) = object.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            if *budget == 0 || depth >= 32 {
+                break;
+            }
+            if !branch.is_object() {
+                // Boolean branch schemas emit no node here; charge
+                // them so a wide list is not re-scanned per copy.
+                if !charge_units(budget, 1) {
+                    break;
+                }
+                continue;
+            }
+            if let Value::Object(fields) = clean_schema(branch, root, depth + 1, budget) {
+                base = merge_cleaned_schema(base, fields, budget);
+            }
+        }
+    }
+    if let Some(value) = object.get("type") {
+        if let Some(kinds) = value.as_array() {
+            let mut kind = None;
+            let mut nullable = false;
+            for entry in kinds.iter().take(TYPE_ARRAY_SCAN_CAP) {
+                match entry.as_str() {
+                    Some("null") => nullable = true,
+                    // A non-string entry (`type: [123]`) is malformed,
+                    // not a kind: skip it instead of cloning it into
+                    // the protobuf `type` field.
+                    Some(_) if kind.is_none() => kind = Some(entry),
+                    _ => {}
+                }
+            }
+            if let Some(kind) = kind {
+                if charge_payload(kind, budget) {
+                    out.insert("type".into(), kind.clone());
+                }
+            }
+            if nullable {
+                out.insert("nullable".into(), json!(true));
+            }
+        } else if value.is_string() && charge_payload(value, budget) {
+            out.insert("type".into(), value.clone());
+        }
+    }
+    for key in [
+        "description", "title", "enum", "nullable",
+        "minimum", "maximum", "pattern", "required", "propertyOrdering",
+        "format", "minLength", "maxLength", "minItems", "maxItems",
+        "minProperties", "maxProperties", "default", "example",
+    ] {
+        let Some(value) = object.get(key) else { continue; };
+        // A wrong-typed allowlisted value (`minimum: "x"`,
+        // `required: "zip"`, `nullable: "yes"`) cloned verbatim
+        // reaches protobuf in a shape it cannot take. Drop it; the
+        // check is O(1), so dropping costs nothing per expansion
+        // copy. `default`/`example` accept any shape and are exempt.
+        let well_typed = match key {
+            "description" | "title" | "pattern" | "format" => value.is_string(),
+            "enum" | "required" | "propertyOrdering" => value.is_array(),
+            "nullable" => value.is_boolean(),
+            "minimum" | "maximum" => value.is_number(),
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
+            | "maxProperties" => value.as_u64().is_some(),
+            _ => true,
+        };
+        if well_typed && charge_payload(value, budget) {
+            // Name lists keep only string entries, after charging
+            // the whole payload so the filter walk stays bounded by
+            // charged bytes.
+            let value = if matches!(key, "required" | "propertyOrdering") {
+                json!(value
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|entry| entry.is_string())
+                    .cloned()
+                    .collect::<Vec<_>>())
+            } else {
+                value.clone()
+            };
+            out.insert(key.into(), value);
+        }
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        let mut emitted = serde_json::Map::new();
+        for (name, value) in properties {
+            if *budget == 0 || !charge_text(name, budget) {
+                break;
+            }
+            emitted.insert(name.clone(), clean_schema(value, root, depth + 1, budget));
+        }
+        out.insert("properties".into(), Value::Object(emitted));
+    }
+    if let Some(value) = object.get("items") {
+        // With the budget spent, `clean_schema` returns an uncharged
+        // stub; merging it would stamp `type: "object"` over a branch
+        // or `$ref` target `items`. Omit it instead: finalizing
+        // stamps the placeholder only if the merged schema is an
+        // array still lacking `items`.
+        if *budget > 0 {
+            out.insert("items".into(), clean_schema(value, root, depth + 1, budget));
+        }
+    }
+    if let Some(value) = object.get("const") {
+        if charge_payload(value, budget) {
+            out.insert("enum".into(), json!([value]));
+        }
+    }
+    merge_cleaned_schema(base, out, budget)
+}
+
 /// Gemini's `parameters` field is a protobuf Schema, not arbitrary JSON
 /// Schema. Only visit schema nodes: tool argument names under `properties`
 /// must never be mistaken for keywords (e.g. an argument named `$schema`).
+///
+/// Expansion is bounded by one shared budget, never reset per branch:
+/// depth alone does not bound branching `$ref` (self-referencing
+/// properties, `anyOf` variants, an acyclic `$defs` diamond). Every
+/// emitted node/entry is charged, sibling lists truncate on exhaustion
+/// instead of stubbing each remaining entry, cloned allowlisted
+/// payload is charged by size, and per-node scans stay constant in
+/// attacker-controlled width (known-key lookup, charged null
+/// variants, capped `type` array scan). Truncation degrades schema
+/// fidelity silently, like the depth limit, rather than failing the request.
 pub fn sanitize_tool_schema(schema: &Value) -> Value {
-    fn clean(schema: &Value, root: &Value, depth: usize) -> Value {
-        if depth > 32 { return json!({"type":"object"}); }
-        let Some(object) = schema.as_object() else { return json!({"type":"object"}); };
-        if let Some(reference) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')) {
-            if let Some(target) = root.pointer(reference) { return clean(target, root, depth + 1); }
-        }
-        let mut out = serde_json::Map::new();
-        for (key, value) in object {
-            match key.as_str() {
-                "type" if value.is_array() => {
-                    if let Some(kind) = value.as_array().unwrap().iter().find(|v| v.as_str() != Some("null")) {
-                        out.insert(key.clone(), kind.clone());
-                    }
-                    if value.as_array().unwrap().iter().any(|v| v.as_str() == Some("null")) {
-                        out.insert("nullable".into(), json!(true));
-                    }
-                }
-                "type" | "description" | "title" | "enum" | "nullable" |
-                "minimum" | "maximum" | "pattern" | "required" | "propertyOrdering" |
-                "format" | "minLength" | "maxLength" | "minItems" | "maxItems" |
-                "minProperties" | "maxProperties" | "default" | "example" => {
-                    out.insert(key.clone(), value.clone());
-                }
-                "properties" => {
-                    if let Some(properties) = value.as_object() {
-                        out.insert(key.clone(), Value::Object(properties.iter()
-                            .map(|(name, value)| (name.clone(), clean(value, root, depth + 1))).collect()));
-                    }
-                }
-                "items" => { out.insert(key.clone(), clean(value, root, depth + 1)); }
-                "const" => { out.insert("enum".into(), json!([value])); }
-                "anyOf" | "oneOf" => {
-                    if let Some(variants) = value.as_array() {
-                        let mut alternatives = Vec::new();
-                        for variant in variants {
-                            if variant.get("type").and_then(Value::as_str) == Some("null") {
-                                out.insert("nullable".into(), json!(true));
-                            } else { alternatives.push(clean(variant, root, depth + 1)); }
-                        }
-                        if alternatives.len() == 1 {
-                            if let Some(fields) = alternatives.pop().and_then(|v| v.as_object().cloned()) { out.extend(fields); }
-                        } else if !alternatives.is_empty() { out.insert("anyOf".into(), json!(alternatives)); }
-                    }
-                }
-                // JSON Schema metadata and unsupported validation keywords,
-                // including $schema/exclusiveMinimum, cannot reach protobuf.
-                _ => {}
-            }
-        }
-        if out.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("array")) && !out.contains_key("items") {
-            out.insert("items".into(), json!({"type":"string"}));
-        }
-        Value::Object(out)
-    }
-    clean(schema, schema, 0)
+    let mut budget = MAX_SCHEMA_UNITS;
+    sanitize_tool_schema_with_budget(schema, &mut budget)
 }
+
+/// As `sanitize_tool_schema`, drawing from a caller-owned request-level
+/// budget shared across declarations; a single schema still cannot take
+/// more than `MAX_SCHEMA_UNITS` of it.
+pub fn sanitize_tool_schema_with_budget(schema: &Value, budget: &mut usize) -> Value {
+    let allowance = (*budget).min(MAX_SCHEMA_UNITS);
+    let mut remaining = allowance;
+    let out = clean_schema(schema, schema, 0, &mut remaining);
+    *budget -= allowance - remaining;
+    out
+}
+
+#[cfg(test)]
+mod sanitize_tool_schema_tests {
+    use super::{
+        openai_request_to_gemini, sanitize_tool_schema, sanitize_tool_schema_with_budget,
+        MAX_SCHEMA_UNITS,
+    };
+    use serde_json::{json, Value};
+
+    fn count_objects(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => {
+                1 + map.values().map(count_objects).sum::<usize>()
+            }
+            Value::Array(items) => items.iter().map(count_objects).sum(),
+            _ => 0,
+        }
+    }
+
+    // 8192 charged units, each emitting at most one schema object plus
+    // a properties map, stays well under this; the unbounded expansion
+    // was tens of millions of nodes for the cases below.
+    const BOUND: usize = 20_000;
+
+    fn serialized_len(value: &Value) -> usize {
+        serde_json::to_string(value).unwrap().len()
+    }
+
+    // Budget left after one schema: the work proxy for the width
+    // tests below, where output was already small and only the
+    // uncharged iteration was unbounded.
+    fn budget_after(schema: &Value) -> (Value, usize) {
+        let mut budget = MAX_SCHEMA_UNITS;
+        let out = sanitize_tool_schema_with_budget(schema, &mut budget);
+        (out, budget)
+    }
+
+    #[test]
+    fn self_referencing_properties_are_bounded() {
+        let schema = json!({"type": "object", "properties": {
+            "p0": {"$ref": "#"}, "p1": {"$ref": "#"}, "p2": {"$ref": "#"}
+        }});
+        let out = sanitize_tool_schema(&schema);
+        assert_eq!(out["type"], "object");
+        assert!(
+            count_objects(&out) <= BOUND,
+            "output objects {} exceed bound",
+            count_objects(&out)
+        );
+    }
+
+    #[test]
+    fn self_referencing_any_of_variants_are_bounded() {
+        let schema = json!({"anyOf": [{"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"}]});
+        let out = sanitize_tool_schema(&schema);
+        assert!(
+            count_objects(&out) <= BOUND,
+            "output objects {} exceed bound",
+            count_objects(&out)
+        );
+    }
+
+    #[test]
+    fn acyclic_defs_diamond_is_bounded() {
+        // d0 -> 2x d1 -> 2x d2 ... with no cycle at all: cycle
+        // detection alone cannot bound this, the node budget must.
+        let mut defs = serde_json::Map::new();
+        for level in 0..20 {
+            let next = format!("#/$defs/d{}", level + 1);
+            defs.insert(
+                format!("d{level}"),
+                json!({"type": "object", "properties": {
+                    "x": {"$ref": next.clone()}, "y": {"$ref": next}
+                }}),
+            );
+        }
+        defs.insert("d20".into(), json!({"type": "string"}));
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/d0"}},
+            "$defs": Value::Object(defs)
+        });
+        let out = sanitize_tool_schema(&schema);
+        assert_eq!(out["type"], "object");
+        assert!(
+            count_objects(&out) <= BOUND,
+            "output objects {} exceed bound",
+            count_objects(&out)
+        );
+    }
+
+    #[test]
+    fn legitimate_nested_ref_schema_is_unchanged() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "home": {"$ref": "#/$defs/address"},
+                "work": {"$ref": "#/$defs/address"},
+                "tags": {"type": "array", "items": {"$ref": "#/$defs/label"}}
+            },
+            "required": ["home"],
+            "$defs": {
+                "address": {"type": "object", "properties": {
+                    "city": {"type": "string"},
+                    "zip": {"type": "string", "pattern": "^[0-9]{5}$"}
+                }, "required": ["city"]},
+                "label": {"type": "string", "enum": ["a", "b"]}
+            }
+        });
+        let out = sanitize_tool_schema(&schema);
+        assert!(out.get("$defs").is_none());
+        assert_eq!(out["required"], json!(["home"]));
+        for place in ["home", "work"] {
+            assert_eq!(out["properties"][place]["type"], "object");
+            assert_eq!(
+                out["properties"][place]["properties"]["city"]["type"],
+                "string"
+            );
+            assert_eq!(
+                out["properties"][place]["properties"]["zip"]["pattern"],
+                "^[0-9]{5}$"
+            );
+            assert_eq!(
+                out["properties"][place]["required"],
+                json!(["city"])
+            );
+        }
+        assert_eq!(out["properties"]["tags"]["items"]["type"], "string");
+        assert_eq!(
+            out["properties"]["tags"]["items"]["enum"],
+            json!(["a", "b"])
+        );
+    }
+    #[test]
+    fn ref_siblings_merge_over_target_instead_of_dropping() {
+        // Keywords beside `$ref` apply alongside the target: a sibling
+        // `required` unions with the target's, a sibling `enum`
+        // intersects it, and a sibling `default` survives. Returning
+        // the target alone dropped all three.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "home": {"$ref": "#/$defs/address", "required": ["zip", "city"]},
+                "label": {"$ref": "#/$defs/label", "enum": ["b", "c"], "default": "b"}
+            },
+            "$defs": {
+                "address": {"type": "object", "properties": {
+                    "city": {"type": "string"},
+                    "zip": {"type": "string"}
+                }, "required": ["city"]},
+                "label": {"type": "string", "enum": ["a", "b"]}
+            }
+        });
+        let out = sanitize_tool_schema(&schema);
+        assert_eq!(
+            out["properties"]["home"]["required"],
+            json!(["city", "zip"])
+        );
+        assert_eq!(
+            out["properties"]["home"]["properties"]["zip"]["type"],
+            "string"
+        );
+        assert_eq!(out["properties"]["label"]["type"], "string");
+        assert_eq!(out["properties"]["label"]["enum"], json!(["b"]));
+        assert_eq!(out["properties"]["label"]["default"], "b");
+        // A self-referencing sibling stays budget-bounded like a bare
+        // self-reference: the overlay is charged per expansion copy.
+        let schema = json!({"type": "object", "properties": {
+            "p0": {"$ref": "#", "default": {}},
+            "p1": {"$ref": "#", "default": {}},
+            "p2": {"$ref": "#", "default": {}}
+        }});
+        let out = sanitize_tool_schema(&schema);
+        assert!(count_objects(&out) <= BOUND, "objects {}", count_objects(&out));
+    }
+
+    #[test]
+    fn composition_siblings_merge_instead_of_dropping() {
+        // `allOf` branches and a singleton `anyOf` apply alongside the
+        // node's own keywords, like `$ref` siblings: `allOf` was never
+        // looked up (whole constraint dropped) and singleton fields
+        // were overwritten by any sibling repeating the keyword.
+        let out = sanitize_tool_schema(&json!({
+            "allOf": [
+                {"type": "object", "properties": {"city": {"type": "string"}},
+                 "required": ["city"], "minProperties": 2},
+                {"properties": {"zip": {"type": "string"}}, "required": ["zip"]}
+            ],
+            "properties": {"note": {"type": "string"}},
+            "required": ["note"], "minProperties": 1
+        }));
+        assert_eq!(out["type"], "object");
+        assert_eq!(out["required"], json!(["city", "zip", "note"]));
+        assert_eq!(out["properties"]["city"]["type"], "string");
+        assert_eq!(out["properties"]["zip"]["type"], "string");
+        assert_eq!(out["properties"]["note"]["type"], "string");
+        // Both bounds apply: the stricter one survives.
+        assert_eq!(out["minProperties"], 2);
+
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [{"type": "string", "enum": ["a", "b"], "minLength": 3,
+                       "nullable": false}],
+            "enum": ["b", "c"], "minLength": 1, "nullable": true
+        }));
+        assert_eq!(out["type"], "string");
+        assert_eq!(out["enum"], json!(["b"]));
+        assert_eq!(out["minLength"], 3);
+        assert_eq!(out["nullable"], false);
+
+        // A malformed sibling list cannot erase the target's list.
+        let out = sanitize_tool_schema(&json!({
+            "$ref": "#/$defs/address", "required": "zip",
+            "$defs": {"address": {"type": "object", "required": ["city"]}}
+        }));
+        assert_eq!(out["required"], json!(["city"]));
+
+        // Same for other typed keywords: a malformed sibling bound,
+        // `nullable`, or `pattern` cannot erase the target's valid
+        // constraint (or reach protobuf in its place).
+        let out = sanitize_tool_schema(&json!({
+            "$ref": "#/$defs/code", "minimum": "x", "nullable": "yes",
+            "pattern": 3, "type": 3,
+            "$defs": {"code": {"type": "string", "minimum": 5,
+                               "nullable": false, "pattern": "^a"}}
+        }));
+        assert_eq!(out["minimum"], 5);
+        assert_eq!(out["nullable"], false);
+        assert_eq!(out["pattern"], "^a");
+        assert_eq!(out["type"], "string");
+
+        // Self-referencing `allOf` stays budget-bounded: every branch
+        // copy is charged like a `$ref` expansion.
+        let schema = json!({"type": "object", "properties": {
+            "p0": {"allOf": [{"$ref": "#"}]},
+            "p1": {"allOf": [{"$ref": "#"}]},
+            "p2": {"allOf": [{"$ref": "#"}]}
+        }});
+        let out = sanitize_tool_schema(&schema);
+        assert!(count_objects(&out) <= BOUND, "objects {}", count_objects(&out));
+    }
+
+    #[test]
+    fn wide_self_referencing_properties_truncate_instead_of_stubbing_each() {
+        // Width is the multiplier the node-only budget missed: each of
+        // the ~4096 root copies used to emit all 1000 children, mostly
+        // as uncharged stubs (millions of objects from ~20 KB).
+        let mut properties = serde_json::Map::new();
+        for i in 0..1000 {
+            properties.insert(format!("p{i}"), json!({"$ref": "#"}));
+        }
+        let schema = json!({"type": "object", "properties": Value::Object(properties)});
+        let out = sanitize_tool_schema(&schema);
+        assert!(count_objects(&out) <= BOUND, "objects {}", count_objects(&out));
+        assert!(serialized_len(&out) <= 600_000, "bytes {}", serialized_len(&out));
+    }
+
+    #[test]
+    fn wide_self_referencing_any_of_truncates_instead_of_stubbing_each() {
+        let variants: Vec<Value> = (0..1000).map(|_| json!({"$ref": "#"})).collect();
+        let schema = json!({"anyOf": variants});
+        let out = sanitize_tool_schema(&schema);
+        assert!(count_objects(&out) <= BOUND, "objects {}", count_objects(&out));
+        assert!(serialized_len(&out) <= 600_000, "bytes {}", serialized_len(&out));
+    }
+
+    #[test]
+    fn big_description_payload_is_charged_by_bytes() {
+        // One 100 KB description on a self-referencing root was cloned
+        // per expanded copy: ~410 MB from ~100 KB of input.
+        let schema = json!({
+            "type": "object",
+            "description": "x".repeat(100_000),
+            "properties": {"p0": {"$ref": "#"}, "p1": {"$ref": "#"}, "p2": {"$ref": "#"}}
+        });
+        let out = sanitize_tool_schema(&schema);
+        assert!(serialized_len(&out) <= 300_000, "bytes {}", serialized_len(&out));
+    }
+
+    #[test]
+    fn big_enum_payload_is_charged_by_bytes() {
+        let values: Vec<Value> = (0..2000).map(|i| json!(format!("value-{i:04}-{}", "y".repeat(40)))).collect();
+        let schema = json!({
+            "type": "string",
+            "enum": values,
+            "properties": {"p0": {"$ref": "#"}, "p1": {"$ref": "#"}, "p2": {"$ref": "#"}}
+        });
+        let out = sanitize_tool_schema(&schema);
+        assert!(serialized_len(&out) <= 300_000, "bytes {}", serialized_len(&out));
+    }
+
+    #[test]
+    fn aggregate_tools_and_response_schema_share_one_budget() {
+        // 1024 declarations each minting a fresh allowance was the
+        // aggregate multiplier; names still survive, parameters stub
+        // once the shared request budget is spent.
+        let tools: Vec<Value> = (0..1024)
+            .map(|i| json!({"type": "function", "function": {
+                "name": format!("tool{i}"),
+                "parameters": {"type": "object", "properties": {
+                    "p0": {"$ref": "#"}, "p1": {"$ref": "#"}, "p2": {"$ref": "#"}
+                }}
+            }}))
+            .collect();
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "r",
+                "schema": {"type": "object", "properties": {
+                    "p0": {"$ref": "#"}, "p1": {"$ref": "#"}, "p2": {"$ref": "#"}
+                }}
+            }}
+        });
+        let out = openai_request_to_gemini(&body);
+        let declarations = out["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(declarations.len(), 1024);
+        assert_eq!(declarations[1023]["name"], "tool1023");
+        assert!(count_objects(&out) <= 300_000, "objects {}", count_objects(&out));
+        assert!(serialized_len(&out) <= 8_000_000, "bytes {}", serialized_len(&out));
+    }
+
+    #[test]
+    fn legitimate_many_tools_are_preserved() {
+        let tools: Vec<Value> = (0..50)
+            .map(|i| {
+                let mut properties = serde_json::Map::new();
+                for j in 0..10 {
+                    properties.insert(
+                        format!("arg{j}"),
+                        json!({"type": "string", "description": "d".repeat(80)}),
+                    );
+                }
+                json!({"type": "function", "function": {
+                    "name": format!("tool{i}"),
+                    "description": "does a thing",
+                    "parameters": {"type": "object", "properties": Value::Object(properties),
+                                   "required": ["arg0"]}
+                }})
+            })
+            .collect();
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools});
+        let out = openai_request_to_gemini(&body);
+        let declarations = out["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(declarations.len(), 50);
+        let last = &declarations[49]["parameters"];
+        assert_eq!(last["properties"].as_object().unwrap().len(), 10);
+        assert_eq!(last["properties"]["arg9"]["description"], "d".repeat(80));
+        assert_eq!(last["required"], json!(["arg0"]));
+    }
+
+    #[test]
+    fn junk_keys_do_not_multiply_per_copy_work() {
+        // 100k unsupported keys on a self-referencing node were
+        // iterated and string-matched for every expanded copy
+        // (~205M iterations here, billions at body-cap width).
+        // Known-key lookup makes junk width change neither the
+        // output nor the budget spent.
+        let clean = json!({
+            "description": "keep",
+            "anyOf": [{"$ref": "#"}, {"$ref": "#"}]
+        });
+        let mut junk = serde_json::Map::new();
+        for i in 0..100_000 {
+            junk.insert(format!("j{i}"), json!(0));
+        }
+        junk.insert("description".into(), json!("keep"));
+        junk.insert("anyOf".into(), json!([{"$ref": "#"}, {"$ref": "#"}]));
+        let (clean_out, clean_budget) = budget_after(&clean);
+        let (junk_out, junk_budget) = budget_after(&Value::Object(junk));
+        assert!(junk_out == clean_out);
+        assert_eq!(junk_budget, clean_budget);
+        assert!(count_objects(&junk_out) <= BOUND, "objects {}", count_objects(&junk_out));
+    }
+
+    #[test]
+    fn wide_null_any_of_variants_are_charged() {
+        // Null variants emit no node, so uncharged they were walked
+        // per expanded copy. Charged, they spend the schema budget
+        // and truncate like any other sibling list.
+        let mut variants: Vec<Value> =
+            (0..100_000).map(|_| json!({"type": "null"})).collect();
+        variants.push(json!({"$ref": "#"}));
+        variants.push(json!({"$ref": "#"}));
+        let (out, budget) = budget_after(&json!({"anyOf": variants}));
+        assert_eq!(out, json!({"nullable": true}));
+        assert_eq!(budget, 0);
+        // The legitimate nullable shape is preserved.
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        }));
+        assert_eq!(out["type"], "string");
+        assert_eq!(out["nullable"], true);
+    }
+
+    #[test]
+    fn wide_type_array_scan_is_capped() {
+        // find/any walked the whole type array per expanded copy.
+        // Past the scan cap, width changes neither output nor budget.
+        let mut kinds: Vec<Value> = (0..100_000).map(|_| json!("null")).collect();
+        kinds.push(json!("object"));
+        let wide = json!({"type": kinds, "anyOf": [{"$ref": "#"}, {"$ref": "#"}]});
+        let capped_kinds: Vec<Value> = (0..16).map(|_| json!("null")).collect();
+        let capped = json!({"type": capped_kinds, "anyOf": [{"$ref": "#"}, {"$ref": "#"}]});
+        let (wide_out, wide_budget) = budget_after(&wide);
+        let (capped_out, capped_budget) = budget_after(&capped);
+        assert!(wide_out == capped_out);
+        assert_eq!(wide_budget, capped_budget);
+        assert!(count_objects(&wide_out) <= BOUND, "objects {}", count_objects(&wide_out));
+        // Legitimate unions, kind after some nulls included, survive.
+        let out = sanitize_tool_schema(&json!({"type": ["null", "string"]}));
+        assert_eq!(out["type"], "string");
+        assert_eq!(out["nullable"], true);
+        let mut kinds: Vec<Value> = (0..8).map(|_| json!("null")).collect();
+        kinds.push(json!("integer"));
+        let out = sanitize_tool_schema(&json!({"type": kinds}));
+        assert_eq!(out["type"], "integer");
+        assert_eq!(out["nullable"], true);
+    }
+
+    #[test]
+    fn merge_rehash_of_wide_lists_is_charged() {
+        // Merging re-serialized and re-hashed the whole base
+        // `required`/`propertyOrdering`/`enum` list on every merge,
+        // uncharged: one wide list (charged once) plus hundreds of
+        // tiny allOf branches rehashed it per branch (~26.8M entry
+        // serializations per schema at budget-optimal widths).
+        // The rehash is charged like other repeated work, so the
+        // budget exhausts and later branches truncate instead.
+        for key in ["required", "propertyOrdering"] {
+            let wide: Vec<Value> = (0..4096).map(|i| json!(format!("e{i}"))).collect();
+            let mut branches = vec![json!({key: wide})];
+            for _ in 0..512 {
+                branches.push(json!({key: ["e0"]}));
+            }
+            let started = std::time::Instant::now();
+            let (_out, budget) = budget_after(&json!({"allOf": branches}));
+            eprintln!("wide {key} merge: {:?}, budget left {budget}", started.elapsed());
+            assert_eq!(budget, 0, "{key} merge rehash must exhaust the budget");
+        }
+        // `enum` intersects, so the first merge shrinks the wide
+        // base to the shared entry and later rehashes are cheap:
+        // the one wide rehash is charged (budget drops), but it
+        // does not exhaust, and the result is exact.
+        let wide: Vec<Value> = (0..4096).map(|i| json!(format!("e{i}"))).collect();
+        let mut branches = vec![json!({"enum": wide})];
+        for _ in 0..512 {
+            branches.push(json!({"enum": ["e0"]}));
+        }
+        let (out, budget) = budget_after(&json!({"allOf": branches}));
+        assert_eq!(out["enum"], json!(["e0"]));
+        assert!(budget < MAX_SCHEMA_UNITS, "enum rehash must be charged, left {budget}");
+        // Legitimate small merges still union/intersect exactly.
+        let out = sanitize_tool_schema(&json!({"allOf": [
+            {"required": ["a"], "enum": ["x", "y"]},
+            {"required": ["b"], "enum": ["y", "z"]}
+        ]}));
+        assert_eq!(out["required"], json!(["a", "b"]));
+        assert_eq!(out["enum"], json!(["y"]));
+    }
+
+    #[test]
+    fn fixed_key_precedence_is_input_order_independent() {
+        // Known-key lookup replaces key-order iteration, so these
+        // precedences no longer depend on input key order.
+        for schema in [
+            json!({"enum": ["a"], "const": "b"}),
+            json!({"const": "b", "enum": ["a"]}),
+        ] {
+            assert_eq!(sanitize_tool_schema(&schema)["enum"], json!(["b"]));
+        }
+        for schema in [
+            json!({"title": "sibling", "type": "object",
+                   "anyOf": [{"type": "string", "title": "variant"}]}),
+            json!({"anyOf": [{"type": "string", "title": "variant"}],
+                   "type": "object", "title": "sibling"}),
+        ] {
+            let out = sanitize_tool_schema(&schema);
+            assert_eq!(out["title"], "sibling");
+            // A conflicting sibling `type` no longer erases the
+            // variant's: the merge keeps the base constraint.
+            assert_eq!(out["type"], "string");
+        }
+        let out = sanitize_tool_schema(&json!({
+            "type": ["string", "null"], "nullable": false
+        }));
+        assert_eq!(out["type"], "string");
+        assert_eq!(out["nullable"], false);
+    }
+
+    #[test]
+    fn any_of_beside_one_of_conjoins_instead_of_dropping_one() {
+        // Both multi-variant: the second list used to overwrite the
+        // first in the single `anyOf` slot. The oneOf variants carry
+        // long descriptions, so the cheaper conjunction nests the
+        // anyOf list inside each oneOf variant; either direction
+        // must preserve every variant of both sides.
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [
+                {"type": "string", "pattern": "^a"},
+                {"type": "string", "pattern": "^b"}
+            ],
+            "oneOf": [
+                {"minLength": 3, "description": "d".repeat(200)},
+                {"maxLength": 5, "description": "d".repeat(200)}
+            ]
+        }));
+        let outer = out["anyOf"].as_array().unwrap();
+        assert_eq!(outer.len(), 2);
+        assert_eq!(outer[0]["minLength"], 3);
+        assert_eq!(outer[1]["maxLength"], 5);
+        for variant in outer {
+            let inner = variant["anyOf"].as_array().unwrap();
+            assert_eq!(inner.len(), 2);
+            assert_eq!(inner[0]["pattern"], "^a");
+            assert_eq!(inner[1]["pattern"], "^b");
+        }
+
+        // Same conjunction through the merge path: a `$ref` target's
+        // `anyOf` beside a sibling `anyOf` keeps both lists.
+        let out = sanitize_tool_schema(&json!({
+            "$ref": "#/$defs/code",
+            "anyOf": [{"minLength": 3}, {"maxLength": 5}],
+            "$defs": {"code": {"anyOf": [
+                {"type": "string", "pattern": "^a"},
+                {"type": "string", "pattern": "^b"}
+            ]}}
+        }));
+        let serialized = serde_json::to_string(&out).unwrap();
+        for needle in ["^a", "^b", "minLength", "maxLength"] {
+            assert!(serialized.contains(needle), "{needle} dropped: {serialized}");
+        }
+    }
+
+    #[test]
+    fn null_variant_in_one_composition_does_not_widen_past_another() {
+        // A null variant cleans to a `nullable: true` marker. When a
+        // second composition beside it admits no null, the marker
+        // must not survive the conjunction: `anyOf: [null, ...]`
+        // beside a null-free `oneOf` used to admit the null the
+        // `oneOf` rejects.
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [
+                {"type": "null"},
+                {"type": "string", "pattern": "^a"},
+                {"type": "string", "pattern": "^b"}
+            ],
+            "oneOf": [{"type": "integer"}, {"type": "boolean"}]
+        }));
+        assert_ne!(out.get("nullable"), Some(&json!(true)), "{out}");
+        let serialized = serde_json::to_string(&out).unwrap();
+        for needle in ["^a", "^b", "integer", "boolean"] {
+            assert!(serialized.contains(needle), "{needle} dropped: {serialized}");
+        }
+
+        // Same widening through a `$ref`: the target's null disjunct
+        // beside a sibling `anyOf` with no null variant.
+        let out = sanitize_tool_schema(&json!({
+            "$ref": "#/$defs/code",
+            "anyOf": [{"type": "integer"}, {"type": "boolean"}],
+            "$defs": {"code": {"anyOf": [
+                {"type": "null"}, {"type": "string"}
+            ]}}
+        }));
+        assert_ne!(out.get("nullable"), Some(&json!(true)), "{out}");
+        let serialized = serde_json::to_string(&out).unwrap();
+        for needle in ["string", "integer", "boolean"] {
+            assert!(serialized.contains(needle), "{needle} dropped: {serialized}");
+        }
+
+        // Reverse order (null-free side first, marker second) and
+        // the `allOf` route reject null the same way.
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [{"type": "integer"}, {"type": "boolean"}],
+            "oneOf": [
+                {"type": "null"},
+                {"type": "string", "pattern": "^a"},
+                {"type": "string", "pattern": "^b"}
+            ]
+        }));
+        assert_ne!(out.get("nullable"), Some(&json!(true)), "{out}");
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [
+                {"type": "null"},
+                {"type": "string", "pattern": "^a"},
+                {"type": "string", "pattern": "^b"}
+            ],
+            "allOf": [{"anyOf": [{"type": "integer"}, {"type": "boolean"}]}]
+        }));
+        assert_ne!(out.get("nullable"), Some(&json!(true)), "{out}");
+
+        // A null-free singleton composition flattens to its lone
+        // variant, losing the `anyOf` list the rejection check keys
+        // on: the other side's marker survived in both orders.
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [{"type": "null"}, {"type": "string"}],
+            "oneOf": [{"type": "integer"}]
+        }));
+        assert_ne!(out.get("nullable"), Some(&json!(true)), "{out}");
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [{"type": "integer"}],
+            "oneOf": [
+                {"type": "null"}, {"type": "string"}, {"type": "boolean"}
+            ]
+        }));
+        assert_ne!(out.get("nullable"), Some(&json!(true)), "{out}");
+        let serialized = serde_json::to_string(&out).unwrap();
+        for needle in ["integer", "string", "boolean"] {
+            assert!(serialized.contains(needle), "{needle} dropped: {serialized}");
+        }
+
+        // Same singleton widening through a `$ref`, in both orders:
+        // null-free singleton target beside a null-admitting
+        // sibling, and null-admitting target beside a null-free
+        // singleton sibling (multi-variant marker side included).
+        for schema in [
+            json!({
+                "$ref": "#/$defs/code",
+                "anyOf": [{"type": "null"}, {"type": "string"}],
+                "$defs": {"code": {"oneOf": [{"type": "integer"}]}}
+            }),
+            json!({
+                "$ref": "#/$defs/code",
+                "oneOf": [{"type": "integer"}],
+                "$defs": {"code": {"anyOf": [
+                    {"type": "null"}, {"type": "string"}
+                ]}}
+            }),
+            json!({
+                "$ref": "#/$defs/code",
+                "oneOf": [
+                    {"type": "null"}, {"type": "string"},
+                    {"type": "boolean"}
+                ],
+                "$defs": {"code": {"anyOf": [{"type": "integer"}]}}
+            }),
+            json!({
+                "$ref": "#/$defs/code",
+                "anyOf": [{"type": "integer"}],
+                "$defs": {"code": {"oneOf": [
+                    {"type": "null"}, {"type": "string"},
+                    {"type": "boolean"}
+                ]}}
+            }),
+        ] {
+            let out = sanitize_tool_schema(&schema);
+            assert_ne!(out.get("nullable"), Some(&json!(true)), "{out}");
+        }
+
+        // A singleton that admits null itself keeps admitting it:
+        // the rejection stamp must not overwrite its own marker or
+        // null `enum` entry, alone or beside another admitting side.
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [{"type": ["string", "null"]}]
+        }));
+        assert_eq!(out["nullable"], true, "{out}");
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [{"enum": [null, "a"]}]
+        }));
+        assert_ne!(out.get("nullable"), Some(&json!(false)), "{out}");
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [{"type": "null"}, {"type": "string"}],
+            "oneOf": [{"type": ["integer", "null"]}]
+        }));
+        assert_eq!(out["nullable"], true, "{out}");
+
+        // Null admitted by every applying side stays nullable, and a
+        // lone composition's null disjunct beside a nested `anyOf`
+        // alternative is still a disjunct, not a conjunct.
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [
+                {"type": "null"},
+                {"type": "string", "pattern": "^a"},
+                {"type": "string", "pattern": "^b"}
+            ],
+            "oneOf": [
+                {"type": "null"}, {"type": "integer"}, {"type": "boolean"}
+            ]
+        }));
+        assert_eq!(out["nullable"], true, "{out}");
+        let out = sanitize_tool_schema(&json!({
+            "$ref": "#/$defs/code",
+            "anyOf": [
+                {"type": "null"}, {"type": "integer"}, {"type": "boolean"}
+            ],
+            "$defs": {"code": {"anyOf": [
+                {"type": "null"}, {"type": "string"}
+            ]}}
+        }));
+        assert_eq!(out["nullable"], true, "{out}");
+        let out = sanitize_tool_schema(&json!({
+            "anyOf": [
+                {"type": "null"},
+                {"anyOf": [{"type": "integer"}, {"type": "boolean"}]}
+            ]
+        }));
+        assert_eq!(out["nullable"], true, "{out}");
+    }
+
+    #[test]
+    fn merge_conflicting_scalar_constraints_keep_base() {
+        // Overlay-wins dropped the base `pattern`/conflicting
+        // `type`/`format`: a sibling (or later `allOf` branch)
+        // repeating them erased the target's constraint.
+        let out = sanitize_tool_schema(&json!({
+            "$ref": "#/$defs/code",
+            "type": "integer", "pattern": "^b", "format": "email",
+            "$defs": {"code": {"type": "string", "pattern": "^a",
+                               "format": "date"}}
+        }));
+        assert_eq!(out["type"], "string");
+        assert_eq!(out["pattern"], "^a");
+        assert_eq!(out["format"], "date");
+
+        let out = sanitize_tool_schema(&json!({
+            "allOf": [
+                {"type": "string", "pattern": "^a"},
+                {"type": "integer", "pattern": "^b"}
+            ]
+        }));
+        assert_eq!(out["type"], "string");
+        assert_eq!(out["pattern"], "^a");
+
+        // `integer` narrows `number` in either order; annotations
+        // still take the sibling's value.
+        for schema in [
+            json!({"allOf": [{"type": "number"}], "type": "integer",
+                   "title": "sibling"}),
+            json!({"allOf": [{"type": "integer", "title": "branch"}],
+                   "type": "number", "title": "sibling"}),
+        ] {
+            let out = sanitize_tool_schema(&schema);
+            assert_eq!(out["type"], "integer");
+            assert_eq!(out["title"], "sibling");
+        }
+    }
+
+    #[test]
+    fn standalone_malformed_allowlisted_keywords_are_dropped() {
+        // No valid base to protect here: wrong-typed allowlisted
+        // values were cloned verbatim into the protobuf schema.
+        // `default`/`example` accept any shape and survive.
+        let out = sanitize_tool_schema(&json!({
+            "type": 3, "minimum": "x", "maximum": "x",
+            "required": "zip", "propertyOrdering": "zip",
+            "nullable": "yes", "pattern": 3, "format": 3,
+            "description": 3, "title": 3, "enum": "a",
+            "minLength": "3", "maxLength": 1.5, "minItems": -1,
+            "default": {"any": 1}, "example": [1]
+        }));
+        for key in [
+            "type", "minimum", "maximum", "required", "propertyOrdering",
+            "nullable", "pattern", "format", "description", "title",
+            "enum", "minLength", "maxLength", "minItems",
+        ] {
+            assert!(out.get(key).is_none(), "{key} kept: {out}");
+        }
+        assert_eq!(out["default"], json!({"any": 1}));
+        assert_eq!(out["example"], json!([1]));
+
+        // A non-string `type` array entry is not a kind; a later
+        // string entry still counts, and name lists keep only
+        // string entries.
+        let out = sanitize_tool_schema(&json!({"type": [123]}));
+        assert!(out.get("type").is_none(), "{out}");
+        let out = sanitize_tool_schema(&json!({
+            "type": [123, "string", "null"],
+            "required": ["zip", 3], "propertyOrdering": ["zip", 3]
+        }));
+        assert_eq!(out["type"], "string");
+        assert_eq!(out["nullable"], true);
+        assert_eq!(out["required"], json!(["zip"]));
+        assert_eq!(out["propertyOrdering"], json!(["zip"]));
+
+        // Well-typed values are unchanged, nested included.
+        let out = sanitize_tool_schema(&json!({
+            "type": "object",
+            "properties": {"n": {"type": "number", "minimum": 5,
+                                 "nullable": false}}
+        }));
+        assert_eq!(out["properties"]["n"]["minimum"], 5);
+        assert_eq!(out["properties"]["n"]["nullable"], false);
+    }
+
+}
+
 
 pub fn openai_request_to_gemini(body: &Value) -> Value {
     let mut contents: Vec<Value> = Vec::new();
@@ -420,12 +2085,28 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
     // function calls back. The gateway normalizes the tools array before any
     // dialect translation, so each entry is the nested `{type, function}`
     // shape; a flat entry is accepted too.
+    // One budget for every declaration plus responseSchema below: a
+    // per-tool allowance would multiply by the declaration count.
+    let mut schema_budget = MAX_REQUEST_SCHEMA_UNITS;
     if let Some(tools) = body.get("tools").and_then(|t| t.as_array()) {
+        // An `allowed_tools` subset prunes the declarations too, so an
+        // excluded tool is unreachable even on lanes that later
+        // rewrite toolConfig (Antigravity VALIDATED) or only honour
+        // allowedFunctionNames under ANY.
+        let allowed = allowed_tools(body);
+        let allowed_set: Option<std::collections::HashSet<&AllowedTool>> =
+            allowed.as_ref().map(|entries| entries.iter().collect());
         let mut declarations: Vec<Value> = Vec::new();
         for tool in tools {
             let f = tool.get("function").unwrap_or(tool);
-            let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if name.is_empty() {
+            // Canonical custom tools nest the name under
+            // `custom.name`; disagreeing spellings name nothing.
+            let name = offered_tool_name(tool).unwrap_or("");
+            if name.is_empty()
+                || allowed_set
+                    .as_ref()
+                    .is_some_and(|entries| !allowed_tool_kept(entries, tool))
+            {
                 continue;
             }
             let mut decl = json!({"name": name});
@@ -433,12 +2114,18 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
                 decl["description"] = d.clone();
             }
             if let Some(p) = f.get("parameters").or_else(|| f.get("input_schema")) {
-                decl["parameters"] = sanitize_tool_schema(p);
+                decl["parameters"] = sanitize_tool_schema_with_budget(p, &mut schema_budget);
             }
             declarations.push(decl);
         }
         if !declarations.is_empty() {
             out["tools"] = json!([{"functionDeclarations": declarations}]);
+            out["toolConfig"] = json!({"functionCallingConfig": gemini_tool_mode(body)});
+        } else if allowed.is_some() {
+            // The subset named nothing offered: keep the restriction
+            // visible (NONE, or ANY naming the subset for the
+            // upstream to judge) instead of silently degrading to
+            // unrestricted plain chat.
             out["toolConfig"] = json!({"functionCallingConfig": gemini_tool_mode(body)});
         }
     }
@@ -484,7 +2171,7 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
             Some("json_schema") => {
                 cfg["responseMimeType"] = json!("application/json");
                 if let Some(schema) = format.pointer("/json_schema/schema") {
-                    cfg["responseSchema"] = sanitize_tool_schema(schema);
+                    cfg["responseSchema"] = sanitize_tool_schema_with_budget(schema, &mut schema_budget);
                 }
             }
             _ => {}
@@ -596,17 +2283,27 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
 /// `candidatesTokenCount`; omitting them undercounts completion and the
 /// total. Cached prompt tokens surface as `prompt_tokens_details`.
 fn gemini_usage_to_openai(u: &Value) -> Value {
-    let prompt = u.get("promptTokenCount").and_then(Value::as_i64).unwrap_or(0);
+    let prompt = u
+        .get("promptTokenCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
     let candidates = u
         .get("candidatesTokenCount")
         .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let thoughts = u.get("thoughtsTokenCount").and_then(Value::as_i64).unwrap_or(0);
-    let completion = candidates + thoughts;
+        .unwrap_or(0)
+        .max(0);
+    let thoughts = u
+        .get("thoughtsTokenCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let completion = candidates.saturating_add(thoughts);
     let total = u
         .get("totalTokenCount")
         .and_then(Value::as_i64)
-        .unwrap_or(prompt + completion);
+        .map(|t| t.max(0))
+        .unwrap_or_else(|| prompt.saturating_add(completion));
     let mut usage = json!({
         "prompt_tokens": prompt,
         "completion_tokens": completion,
@@ -1255,6 +2952,227 @@ mod tool_choice_mapping_tests {
             "an absent tool_choice must not change the default"
         );
     }
+
+    /// allowed_tools subset x mode matrix: declarations are pruned to
+    /// the subset, mode:auto is VALIDATED+names (may answer; Gemini
+    /// rejects allowedFunctionNames under AUTO), required is ANY,
+    /// and a nameless subset fails closed as NONE — never ANY over
+    /// the full toolset.
+    #[test]
+    fn allowed_tools_prunes_and_honours_mode() {
+        let offered = json!([
+            {"function": {"name": "read"}},
+            {"function": {"name": "search"}},
+            {"function": {"name": "delete"}}
+        ]);
+        for (subset, mode, want_decls, want_mode) in [
+            (json!([{"type": "function", "name": "read"}]), "auto",
+             vec!["read"], "VALIDATED"),
+            (json!([{"type": "function", "name": "read"}]), "required",
+             vec!["read"], "ANY"),
+            (json!([{"type": "function", "name": "read"},
+                    {"type": "function", "function": {"name": "search"}}]), "auto",
+             vec!["read", "search"], "VALIDATED"),
+            (json!([{"type": "function", "name": "read"},
+                    {"type": "function", "name": "search"}]), "required",
+             vec!["read", "search"], "ANY"),
+            // Blank flat name must not shadow the nested name.
+            (json!([{"type": "function", "name": " ",
+                     "function": {"name": "read"}}]), "auto",
+             vec!["read"], "VALIDATED"),
+            (json!([{"type": "function"}]), "auto", vec![], "NONE"),
+            (json!([{"type": "function"}]), "required", vec![], "NONE"),
+            (json!([]), "required", vec![], "NONE"),
+        ] {
+            let out = openai_request_to_gemini(&json!({
+                "messages": [], "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": mode, "tools": subset}
+            }));
+            let decls: Vec<&str> = out["tools"][0]["functionDeclarations"].as_array()
+                .map(|a| a.iter().filter_map(|d| d["name"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(decls, want_decls, "subset {subset} mode {mode}");
+            assert!(!decls.contains(&"delete"), "excluded tool declared: {out}");
+            let cfg = &out["toolConfig"]["functionCallingConfig"];
+            assert_eq!(cfg["mode"], want_mode, "subset {subset} mode {mode}");
+            if !want_decls.is_empty() {
+                assert_eq!(cfg["allowedFunctionNames"], json!(want_decls),
+                           "subset {subset} mode {mode}");
+            }
+            assert_ne!(cfg["mode"], "AUTO",
+                       "AUTO+allowedFunctionNames is rejected upstream: {out}");
+        }
+        // Missing mode reads as auto: VALIDATED+names, never AUTO+names.
+        let out = openai_request_to_gemini(&json!({
+            "messages": [], "tools": offered,
+            "tool_choice": {"type": "allowed_tools",
+                            "tools": [{"type": "function", "name": "read"}]}
+        }));
+        let cfg = &out["toolConfig"]["functionCallingConfig"];
+        assert_eq!(cfg["mode"], "VALIDATED", "{out}");
+        assert_eq!(cfg["allowedFunctionNames"], json!(["read"]));
+    }
+
+    /// Subset-entry name spellings: a server entry named only via
+    /// `function.name` names that one server tool (declaration and
+    /// `allowedFunctionNames` alike), not every tool of its type;
+    /// an entry whose spellings disagree names nothing.
+    #[test]
+    fn allowed_tools_subset_entry_name_spellings() {
+        let offered = json!([
+            {"type": "web_search", "name": "search"},
+            {"type": "web_search", "name": "other"},
+            {"function": {"name": "read"}},
+            {"function": {"name": "delete"}}
+        ]);
+        let out = openai_request_to_gemini(&json!({
+            "messages": [], "tools": offered,
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "web_search",
+                           "function": {"name": "other"}}]}
+        }));
+        let decls: Vec<&str> = out["tools"][0]["functionDeclarations"].as_array()
+            .map(|a| a.iter().filter_map(|d| d["name"].as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(decls, vec!["other"], "{out}");
+        assert_eq!(
+            out["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+            json!(["other"]), "{out}");
+
+        for subset_entry in [
+            json!({"type": "function", "name": "read",
+                   "function": {"name": "delete"}}),
+            json!({"type": "web_search", "name": "search",
+                   "function": {"name": "other"}}),
+            json!({"name": "read", "custom": {"name": "delete"}}),
+        ] {
+            let out = openai_request_to_gemini(&json!({
+                "messages": [], "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": "required",
+                                "tools": [subset_entry]}
+            }));
+            assert!(out.get("tools").is_none(), "{out}");
+            assert_eq!(
+                out["toolConfig"]["functionCallingConfig"]["mode"], "NONE",
+                "{out}");
+        }
+    }
+
+    /// Kind collisions must not widen: a subset entry naming one kind
+    /// never keeps a same-named declaration of another kind, a
+    /// type-only server entry keeps the server tool it identifies
+    /// (and names its declaration), and a blank flat name never
+    /// shadows a server type.
+    #[test]
+    fn allowed_tools_kind_collision_does_not_widen() {
+        let server = json!({"type": "web_search_20250305", "name": "web_search"});
+        let function = json!({"type": "function",
+                              "function": {"name": "web_search"}});
+        let custom = json!({"type": "custom", "name": "read"});
+        let read_fn = json!({"type": "function", "function": {"name": "read"}});
+        for (offered, subset, mode, want_decls, want_mode, want_names) in [
+            // Function subset, only the server tool offered.
+            (vec![server.clone()],
+             json!([{"type": "function", "name": "web_search"}]), "required",
+             vec![], "ANY", Some(vec!["web_search"])),
+            // Server subset, only the function offered.
+            (vec![function.clone()],
+             json!([{"type": "web_search_20250305", "name": "web_search"}]),
+             "required", vec![], "ANY", Some(vec!["web_search"])),
+            // Server subset with a mismatched name keeps nothing.
+            (vec![server.clone()],
+             json!([{"type": "web_search_20250305", "name": "other"}]),
+             "required", vec![], "ANY", Some(vec!["other"])),
+            // Server subset, exact type+name keeps it.
+            (vec![server.clone()],
+             json!([{"type": "web_search_20250305", "name": "web_search"}]),
+             "required", vec!["web_search"], "ANY", Some(vec!["web_search"])),
+            // Type-only server entry keeps the server tool and names
+            // its declaration, under VALIDATED for mode:auto too.
+            (vec![server.clone()],
+             json!([{"type": "web_search_20250305"}]),
+             "auto", vec!["web_search"], "VALIDATED", Some(vec!["web_search"])),
+            // Type-only server entry, only a same-named function
+            // offered: nothing kept, no name to list.
+            (vec![function],
+             json!([{"type": "web_search_20250305"}]),
+             "required", vec![], "ANY", None),
+            // Function subset must not keep a same-named custom tool,
+            // and a custom subset must not keep the function.
+            (vec![custom.clone()],
+             json!([{"type": "function", "name": "read"}]), "required",
+             vec![], "ANY", Some(vec!["read"])),
+            (vec![read_fn.clone()],
+             json!([{"type": "custom", "name": "read"}]), "required",
+             vec![], "ANY", Some(vec!["read"])),
+            (vec![custom.clone()],
+             json!([{"type": "custom", "name": "read"}]), "required",
+             vec!["read"], "ANY", Some(vec!["read"])),
+            // Name-only entry matches function/custom by name, never
+            // a server tool.
+            (vec![custom], json!([{"name": "read"}]), "required",
+             vec!["read"], "ANY", Some(vec!["read"])),
+            (vec![server.clone()], json!([{"name": "web_search"}]), "required",
+             vec![], "ANY", Some(vec!["web_search"])),
+            // Server-typed hybrid carrying a function container is
+            // still a server tool: a function entry must not keep it.
+            (
+                vec![json!({"type": "web_search_20250305", "name": "web_search",
+                         "function": {"name": "web_search"}})],
+                json!([{"type": "function", "name": "web_search"}]),
+                "required",
+                vec![],
+                "ANY",
+                Some(vec!["web_search"]),
+            ),
+            // Nested-named server entry names one server tool, not
+            // every tool of that type.
+            (
+                vec![
+                    json!({"type": "web_search_20250305", "name": "search_a"}),
+                    json!({"type": "web_search_20250305", "name": "search_b"}),
+                ],
+                json!([{"type": "web_search_20250305",
+                     "function": {"name": "search_a"}}]),
+                "required",
+                vec!["search_a"],
+                "ANY",
+                Some(vec!["search_a"]),
+            ),
+            // Disagreeing entry spellings allow nothing.
+            (
+                vec![json!({"type": "function", "function": {"name": "read"}})],
+                json!([{"type": "function", "name": "read",
+                     "function": {"name": "delete"}}]),
+                "required",
+                vec![],
+                "NONE",
+                None,
+            ),
+            // Blank flat name falls through to the server type.
+            (vec![read_fn, server],
+             json!([{"name": " ", "type": "web_search_20250305"}]),
+             "required", vec!["web_search"], "ANY", Some(vec!["web_search"])),
+        ] {
+            let out = openai_request_to_gemini(&json!({
+                "messages": [], "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": mode,
+                                "tools": subset}
+            }));
+            let decls: Vec<&str> = out["tools"][0]["functionDeclarations"].as_array()
+                .map(|a| a.iter().filter_map(|d| d["name"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(decls, want_decls, "subset {subset} mode {mode}: {out}");
+            let cfg = &out["toolConfig"]["functionCallingConfig"];
+            assert_eq!(cfg["mode"], want_mode, "subset {subset} mode {mode}: {out}");
+            match want_names {
+                Some(names) => assert_eq!(cfg["allowedFunctionNames"], json!(names),
+                                          "subset {subset} mode {mode}: {out}"),
+                None => assert!(cfg.get("allowedFunctionNames").is_none(),
+                                "subset {subset} mode {mode}: {out}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1353,6 +3271,29 @@ mod api_compat_edge_tests {
         assert_eq!(
             o["usage"]["completion_tokens_details"]["reasoning_tokens"], 7
         );
+    }
+
+    #[test]
+    fn usage_counts_saturate_and_clamp_negative_legs() {
+        let u = gemini_usage_to_openai(&json!({
+            "promptTokenCount": i64::MAX, "candidatesTokenCount": i64::MAX,
+            "thoughtsTokenCount": 1
+        }));
+        assert_eq!(u["prompt_tokens"], i64::MAX);
+        assert_eq!(u["completion_tokens"], i64::MAX);
+        assert_eq!(u["total_tokens"], i64::MAX);
+        assert_eq!(u["completion_tokens_details"]["reasoning_tokens"], 1);
+
+        let u = gemini_usage_to_openai(&json!({
+            "promptTokenCount": -5, "candidatesTokenCount": -2,
+            "thoughtsTokenCount": -1, "totalTokenCount": -9,
+            "cachedContentTokenCount": -3
+        }));
+        assert_eq!(u["prompt_tokens"], 0);
+        assert_eq!(u["completion_tokens"], 0);
+        assert_eq!(u["total_tokens"], 0);
+        assert!(u.get("prompt_tokens_details").is_none());
+        assert!(u.get("completion_tokens_details").is_none());
     }
 
     #[test]

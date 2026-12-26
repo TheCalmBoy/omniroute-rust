@@ -21,6 +21,72 @@ fn parse_body(bytes: &Bytes) -> Result<Value, ApiError> {
     crate::server::body::parse_json_body(bytes)
 }
 
+/// Media types are case-insensitive (RFC 9110): `Multipart/Form-Data`
+/// and `Application/JSON` are parsed as such upstream, so every
+/// branch decision here must be too — a case-sensitive check let a
+/// capitalised spelling skip scope, duplicate-field, validation,
+/// redaction and model-rewrite handling while forwarding verbatim.
+fn media_type(content_type: Option<&str>) -> &str {
+    content_type
+        .and_then(|c| c.split(';').next())
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn is_multipart_ct(content_type: Option<&str>) -> bool {
+    media_type(content_type)
+        .get(.."multipart/form-data".len())
+        .is_some_and(|m| m.eq_ignore_ascii_case("multipart/form-data"))
+}
+
+fn is_json_ct(content_type: Option<&str>) -> bool {
+    media_type(content_type)
+        .to_ascii_lowercase()
+        .contains("json")
+}
+
+/// A body that opens like a JSON object, whatever the declared
+/// Content-Type: optional whitespace/BOM, then `{`. Some upstreams
+/// parse such bodies as JSON regardless of Content-Type, so the
+/// strict JSON verdict (duplicate keys, BOM, trailing garbage),
+/// scope judging, validation, redaction and model rewrite must all
+/// apply — a wrong Content-Type must not downgrade any of them to a
+/// verbatim forward a first-wins/BOM-stripping parser reads
+/// differently.
+fn json_shaped_body(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.first().is_some_and(u8::is_ascii_whitespace) {
+        rest = &rest[1..];
+    }
+    if let Some(stripped) = rest.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        rest = stripped;
+        while rest.first().is_some_and(u8::is_ascii_whitespace) {
+            rest = &rest[1..];
+        }
+    }
+    rest.first() == Some(&b'{')
+}
+
+/// The model the body itself names, whatever lane carries it. This
+/// is the model upstream executes, so scope must judge it even when
+/// `x-omniroute-provider` already named a (decoy) model.
+fn passthrough_body_model(bytes: &[u8], content_type: Option<&str>) -> Option<String> {
+    if is_multipart_ct(content_type) {
+        return extract_multipart_model(bytes, content_type);
+    }
+    // JSON-shaped bodies are judged even under a missing/wrong
+    // Content-Type: some upstreams parse the body regardless.
+    if !json_shaped_body(bytes) {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(bytes).ok()?;
+    body.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+}
+
 fn extract_model(body: &Value) -> Result<String, ApiError> {
     let model = body
         .get("model")
@@ -529,7 +595,7 @@ fn resolve_passthrough_provider(
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if ct.starts_with("multipart/form-data") {
+    if is_multipart_ct(Some(ct)) {
         if let Some(m) = extract_multipart_model(bytes, Some(ct)) {
             let parsed = parse_model_with_registry(state, &m);
             if let Some(provider) = parsed.provider {
@@ -545,6 +611,13 @@ fn resolve_passthrough_provider(
 struct MultipartPart {
     name: String,
     is_file: bool,
+    /// Framing a last-wins upstream parser could read differently
+    /// than this first-wins parse: duplicate Content-Disposition
+    /// headers/parameters, RFC 5987 `name*`-style parameters this
+    /// parser ignores, or a non-`form-data` disposition. Such parts
+    /// are kept (even unnamed) so callers can refuse the request
+    /// instead of judging one framing and forwarding another.
+    ambiguous: bool,
     value_start: usize,
     value_end: usize,
 }
@@ -626,11 +699,21 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Vec<MultipartPart> {
                 value_end -= 1;
             }
         }
+        let ambiguous = disposition_ambiguous(&headers);
         if let Some(name) = disposition_param(&headers, "name") {
             parts.push(MultipartPart {
                 is_file: disposition_param(&headers, "filename")
                     .is_some_and(|f| !f.is_empty()),
                 name,
+                ambiguous,
+                value_start,
+                value_end,
+            });
+        } else if ambiguous {
+            parts.push(MultipartPart {
+                name: String::new(),
+                is_file: false,
+                ambiguous,
                 value_start,
                 value_end,
             });
@@ -640,11 +723,31 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Vec<MultipartPart> {
     parts
 }
 
-/// One Content-Disposition parameter by exact key. Splitting on `;`
-/// (quote-aware) and matching the whole key is what keeps
-/// `filename="x"` from answering a lookup for `name`, and unquoted
-/// tokens (`name=model`) parse the same as quoted ones.
-fn disposition_param(headers: &str, key: &str) -> Option<String> {
+/// Split a header value on `;` outside quotes: a quoted boundary or
+/// filename may itself contain semicolons.
+fn split_header_params(value: &str) -> Vec<&str> {
+    let mut quoted = false;
+    let mut start = 0usize;
+    let mut segments = Vec::new();
+    for (i, b) in value.bytes().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            b';' if !quoted => {
+                segments.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&value[start..]);
+    segments
+}
+
+/// Every Content-Disposition header in a part, as (disposition type,
+/// parameters in order). First-wins lookups read this list; the
+/// ambiguity check reads it whole.
+fn disposition_headers(headers: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out = Vec::new();
     for line in headers.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -652,36 +755,93 @@ fn disposition_param(headers: &str, key: &str) -> Option<String> {
         if !name.trim().eq_ignore_ascii_case("content-disposition") {
             continue;
         }
-        let mut quoted = false;
-        let mut start = 0usize;
-        let bytes = value.as_bytes();
-        let mut segments: Vec<&str> = Vec::new();
-        for (i, b) in bytes.iter().enumerate() {
-            match b {
-                b'"' => quoted = !quoted,
-                b';' if !quoted => {
-                    segments.push(&value[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        segments.push(&value[start..]);
-        for segment in segments {
+        let segments = split_header_params(value);
+        let kind = segments
+            .first()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut params = Vec::new();
+        for segment in segments.iter().skip(1) {
             let Some((k, v)) = segment.split_once('=') else {
                 continue;
             };
-            if k.trim().eq_ignore_ascii_case(key) {
-                let v = v.trim();
-                let v = v
-                    .strip_prefix('"')
-                    .and_then(|rest| rest.strip_suffix('"'))
-                    .unwrap_or(v);
-                return Some(v.to_string());
-            }
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(v);
+            params.push((k.trim().to_ascii_lowercase(), v.to_string()));
         }
+        out.push((kind, params));
     }
-    None
+    out
+}
+
+/// One Content-Disposition parameter by exact key. Matching the
+/// whole key is what keeps `filename="x"` from answering a lookup
+/// for `name`, and unquoted tokens (`name=model`) parse the same
+/// as quoted ones.
+fn disposition_param(headers: &str, key: &str) -> Option<String> {
+    disposition_headers(headers)
+        .into_iter()
+        .flat_map(|(_, params)| params)
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
+/// Framing this parser and a last-wins upstream parser can read
+/// differently: more than one Content-Disposition header, a
+/// repeated parameter (`name="file"; name="model"` is a file here
+/// and a second model field there, evading the duplicate-field
+/// count), an RFC 5987 `name*`/`filename*` parameter this parser
+/// ignores but an upstream may decode, a disposition type other
+/// than `form-data` (counted as a field here, skipped there),
+/// whitespace around the disposition header name, or a `model`
+/// part carrying a `filename` parameter (empty included).
+fn disposition_ambiguous(headers: &str) -> bool {
+    // Folded header lines and escaped quotes desync the quote-aware
+    // split from parsers that unfold/unescape first. Whitespace
+    // around the disposition header name (`Content-Disposition :`)
+    // is trimmed here but kept by parsers that capture the raw name,
+    // which then skip the part this gateway judges.
+    if headers.lines().any(|line| {
+        line.starts_with([' ', '\t'])
+            || line.contains("\\\"")
+            || line.split_once(':').is_some_and(|(name, _)| {
+                name.trim().eq_ignore_ascii_case("content-disposition")
+                    && name != name.trim()
+            })
+    }) {
+        return true;
+    }
+    let dispositions = disposition_headers(headers);
+    if dispositions.len() > 1 {
+        return true;
+    }
+    let Some((kind, params)) = dispositions.first() else {
+        return false;
+    };
+    if kind != "form-data" {
+        return true;
+    }
+    // A `model` part carrying `filename` at all, empty included:
+    // judged as the model field here, classified as a file part by
+    // parsers keying on filename presence, so upstream runs its
+    // default under the judged label.
+    let is_model = params
+        .iter()
+        .any(|(key, value)| key == "name" && value == "model");
+    if is_model && params.iter().any(|(key, _)| key == "filename") {
+        return true;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for (key, _) in params {
+        if key.ends_with('*') || seen.contains(&key.as_str()) {
+            return true;
+        }
+        seen.push(key);
+    }
+    false
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -710,15 +870,15 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// first delimiter-looking line (preamble tolerated).
 fn multipart_boundary(body: &[u8], content_type: Option<&str>) -> Option<String> {
     if let Some(ct) = content_type {
-        for param in ct.split(';') {
-            let param = param.trim();
-            if let Some(v) = param
-                .strip_prefix("boundary=")
-                .or_else(|| param.strip_prefix("Boundary="))
-            {
-                let v = v.trim().trim_matches('"');
-                if !v.is_empty() {
-                    return Some(v.to_string());
+        for param in split_header_params(ct) {
+            // Parameter names are case-insensitive; the boundary
+            // value itself is not.
+            if let Some((key, v)) = param.trim().split_once('=') {
+                if key.trim().eq_ignore_ascii_case("boundary") {
+                    let v = v.trim().trim_matches('"');
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
                 }
             }
         }
@@ -771,6 +931,47 @@ fn rewrite_multipart_field(
     out.extend_from_slice(new_value.as_bytes());
     out.extend_from_slice(&body[part.value_end..]);
     Some(out)
+}
+
+/// Ambiguous multipart framing is a 400, never a verbatim forward:
+/// the gateway judges/rewrites under the first `boundary`
+/// parameter and first disposition parameter, while last-wins
+/// media-type/form parsers upstream (Go, Python email-style) frame
+/// the same bytes under the last — a dual-framed body then executes
+/// a model scope never saw. Covers duplicate/`boundary*`
+/// Content-Type parameters, ambiguous part dispositions (see
+/// [`disposition_ambiguous`]), and a file part named `model`
+/// (judged as no model field here, read as the model there).
+fn multipart_framing_error(body: &[u8], content_type: Option<&str>) -> Option<ApiError> {
+    let ambiguous_ct = content_type.is_some_and(|ct| {
+        if ct.contains("\\\"") {
+            return true;
+        }
+        let mut boundaries = 0usize;
+        for param in split_header_params(ct).iter().skip(1) {
+            if let Some((key, _)) = param.trim().split_once('=') {
+                let key = key.trim();
+                if key.eq_ignore_ascii_case("boundary*") {
+                    return true;
+                }
+                if key.eq_ignore_ascii_case("boundary") {
+                    boundaries += 1;
+                }
+            }
+        }
+        boundaries > 1
+    });
+    let ambiguous_part = multipart_parts(body, content_type)
+        .iter()
+        .any(|part| part.ambiguous || (part.name == "model" && part.is_file));
+    if ambiguous_ct || ambiguous_part {
+        Some(ApiError::invalid_param(
+            "content-type",
+            "ambiguous multipart framing is not allowed",
+        ))
+    } else {
+        None
+    }
 }
 
 /// Mask secret-shaped text in multipart non-file fields (prompt,
@@ -978,6 +1179,95 @@ fn scope_allows(
     state.api_keys.admits_provider(&entry, provider)
 }
 
+/// Raw-passthrough verdict: the header/resolved model AND the model
+/// the body names must both be in scope. Judging only the resolved
+/// model let `x-omniroute-provider: openai/tts-1` act as a decoy
+/// while the forwarded body ran any same-provider model on the
+/// operator's credentials, with spend labelled as the decoy.
+/// Returns the model to blame on denial.
+fn raw_passthrough_scope_denied<'a>(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: &'a str,
+    resolved_model: Option<&'a str>,
+    body_model: Option<&'a str>,
+) -> Option<&'a str> {
+    if !scope_allows(state, headers, provider, resolved_model) {
+        return Some(resolved_model.unwrap_or(provider));
+    }
+    if let Some(body_model) = body_model {
+        if !scope_allows(state, headers, provider, Some(body_model)) {
+            return Some(body_model);
+        }
+    }
+    None
+}
+
+/// Batch-create scope verdict: the top-level `model` (when present
+/// at all) is not what a batch executes. Anthropic batches carry
+/// `requests[].params.model` inline and OpenAI batches execute
+/// whatever models the uploaded `input_file_id` file names, so
+/// judging only a cheap top-level decoy let a restricted key run
+/// expensive batch work. Every inline params model (plus nested
+/// `models[]`/`provider` routing inside params) is judged against
+/// the same allow lists; file-backed batches cannot be judged
+/// here, so they need provider-wide scope. Returns the label to
+/// blame on denial.
+fn batch_scope_denied(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: &str,
+    body: &Value,
+) -> Option<String> {
+    let entry = crate::server::auth::model_access_entry(state, headers)?;
+    if let Some(denied) =
+        crate::core::chat_core::nested_model_scope_denied(state, &entry, provider, body)
+    {
+        return Some(denied);
+    }
+    if let Some(requests) = body.get("requests") {
+        if requests.is_null() {
+            return Some("requests".to_string());
+        }
+        let Some(requests) = requests.as_array() else {
+            return Some("requests".to_string());
+        };
+        for row in requests {
+            let Some(params) = row.get("params").filter(|p| p.is_object()) else {
+                return Some("requests[].params".to_string());
+            };
+            let Some(model) = params
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            else {
+                return Some("requests[].params.model".to_string());
+            };
+            if !scope_allows(state, headers, provider, Some(model)) {
+                return Some(model.to_string());
+            }
+            if let Some(denied) =
+                crate::core::chat_core::nested_model_scope_denied(state, &entry, provider, params)
+            {
+                return Some(denied);
+            }
+        }
+        // No early return: a body carrying both clean inline
+        // requests[] and an input_file_id must still have the
+        // file judged below, or the clean rows smuggle the file.
+    }
+    if body
+        .get("input_file_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+        && !state.api_keys.admits_provider(&entry, provider)
+    {
+        return Some("input_file_id".to_string());
+    }
+    None
+}
+
 /// Search-surface scope verdict for one named provider: every
 /// sibling route that can reach search (header-named, body-named,
 /// legacy passthrough) judges `admits_search_candidate`, never the
@@ -1123,13 +1413,18 @@ fn gemini_embedding_transform(
         req
     };
     let batch = texts.len() > 1;
+    // The model id is one path segment: encode it so a crafted id
+    // ("../../v1beta/files", "?key=evil#x") cannot traverse or inject
+    // query/fragment into the upstream URL. The JSON body keeps the
+    // raw id; only the path segment is encoded.
+    let encoded = crate::upstream::executor::encode_path_segment(&model);
     let (sub, payload) = if batch {
         (
-            format!("models/{model}:batchEmbedContents"),
+            format!("models/{encoded}:batchEmbedContents"),
             serde_json::json!({"requests": texts.iter().map(|t| one(t)).collect::<Vec<_>>()}),
         )
     } else {
-        (format!("models/{model}:embedContent"), one(&texts[0]))
+        (format!("models/{encoded}:embedContent"), one(&texts[0]))
     };
     Ok((sub, Bytes::from(payload.to_string()), model, batch))
 }
@@ -1364,9 +1659,12 @@ async fn passthrough(
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let is_multipart = inbound_ct
-            .as_deref()
-            .is_some_and(|c| c.starts_with("multipart/form-data"));
+        let is_multipart = is_multipart_ct(inbound_ct.as_deref());
+        if is_multipart {
+            if let Some(e) = multipart_framing_error(&bytes, inbound_ct.as_deref()) {
+                return e.into();
+            }
+        }
         if is_multipart && multipart_field_count(&bytes, inbound_ct.as_deref(), "model") > 1 {
             return ApiError::invalid_param(
                 "model",
@@ -1398,6 +1696,23 @@ async fn passthrough(
                 body_model.as_deref().unwrap_or(&provider),
             )
             .into();
+        }
+        // Nested decoy: a cheap top-level model must not hide
+        // nested routing targets, nor the models a batch actually
+        // executes (params/file).
+        if let Ok(body) = parse_body(&bytes) {
+            let denied = crate::server::auth::model_access_entry(&state, &headers)
+                .and_then(|entry| {
+                    crate::core::chat_core::nested_model_scope_denied(&state, &entry, &provider, &body)
+                })
+                .or_else(|| {
+                    (sub == "batches")
+                        .then(|| batch_scope_denied(&state, &headers, &provider, &body))
+                        .flatten()
+                });
+            if let Some(denied) = denied {
+                return scope_denied_error(&state, &headers, &provider, &denied).into();
+            }
         }
         // Mask JSON content on this branch too; a non-JSON (multipart)
         // body is forwarded untouched — redaction is a JSON-content
@@ -1521,6 +1836,11 @@ async fn passthrough(
         if let Some(e) = free_lane_passthrough_refusal(&state, &provider, None) {
             return e.into();
         }
+        if sub == "batches" {
+            if let Some(denied) = batch_scope_denied(&state, &headers, &provider, &body) {
+                return scope_denied_error(&state, &headers, &provider, &denied).into();
+            }
+        }
         let (body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
             state.clone(),
             headers.clone(),
@@ -1596,6 +1916,20 @@ async fn passthrough(
             .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
         {
             return scope_denied_error(&state, &headers, &provider, &model).into();
+        }
+    }
+    {
+        let denied = crate::server::auth::model_access_entry(&state, &headers)
+            .and_then(|entry| {
+                crate::core::chat_core::nested_model_scope_denied(&state, &entry, &provider, &body)
+            })
+            .or_else(|| {
+                (sub == "batches")
+                    .then(|| batch_scope_denied(&state, &headers, &provider, &body))
+                    .flatten()
+            });
+        if let Some(denied) = denied {
+            return scope_denied_error(&state, &headers, &provider, &denied).into();
         }
     }
     let (mut body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
@@ -1819,12 +2153,17 @@ impl SearchStepRestriction {
     }
 }
 
-/// Steps of the named combo (managed enabled first, then config), with
-/// legacy `providers` strings lifted to default-metadata steps.
-fn search_combo_steps(
+/// Combo definitions for one search expansion, snapshotted once:
+/// enabled managed combos first, then config combos no enabled
+/// managed combo shadows, with legacy `providers` strings lifted to
+/// default-metadata steps. Looking steps up per node cloned the
+/// whole managed store (`combos.list()`) on every visit, so a
+/// diamond of nested combos paid store-sized cloning per node on
+/// top of unbounded traversal; the snapshot is store-sized once
+/// per top-level expansion, mirroring chat dispatch.
+fn search_combo_snapshot(
     state: &AppState,
-    name: &str,
-) -> Option<Vec<crate::server::combos_admin::ComboTarget>> {
+) -> std::collections::HashMap<String, Vec<crate::server::combos_admin::ComboTarget>> {
     let lift = |providers: &[String]| {
         providers
             .iter()
@@ -1835,27 +2174,23 @@ fn search_combo_steps(
             })
             .collect::<Vec<_>>()
     };
-    if let Some(combo) = state
-        .combos
-        .list()
-        .into_iter()
-        .find(|c| c.enabled && c.name == name)
-    {
-        if combo.providers.is_empty() {
-            return Some(combo.targets);
-        }
-        // Dispatch expands `providers`; targets are metadata
-        // matched positionally by spec. A stale targets mirror
-        // must not hide a providers-only search member (or
-        // resurrect a targets-only one chat would not serve).
-        let mut meta: std::collections::HashMap<
-            &str,
-            std::collections::VecDeque<&crate::server::combos_admin::ComboTarget>,
-        > = std::collections::HashMap::new();
-        for target in combo.targets.iter().filter(|t| t.enabled) {
-            meta.entry(target.target.as_str()).or_default().push_back(target);
-        }
-        return Some(
+    let mut snapshot = std::collections::HashMap::new();
+    for combo in state.combos.list().into_iter().filter(|c| c.enabled) {
+        snapshot.entry(combo.name.clone()).or_insert_with(|| {
+            if combo.providers.is_empty() {
+                return combo.targets;
+            }
+            // Dispatch expands `providers`; targets are metadata
+            // matched positionally by spec. A stale targets mirror
+            // must not hide a providers-only search member (or
+            // resurrect a targets-only one chat would not serve).
+            let mut meta: std::collections::HashMap<
+                &str,
+                std::collections::VecDeque<&crate::server::combos_admin::ComboTarget>,
+            > = std::collections::HashMap::new();
+            for target in combo.targets.iter().filter(|t| t.enabled) {
+                meta.entry(target.target.as_str()).or_default().push_back(target);
+            }
             combo
                 .providers
                 .iter()
@@ -1880,21 +2215,24 @@ fn search_combo_steps(
                         },
                     }
                 })
-                .collect(),
-        );
+                .collect()
+        });
     }
-    state
-        .config
-        .combos
-        .iter()
-        .find(|c| c.name == name)
-        .map(|combo| lift(&combo.providers))
+    for combo in &state.config.combos {
+        snapshot
+            .entry(combo.name.clone())
+            .or_insert_with(|| lift(&combo.providers));
+    }
+    snapshot
 }
 
 /// Expand a named search combo into candidates, honoring every step
 /// restriction chat dispatch honors: enabled, active-hours schedule,
 /// hidden, connection pin, account subset, quota-only reserve, and nested
-/// combo steps (bounded by the same depth/cycle rules). `None` when
+/// combo steps (bounded by the same depth/cycle rules and the
+/// same per-expansion visit budget as chat dispatch: depth alone
+/// does not bound a diamond of repeated nested steps, whose leaves
+/// may all prune or dedupe away). `None` when
 /// `model` names no combo; `Some(empty)` when it does but no step is
 /// usable right now, so the caller can fail honestly instead of silently
 /// substituting an unrestricted account.
@@ -1903,39 +2241,57 @@ fn search_combo_candidates(
     model: &str,
 ) -> Option<Vec<SearchCandidate>> {
     let name = model.strip_prefix("combo/").unwrap_or(model);
-    search_combo_steps(state, name)?;
+    let snapshot = search_combo_snapshot(state);
+    snapshot.get(name)?;
     let all = search_candidates(state);
     let now = crate::router::schedule::now_unix();
     let mut out: Vec<SearchCandidate> = Vec::new();
     let mut chain = vec![name.to_string()];
-    expand_search_combo(
+    let mut visits = crate::router::combo::MAX_EXPANSION_VISITS;
+    // Exhaustion truncates the candidate list; a restricted key is
+    // still denied whole by the configured-members verdict, whose
+    // own budget exhaustion yields its unprovable sentinel.
+    if expand_search_combo(
         state,
+        &snapshot,
         name,
         &SearchStepRestriction::default(),
         0,
         &mut chain,
         &all,
         now,
+        &mut visits,
         &mut out,
-    );
+    ) {
+        tracing::warn!("search combo expansion visit budget exhausted; candidates truncated");
+    }
     Some(out)
 }
 
+/// Returns `true` when the visit budget ran out with steps still
+/// unexamined (the caller unwinds at once); every step iteration
+/// is charged before any skip path, as in chat dispatch.
 #[allow(clippy::too_many_arguments)]
 fn expand_search_combo(
     state: &AppState,
+    snapshot: &std::collections::HashMap<String, Vec<crate::server::combos_admin::ComboTarget>>,
     name: &str,
     inherited: &SearchStepRestriction,
     depth: usize,
     chain: &mut Vec<String>,
     all: &[SearchCandidate],
     now: i64,
+    visits: &mut usize,
     out: &mut Vec<SearchCandidate>,
-) {
-    let Some(steps) = search_combo_steps(state, name) else {
-        return;
+) -> bool {
+    let Some(steps) = snapshot.get(name) else {
+        return false;
     };
-    for step in &steps {
+    for step in steps {
+        if *visits == 0 {
+            return true;
+        }
+        *visits -= 1;
         if !step.enabled || step.hidden {
             continue;
         }
@@ -1959,24 +2315,29 @@ fn expand_search_combo(
         // recursively instead of being silently dropped.
         if !state.registry.contains(head) {
             let nested_name = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
-            if search_combo_steps(state, nested_name).is_some() {
+            if snapshot.contains_key(nested_name) {
                 if depth >= crate::router::combo::MAX_COMBO_DEPTH
                     || chain.iter().any(|seen| seen == nested_name)
                 {
                     continue;
                 }
                 chain.push(nested_name.to_string());
-                expand_search_combo(
+                let exhausted = expand_search_combo(
                     state,
+                    snapshot,
                     nested_name,
                     &restriction,
                     depth + 1,
                     chain,
                     all,
                     now,
+                    visits,
                     out,
                 );
                 chain.pop();
+                if exhausted {
+                    return true;
+                }
                 continue;
             }
         }
@@ -1989,24 +2350,31 @@ fn expand_search_combo(
             .iter()
             .filter(|c| search_candidate_matches_provider(c, &provider))
             .filter(|c| restriction.admits(c))
-            .filter(|c| {
-                !search_candidate_identity_ids(c).iter().any(|id| {
-                        state.model_is_hidden(id, "search")
-                            || state.model_is_hidden(id, &parsed.model)
-                    })
-            })
+            .filter(|c| !search_candidate_is_hidden(state, c, &parsed.model))
         {
             let mut candidate = candidate.clone();
             candidate.quota_only = restriction.quota_only;
-            if !out.iter().any(|existing: &SearchCandidate| {
+            // The same connection named both normally and as a
+            // quota-only reserve is one credential, not two: after
+            // the normal copy's dispatched quota refusal unlocks
+            // the reserve, the reserve copy would redraw the exact
+            // credential (same key, same egress) that just refused.
+            // Keep only the normal copy; distinct connections —
+            // including same-key egress variants — stay separate.
+            match out.iter().position(|existing: &SearchCandidate| {
                 existing.provider == candidate.provider
                     && existing.connection_id == candidate.connection_id
-                    && existing.quota_only == candidate.quota_only
             }) {
-                out.push(candidate);
+                Some(index) if out[index].quota_only && !candidate.quota_only => {
+                    out.remove(index);
+                    out.push(candidate);
+                }
+                Some(_) => {}
+                None => out.push(candidate),
             }
         }
     }
+    false
 }
 
 /// A candidate answers to `provider` by identity, or by a kind alias
@@ -2021,6 +2389,82 @@ fn search_candidate_identity_ids(c: &SearchCandidate) -> Vec<&str> {
         ids.push(c.kind.id());
     }
     ids
+}
+
+/// Operator-hidden search surface for this candidate, judged over
+/// every identity spelling. Every selection path (combo expansion,
+/// search/auto, explicit provider) must exclude it: hiding
+/// `provider/search` is the operator disabling that surface, not
+/// merely unlisting it.
+fn search_candidate_is_hidden(state: &AppState, c: &SearchCandidate, model: &str) -> bool {
+    // Hidden verdicts judge every identity spelling, like the
+    // legacy passthrough surface: hiding `tavily-search/search`
+    // must exclude a plain `tavily` candidate too, not only the
+    // alias-spelled one. Scope identity stays narrower
+    // (`search_candidate_identity_ids`); a kind from an explicit
+    // tag or base host adds no spellings here either.
+    let mut ids = vec![c.provider.clone()];
+    if let Some(kind) = crate::search::SearchKind::for_provider(&c.provider) {
+        ids.push(kind.id().to_string());
+        ids.push(format!("{}-search", kind.id()));
+        if kind == crate::search::SearchKind::TinyFish {
+            ids.push("tinysearch".to_string());
+        }
+    }
+    ids.iter()
+        .any(|id| state.model_is_hidden(id, "search") || state.model_is_hidden(id, model))
+}
+
+/// A configured-but-disabled search provider: a disabled managed
+/// connection for it, or a disabled config credentials/tuning entry
+/// (credentials layer wins as a unit, mirroring `Config::api_key_for`).
+/// Disabled connections never enter `search_candidates`, so without
+/// this the explicit keyless fallback below resurrects a provider the
+/// operator switched off — the same resurrection the hidden check
+/// closed, for the stronger off switch.
+fn search_provider_disabled_configured(state: &AppState, provider: &str) -> bool {
+    let managed_disabled = state.provider_connections.with_connections(|connections| {
+        connections.iter().any(|conn| {
+            !conn.enabled
+                && (conn.provider.eq_ignore_ascii_case(provider)
+                    || crate::search::SearchKind::resolve(
+                        conn.search_provider.as_deref(),
+                        &conn.provider,
+                        conn.base_url.as_deref(),
+                    )
+                    .is_some_and(|kind| kind.id().eq_ignore_ascii_case(provider)))
+        })
+    });
+    if managed_disabled {
+        return true;
+    }
+    if let Some((_, creds)) = state
+        .config
+        .credentials
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(provider))
+    {
+        return creds.enabled == Some(false);
+    }
+    state
+        .config
+        .tuning
+        .iter()
+        .any(|(id, tuning)| {
+            id.eq_ignore_ascii_case(provider) && tuning.enabled == Some(false)
+        })
+}
+
+/// Operator-hidden search surface for a named provider with no
+/// search candidate at all (e.g. its enabled connection carries a
+/// bogus `searchProvider` tag, so it never enters
+/// `search_candidates`): the explicit keyless fallback must not
+/// resurrect it, exactly as the disabled check above refuses a
+/// configured-but-off provider. Judged over every identity
+/// spelling, like the legacy passthrough surface.
+fn search_provider_hidden(state: &AppState, provider: &str, model: &str) -> bool {
+    passthrough_hidden_model(state, provider, "search", Some(&format!("{provider}/{model}")))
+        .is_some()
 }
 
 fn search_candidate_matches_provider(c: &SearchCandidate, provider: &str) -> bool {
@@ -2372,8 +2816,7 @@ async fn execute_search(
                 // classification only — never relay the body:
                 // it can echo the key.
                 let quota_403 = if status == 403 {
-                    let body_text =
-                        response.text_capped(64 * 1024).await.unwrap_or_default();
+                    let body_text = response.text_capped(64 * 1024).await.unwrap_or_default();
                     passthrough_quota_verdict(status, &body_text)
                 } else {
                     false
@@ -2564,19 +3007,31 @@ fn admit_search_candidates(
 /// before pruning (disabled steps excepted — the operator removed
 /// them; hidden/schedule/pin/subset pruning must not narrow the
 /// combo for a scoped key). `None` = not a combo; a cycle/depth
-/// overflow yields an empty-string sentinel that no scope admits.
+/// overflow or visit-budget exhaustion (same per-expansion budget
+/// as chat dispatch; a diamond of repeated nested steps is not
+/// bounded by depth) yields an empty-string sentinel that no
+/// scope admits, so unprovable members deny whole.
 fn search_configured_providers(state: &AppState, model: &str) -> Option<Vec<String>> {
+    // Returns `true` when the visit budget ran out with steps
+    // still unexamined; every step iteration is charged before
+    // any skip path, as in chat dispatch.
     fn expand(
         state: &AppState,
+        snapshot: &std::collections::HashMap<String, Vec<crate::server::combos_admin::ComboTarget>>,
         name: &str,
         depth: usize,
         chain: &mut Vec<String>,
+        visits: &mut usize,
         out: &mut Vec<String>,
-    ) {
-        let Some(steps) = search_combo_steps(state, name) else {
-            return;
+    ) -> bool {
+        let Some(steps) = snapshot.get(name) else {
+            return false;
         };
-        for step in &steps {
+        for step in steps {
+            if *visits == 0 {
+                return true;
+            }
+            *visits -= 1;
             if !step.enabled || step.target.trim().is_empty() {
                 continue;
             }
@@ -2589,7 +3044,7 @@ fn search_configured_providers(state: &AppState, model: &str) -> Option<Vec<Stri
             let head = spec_name.split('/').next().unwrap_or(spec_name);
             if !state.registry.contains(head) {
                 let nested = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
-                if search_combo_steps(state, nested).is_some() {
+                if snapshot.contains_key(nested) {
                     if depth >= crate::router::combo::MAX_COMBO_DEPTH
                         || chain.iter().any(|seen| seen == nested)
                     {
@@ -2597,8 +3052,12 @@ fn search_configured_providers(state: &AppState, model: &str) -> Option<Vec<Stri
                         continue;
                     }
                     chain.push(nested.to_string());
-                    expand(state, nested, depth + 1, chain, out);
+                    let exhausted =
+                        expand(state, snapshot, nested, depth + 1, chain, visits, out);
                     chain.pop();
+                    if exhausted {
+                        return true;
+                    }
                     continue;
                 }
             }
@@ -2609,11 +3068,27 @@ fn search_configured_providers(state: &AppState, model: &str) -> Option<Vec<Stri
                     .unwrap_or_else(|| state.resolve_provider_token(head)),
             );
         }
+        false
     }
     let name = model.strip_prefix("combo/").unwrap_or(model);
-    search_combo_steps(state, name)?;
+    let snapshot = search_combo_snapshot(state);
+    snapshot.get(name)?;
     let mut out = Vec::new();
-    expand(state, name, 0, &mut vec![name.to_string()], &mut out);
+    let mut visits = crate::router::combo::MAX_EXPANSION_VISITS;
+    if expand(
+        state,
+        &snapshot,
+        name,
+        0,
+        &mut vec![name.to_string()],
+        &mut visits,
+        &mut out,
+    ) {
+        tracing::warn!(
+            "search configured combo expansion visit budget exhausted; members unprovable"
+        );
+        out.push(String::new());
+    }
     Some(out)
 }
 
@@ -2753,7 +3228,10 @@ async fn passthrough_search_inner(
                 unscoped,
                 "search/auto",
             ) {
-                Ok(c) => c,
+                Ok(c) => c
+                    .into_iter()
+                    .filter(|c| !search_candidate_is_hidden(&state, c, "search"))
+                    .collect::<Vec<_>>(),
                 Err(r) => return r,
             };
             return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, "search/auto".to_string(), &req)).await;
@@ -2778,6 +3256,7 @@ async fn passthrough_search_inner(
                     let candidates: Vec<SearchCandidate> = search_candidates(&state)
                         .into_iter()
                         .filter(|c| search_candidate_matches_provider(c, &provider))
+                        .filter(|c| !search_candidate_is_hidden(&state, c, &parsed.model))
                         .collect();
                     return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, format!("{provider}/search"), &req)).await;
                 }
@@ -2823,7 +3302,10 @@ async fn passthrough_search_inner(
             unscoped,
             "search/auto",
         ) {
-            Ok(c) => c,
+            Ok(c) => c
+                .into_iter()
+                .filter(|c| !search_candidate_is_hidden(&state, c, "search"))
+                .collect::<Vec<_>>(),
             Err(r) => return r,
         };
         return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, "search/auto".to_string(), &req)).await;
@@ -2895,11 +3377,22 @@ async fn passthrough_search_inner(
     if !search_provider_scope_allows(&state, &headers, &provider) {
         return scope_denied_error(&state, &headers, &provider, &model).into();
     }
-    let mut candidates: Vec<SearchCandidate> = search_candidates(&state)
+    let configured: Vec<SearchCandidate> = search_candidates(&state)
         .into_iter()
         .filter(|c| search_candidate_matches_provider(c, &provider))
         .collect();
-    if candidates.is_empty() {
+    let had_configured = !configured.is_empty();
+    let mut candidates: Vec<SearchCandidate> = configured
+        .into_iter()
+        .filter(|c| !search_candidate_is_hidden(&state, c, &parsed.model))
+        .collect();
+    // A configured-but-hidden or configured-but-disabled provider
+    // must not be resurrected by the keyless fallback below.
+    if candidates.is_empty()
+        && !had_configured
+        && !search_provider_disabled_configured(&state, &provider)
+        && !search_provider_hidden(&state, &provider, &parsed.model)
+    {
         // Known search provider named explicitly but nothing configured:
         // dispatch keyless to its registry base so the upstream verdict
         // (401) surfaces, exactly like the old passthrough did.
@@ -2951,61 +3444,123 @@ async fn passthrough_raw(
         }
         Err(e) => return e.into(),
     };
-    if !scope_allows(&state, &headers, &provider, model.as_deref()) {
-        return scope_denied_error(
-            &state,
-            &headers,
-            &provider,
-            model.as_deref().unwrap_or(&provider),
-        )
-        .into();
-    }
     let ct = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let is_multipart = is_multipart_ct(ct.as_deref());
+    // A JSON-shaped body takes the JSON lane whatever the declared
+    // Content-Type: strict parse (duplicate keys/BOM/trailing
+    // garbage are 400s, not verbatim forwards a differently-lenient
+    // upstream parser executes), validation, redaction and model
+    // rewrite all apply, and the forwarded Content-Type is
+    // normalised to match what was judged.
+    let json_lane = !is_multipart && (is_json_ct(ct.as_deref()) || json_shaped_body(&bytes));
+    if is_multipart {
+        if let Some(e) = multipart_framing_error(&bytes, ct.as_deref()) {
+            return e.into();
+        }
+    }
+    let mut json_body = if json_lane {
+        match parse_body(&bytes) {
+            Ok(body) => Some(body),
+            Err(e) => return e.into(),
+        }
+    } else {
+        None
+    };
+    let body_model = match &json_body {
+        Some(body) => body
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string),
+        None => passthrough_body_model(&bytes, ct.as_deref()),
+    };
+    if let Some(denied) = raw_passthrough_scope_denied(
+        &state,
+        &headers,
+        &provider,
+        model.as_deref(),
+        body_model.as_deref(),
+    ) {
+        return scope_denied_error(&state, &headers, &provider, denied).into();
+    }
+    if let Some(body) = &json_body {
+        if let Some(denied) = crate::server::auth::model_access_entry(&state, &headers)
+            .and_then(|entry| {
+                crate::core::chat_core::nested_model_scope_denied(&state, &entry, &provider, body)
+            })
+        {
+            return scope_denied_error(&state, &headers, &provider, &denied).into();
+        }
+    }
+    // Absent body model + a specific header model: the header is
+    // never forwarded, so the upstream default would execute while
+    // spend is labelled as the header model. The resolved model is
+    // only carried where the body already has a slot this gateway
+    // controls exactly: a JSON object (inject the key) or a present
+    // but empty multipart model field (rewrite in place). An absent
+    // multipart field is never inserted — anchoring an insert on a
+    // closing delimiter chases epilogue framing upstream parsers
+    // read differently — so absent/binary/non-object bodies require
+    // provider-wide scope instead. Files/uploads execute no model
+    // and keep their provider-only behaviour.
+    let model_surface = !matches!(sub, "files" | "uploads");
+    let specific_model = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != provider && *m != "*");
+    let json_object = json_body.as_ref().is_some_and(|body| body.is_object());
+    let inject_model = if body_model.is_none() && model_surface && json_object {
+        specific_model.map(|m| {
+            native_model_for(&state.parse_model(m), &provider)
+                .unwrap_or_else(|| m.to_string())
+        })
+    } else {
+        None
+    };
+    let multipart_model_slot =
+        is_multipart && multipart_field_count(&bytes, ct.as_deref(), "model") >= 1;
+    if body_model.is_none() && model_surface && !json_object && !multipart_model_slot {
+        if let Some(specific) = specific_model {
+            if !scope_allows(&state, &headers, &provider, None) {
+                return scope_denied_error(&state, &headers, &provider, specific).into();
+            }
+        }
+    }
     // JSON-bodied raw routes (speech text input, OCR) get the same
     // redaction as every other content surface; multipart/binary bodies
     // are forwarded untouched.
     let mut redaction = None;
-    let bytes = if ct.as_deref().is_some_and(|c| c.contains("json")) {
-        match parse_body(&bytes) {
-            Ok(body) => {
-                // Raw routes skipped validation entirely: speech with
-                // no input/voice forwarded happily.
-                if let Err(e) = validate_aux_body(sub, &body) {
-                    return e.into();
-                }
-                let (body, outcome) =
-                    crate::server::secret_redaction::mask_request_off_worker(
-                        state.clone(),
-                        headers.clone(),
-                        body,
-                        false,
-                        bytes.len(),
-                    )
-                    .await;
-                match outcome {
-                    Ok(outcome) => {
-                        let forwarded = if outcome.as_ref().is_some_and(|o| o.request_masked) {
-                            Bytes::from(body.to_string())
-                        } else {
-                            bytes.clone()
-                        };
-                        redaction = outcome;
-                        forwarded
-                    }
-                    Err(e) => return e.into(),
-                }
+    let bytes = if let Some(body) = json_body.take() {
+        // Raw routes skipped validation entirely: speech with
+        // no input/voice forwarded happily.
+        if let Err(e) = validate_aux_body(sub, &body) {
+            return e.into();
+        }
+        let (body, outcome) = crate::server::secret_redaction::mask_request_off_worker(
+            state.clone(),
+            headers.clone(),
+            body,
+            false,
+            bytes.len(),
+        )
+        .await;
+        match outcome {
+            Ok(outcome) => {
+                let forwarded = if outcome.as_ref().is_some_and(|o| o.request_masked) {
+                    Bytes::from(body.to_string())
+                } else {
+                    bytes.clone()
+                };
+                redaction = outcome;
+                forwarded
             }
-            // Content-Type says JSON: unparseable is a 400, not a
-            // verbatim forward labelled application/json.
             Err(e) => return e.into(),
         }
-    } else if ct
-        .as_deref()
-        .is_some_and(|c| c.starts_with("multipart/form-data"))
-    {
+    } else if is_multipart {
         match mask_multipart_text_fields(&state, &headers, &bytes, ct.as_deref()) {
             Ok((masked, outcome)) => {
                 redaction = outcome;
@@ -3027,9 +3582,6 @@ async fn passthrough_raw(
     // only accepts the native name (`whisper-1`). Parity with
     // open-sse/handlers/audioTranslation.ts, which rebuilds the form with
     // `model: modelId` instead of forwarding the request through.
-    let is_multipart = ct
-        .as_deref()
-        .is_some_and(|c| c.starts_with("multipart/form-data"));
     if is_multipart {
         let ct_ref = ct.as_deref();
         if multipart_field_count(&bytes, ct_ref, "model") > 1 {
@@ -3074,27 +3626,50 @@ async fn passthrough_raw(
             .into();
         }
     }
+    // The forwarded (body) model owns rewrite + spend attribution;
+    // the header model is only a routing/scope input.
+    let effective_model = body_model.clone().or_else(|| model.clone());
     let bytes = if is_multipart {
         // Rewrite a routing-id model field to the provider-native id
         // on every multipart surface (transcriptions previously did
         // not rewrite at all, edits could not even parse). Only the
-        // model part's value changes; file bytes are untouched.
-        match model.as_deref() {
-            Some(model) => match native_model_for(&state.parse_model(model), &provider) {
-                Some(native) => match rewrite_multipart_field(&bytes, ct.as_deref(), "model", &native) {
+        // model part's value changes; file bytes are untouched. An
+        // empty model field is rewritten to the resolved model in
+        // place; an absent one reaches here only under provider-wide
+        // scope (exact scope was refused above) and forwards
+        // verbatim — never inserted.
+        let effective_specific = effective_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != provider && *m != "*");
+        match effective_specific {
+            Some(model) if multipart_field_count(&bytes, ct.as_deref(), "model") >= 1 => {
+                let native = native_model_for(&state.parse_model(model), &provider)
+                    .unwrap_or_else(|| model.to_string());
+                match rewrite_multipart_field(&bytes, ct.as_deref(), "model", &native) {
                     Some(rewritten) => Bytes::from(rewritten),
                     None => bytes,
-                },
-                None => bytes,
-            },
-            None => bytes,
+                }
+            }
+            _ => bytes,
         }
-    } else if ct.as_deref().is_some_and(|c| c.contains("json")) {
+    } else if json_lane {
         // JSON raw routes (speech/tts/ocr): same native-model rewrite as
-        // the JSON passthrough surfaces.
-        match rewrite_json_model(&state, &bytes, &provider) {
-            Some((rewritten, _, _)) => rewritten,
-            None => bytes,
+        // the JSON passthrough surfaces, plus injection when the
+        // body named no model (absent/empty/non-string).
+        if let Some(native) = &inject_model {
+            match parse_body(&bytes) {
+                Ok(mut body) if body.is_object() => {
+                    body["model"] = Value::String(native.clone());
+                    Bytes::from(body.to_string())
+                }
+                _ => bytes,
+            }
+        } else {
+            match rewrite_json_model(&state, &bytes, &provider) {
+                Some((rewritten, _, _)) => rewritten,
+                None => bytes,
+            }
         }
     } else {
         bytes
@@ -3103,7 +3678,7 @@ async fn passthrough_raw(
     // 0 made transcription/file/edit traffic invisible to TPM caps
     // until settlement.
     let est = est_json_tokens(&bytes);
-    let (label, routed) = match &model {
+    let (label, routed) = match &effective_model {
         Some(m) => {
             let routed = native_model_for(&state.parse_model(m), &provider)
                 .map(|native| format!("{provider}/{native}"))
@@ -3116,7 +3691,13 @@ async fn passthrough_raw(
         ),
     };
     let ctx = PassthroughCtx::new(&state, &headers, label, routed, sub, est);
-    let response = forward_single_provider(state, provider, sub, bytes, ct, method, ctx).await;
+    let forward_ct = if json_lane && !is_json_ct(ct.as_deref()) {
+        Some("application/json".to_string())
+    } else {
+        ct
+    };
+    let response =
+        forward_single_provider(state, provider, sub, bytes, forward_ct, method, ctx).await;
     match redaction {
         Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
         None => response,
@@ -3266,12 +3847,16 @@ async fn passthrough_provider_path_body(
         None => sub.clone(),
     };
     let est = est_json_tokens(&body);
+    // Log/stats labels use the templated route, never the raw
+    // resource id in `sub` (unbounded label cardinality, id persisted
+    // in history); the upstream path above keeps the real id.
+    let label_sub = crate::state::route_label(&sub);
     let ctx = PassthroughCtx::new(
         &state,
         &headers,
-        format!("{provider}/{sub}"),
-        Some(format!("{provider}/{sub}")),
-        &sub,
+        format!("{provider}/{label_sub}"),
+        Some(format!("{provider}/{label_sub}")),
+        &label_sub,
         est,
     );
     // GET/list/content passthrough has no request body to mask, but
@@ -3751,6 +4336,91 @@ fn extract_json_object_after(bytes: &[u8], key: &str) -> Option<Value> {
     None
 }
 
+/// Native model a passthrough dispatch would serve, when the operator
+/// hid it on this provider. `routed_model` is `provider/native`; a
+/// model-less surface labels itself `provider/<sub>`, which is not a
+/// model — except `search`, where the surface label is the hidden
+/// model id the search paths already judge. Chat explicit and the
+/// normalized search paths refuse a hidden model; aux and legacy
+/// passthrough selected the enabled connection and dialed it anyway.
+fn passthrough_hidden_model(
+    state: &AppState,
+    provider: &str,
+    sub: &str,
+    routed_model: Option<&str>,
+) -> Option<String> {
+    let routed = routed_model?;
+    let surface = sub.split('?').next().unwrap_or(sub);
+    let surface = surface.strip_prefix("messages/").unwrap_or(surface);
+    if surface == "search" {
+        // The search surface itself is the hidden model, whatever
+        // native spelling the legacy body carries (`tavily/anything`
+        // still dials the search upstream), judged over every
+        // identity spelling like the normalized paths.
+        let mut ids = vec![provider.to_string()];
+        if let Some(kind) = crate::search::SearchKind::for_provider(provider) {
+            ids.push(kind.id().to_string());
+            ids.push(format!("{}-search", kind.id()));
+            if kind == crate::search::SearchKind::TinyFish {
+                ids.push("tinysearch".to_string());
+            }
+        }
+        if ids.iter().any(|id| state.model_is_hidden(id, "search")) {
+            return Some("search".to_string());
+        }
+    }
+    if surface != "search" && routed == format!("{provider}/{surface}") {
+        return None;
+    }
+    let native = routed.strip_prefix(&format!("{provider}/"))?;
+    // Header-pinned bodies can carry the routing id through, doubling
+    // the provider prefix in the routed label.
+    let native = native
+        .strip_prefix(&format!("{provider}/"))
+        .unwrap_or(native);
+    if native.is_empty() {
+        return None;
+    }
+    state
+        .model_is_hidden(provider, native)
+        .then(|| native.to_string())
+}
+
+/// Keyless passthrough dispatch is deliberate only with an enabled
+/// connection of its own or a deliberate config lane (usable key,
+/// keyless base URL, opted-in local lane). The registry-base fallback
+/// alone resurrects a configured-but-disabled local/OAuth provider —
+/// disabled connections never enter the enabled pool, so it saw
+/// "nothing configured" and dialed loopback/upstream anyway, the
+/// same resurrection the search keyless fallback closed.
+fn keyless_passthrough_configured(
+    state: &AppState,
+    provider: &str,
+    has_enabled_connection: bool,
+) -> bool {
+    has_enabled_connection || state.config_credential_available(provider)
+}
+
+/// Keyless passthrough dispatch refused: no credential of its own
+/// and either nothing deliberate configured, or a public ApiKey
+/// provider (keyless stays 404 there regardless). Judged before
+/// the base-URL requirement: a disabled config credentials entry
+/// suppresses the registry base (`Config::base_url_for`), so the
+/// no-base branch answered 500 "no upstream configured" for a
+/// provider the operator simply switched off, instead of the
+/// clean not-configured 404 the gate below gives every sibling.
+fn keyless_passthrough_refused(
+    state: &AppState,
+    provider: &str,
+    public_api_key: bool,
+    has_enabled_connection: bool,
+    has_credential: bool,
+) -> bool {
+    !has_credential
+        && (!keyless_passthrough_configured(state, provider, has_enabled_connection)
+            || public_api_key)
+}
+
 async fn forward_single_provider_owned(
     state: Arc<AppState>,
     provider: String,
@@ -3813,14 +4483,30 @@ async fn forward_passthrough_attempt(
         ctx.log(&state, Some(&provider), None, 404, Default::default());
         return ApiError::unknown_provider(404, &provider).into_response();
     };
+    // A hidden model named on an aux/legacy surface is refused, not
+    // dispatched on the enabled connection that hid it — the same
+    // verdict chat explicit and normalized search already give.
+    if let Some(native) =
+        passthrough_hidden_model(&state, &provider, &sub, ctx.routed_model.as_deref())
+    {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
+        ctx.log(&state, Some(&provider), None, 404, Default::default());
+        return ApiError::new(404, format!("model not found: {provider}/{native}"))
+            .into_response();
+    }
     // Pair credential, base URL, proxy and quota account on ONE connection.
     // The old path took the key/base from the provider overlay (last
     // connection written at boot) and the proxy/connection id from the
     // first connection, so one account's key could leave through another
     // account's pinned exit. Selection: first enabled connection carrying
     // a usable credential (key or OAuth); else the config/env credential;
-    // else the first enabled connection (keyless provider) so its
-    // proxy/base still apply. The config/env branch has no credential
+    // else the first enabled connection not already tried on this
+    // replay chain (keyless provider) so its proxy/base still apply;
+    // an excluded credential connection must not re-enter keyless.
+    // The config/env branch has no credential
     // connection, but the first enabled connection still owns the exit:
     // an operator-pinned `proxy_url` must not silently drop to a direct
     // dial just because the key came from config.
@@ -3872,7 +4558,7 @@ async fn forward_passthrough_attempt(
             config_key,
             state.config.base_url_for(&state.registry, &provider),
         )
-    } else if let Some(conn) = conns.first() {
+    } else if let Some(conn) = conns.iter().find(|c| !exclude.contains(&c.id)) {
         let base = conn
             .base_url
             .clone()
@@ -3883,10 +4569,32 @@ async fn forward_passthrough_attempt(
     } else {
         (None, None, state.config.base_url_for(&state.registry, &provider))
     };
+    let has_oauth = passthrough_conn
+        .as_ref()
+        .is_some_and(crate::oauth::has_oauth_credential);
+    let keyless_refused = keyless_passthrough_refused(
+        &state,
+        &provider,
+        entry.auth_type == crate::registry::AuthType::ApiKey && !entry.is_local,
+        passthrough_conn.is_some(),
+        api_key.is_some() || has_oauth,
+    );
     let Some(base) = base else {
         if let Some(prior) = &prior_quota {
             ctx.log(&state, Some(&provider), None, prior.status, Default::default());
             return prior_quota_response(prior, None);
+        }
+        // A disabled config credentials entry suppresses the
+        // registry base too: switched-off is not-configured (404),
+        // not a server fault. A credentialed lane with no base
+        // anywhere stays the honest 500 misconfiguration.
+        if keyless_refused {
+            ctx.log(&state, Some(&provider), None, 404, Default::default());
+            return ApiError::new(
+                404,
+                format!("provider '{provider}' is not configured (no credential); add a connection for it first"),
+            )
+            .into_response();
         }
         ctx.log(&state, Some(&provider), None, 500, Default::default());
         return ApiError::new(
@@ -4015,17 +4723,14 @@ async fn forward_passthrough_attempt(
             }
         }
     }
-    // Never dial a public provider keyless: a bare aux model resolving
-    // to an unconfigured provider must 404 locally, not hit the real
-    // API with no credential.
-    let has_oauth = passthrough_conn
-        .as_ref()
-        .is_some_and(|c| crate::oauth::has_oauth_credential(c));
-    if api_key.is_none()
-        && !has_oauth
-        && entry.auth_type == crate::registry::AuthType::ApiKey
-        && !entry.is_local
-    {
+    // Never dial keyless on the registry-base fallback alone: a bare
+    // aux model resolving to an unconfigured provider must 404
+    // locally, not hit the real API with no credential — and a
+    // configured-but-disabled local/OAuth provider must not be
+    // resurrected through that fallback either. Keyless dispatch
+    // needs an enabled connection or a deliberate config lane; a
+    // public ApiKey provider stays 404 keyless regardless.
+    if keyless_refused {
         if let Some(prior) = &prior_quota {
             ctx.log(&state, Some(&provider), None, prior.status, Default::default());
             return prior_quota_response(prior, None);
@@ -4188,16 +4893,12 @@ async fn forward_passthrough_attempt(
     match dispatched {
         Ok(r) => {
             let status = r.status();
+            let now_ms = crate::router::quota::now_ms();
             let retry_after = r
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| {
-                    crate::router::ratelimit::parse_retry_after(
-                        v,
-                        crate::router::quota::now_ms(),
-                    )
-                })
+                .and_then(|v| crate::router::ratelimit::parse_retry_after(v, now_ms))
                 .map(std::time::Duration::from_millis);
             let circuit_key = if conn_id.is_empty() {
                 provider.clone()
@@ -4262,6 +4963,12 @@ async fn forward_passthrough_attempt(
                 .to_string();
             // Response fidelity: Retry-After, request id, download
             // filename and rate-limit headers used to be stripped.
+            // The rate-limit family is the exception to verbatim
+            // fidelity: each value is re-emitted sanitized
+            // (`sanitize_ratelimit_header`), and a garbage value is
+            // dropped, not forwarded. Retry-After is likewise
+            // re-emitted sanitized below, never verbatim.
+            let mut seen_response_headers = std::collections::HashSet::new();
             let mut forward_response_headers: Vec<(String, String)> = r
                 .headers()
                 .iter()
@@ -4277,10 +4984,25 @@ async fn forward_passthrough_attempt(
                         || name.starts_with("ratelimit-")
                 })
                 .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|v| (name.to_string(), v.to_string()))
+                    let v = value.to_str().ok()?;
+                    let emitted = if name.as_str().starts_with("x-ratelimit-")
+                        || name.as_str().starts_with("ratelimit-")
+                    {
+                        crate::router::ratelimit::sanitize_ratelimit_header(
+                            name.as_str(),
+                            v,
+                            now_ms,
+                        )
+                    } else {
+                        Some(v.to_string())
+                    }?;
+                    // First emitted value wins, matching the
+                    // `HeaderMap::get` semantics the gateway itself
+                    // reads by; a duplicated upstream header must not
+                    // let the client pick the more flattering copy.
+                    seen_response_headers
+                        .insert(name.as_str().to_string())
+                        .then(|| (name.to_string(), emitted))
                 })
                 .collect();
             if let Some(value) = passthrough_retry_after(status.as_u16(), retry_after) {
@@ -4780,7 +5502,11 @@ mod tests {
             (r#"{"error":{"message":"forbidden"}}"#, false),
             ("", false),
         ] {
-            assert_eq!(super::passthrough_quota_verdict(403, body), expected, "{body}");
+            assert_eq!(
+                super::passthrough_quota_verdict(403, body),
+                expected,
+                "{body}"
+            );
         }
         // Carried 403: quota_seen unlocks the reserve, the
         // earliest Retry-After wins in either order, and the
@@ -4792,8 +5518,7 @@ mod tests {
         ] {
             let mut quota_seen = false;
             let mut quota_retry_after_ms = prior_ms;
-            let mut error =
-                super::ApiError::new(403, "search provider 'a' returned 403");
+            let mut error = super::ApiError::new(403, "search provider 'a' returned 403");
             super::note_search_quota_verdict(
                 &mut quota_seen,
                 &mut quota_retry_after_ms,
@@ -4802,8 +5527,7 @@ mod tests {
             );
             assert!(quota_seen, "quota 403 unlocks the reserve");
             assert_eq!(quota_retry_after_ms, Some(expected_ms));
-            let terminal =
-                super::search_terminal_error(Some(error), false, quota_retry_after_ms);
+            let terminal = super::search_terminal_error(Some(error), false, quota_retry_after_ms);
             assert_eq!(terminal.status, 403);
             assert_eq!(
                 terminal.rate_limit.and_then(|s| s.retry_after_ms),
@@ -4843,8 +5567,7 @@ mod tests {
                 let mut transport = super::ApiError::new(502, "transport");
                 transport.code = code.to_string();
                 super::note_search_local_error(&mut last_error, transport);
-                let terminal =
-                    super::search_terminal_error(last_error, false, Some(120_000));
+                let terminal = super::search_terminal_error(last_error, false, Some(120_000));
                 assert_eq!(terminal.status, status, "{code}: A stands");
                 assert_eq!(
                     terminal.rate_limit.and_then(|s| s.retry_after_ms),
@@ -4919,7 +5642,11 @@ mod tests {
     }
     use super::{
         admit_search_candidates, aux_url, extract_json_object_after, extract_multipart_model,
-        mask_multipart_text_fields, search_candidate_matches_provider, SearchCandidate,
+        keyless_passthrough_configured, keyless_passthrough_refused,
+        mask_multipart_text_fields, passthrough_hidden_model,
+        search_candidate_is_hidden,
+        search_candidate_matches_provider, search_candidates,
+        search_provider_disabled_configured, search_provider_hidden, SearchCandidate,
         gemini_embedding_response, gemini_embedding_transform, multipart_field_count,
         multipart_has_field, native_model_for, rewrite_multipart_field,
         search_combo_candidates, validate_aux_body, Value,
@@ -5007,6 +5734,376 @@ mod tests {
     }
 
     #[test]
+    fn hidden_search_provider_is_excluded_from_every_selection_path() {
+        // Combo expansion already excluded a hidden `provider/search`;
+        // search/auto and explicit selection dispatched it anyway.
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let conn = |id: &str, provider: &str, hidden: Vec<String>| {
+            crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
+                custom_kind: None,
+                oauth: Default::default(),
+                id: id.into(),
+                provider: provider.into(),
+                name: id.into(),
+                api_key: Some(format!("key-{id}")),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                search_provider: None,
+                account_id: None,
+                proxy_url: None,
+                model_list: vec!["search".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: hidden,
+                enabled: true,
+                priority: None,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+                allow_internal: None,
+                allow_internal_inferred: false,
+                allow_internal_token_url: false,
+            }
+        };
+        state
+            .provider_connections
+            .upsert(conn("conn-t1", "tavily", vec!["search".into()]))
+            .unwrap();
+        state
+            .provider_connections
+            .upsert(conn("conn-e1", "exa", Vec::new()))
+            .unwrap();
+        let visible: Vec<String> = search_candidates(&state)
+            .into_iter()
+            .filter(|c| !search_candidate_is_hidden(&state, c, "search"))
+            .map(|c| c.provider)
+            .collect();
+        assert_eq!(visible, vec!["exa".to_string()]);
+        assert!(search_provider_hidden(&state, "tavily", "search"));
+        assert!(!search_provider_hidden(&state, "exa", "search"));
+        // A hidden connection that never becomes a search candidate
+        // (bogus `searchProvider` tag) still judges hidden, so the
+        // explicit keyless fallback cannot resurrect it.
+        let dir2 = tempfile::tempdir().unwrap();
+        let state2 =
+            crate::state::AppState::for_tests(Vec::new(), Some(dir2.path().to_path_buf()));
+        let mut bogus = conn("conn-t2", "tavily", vec!["search".into()]);
+        bogus.search_provider = Some("bogus".into());
+        state2.provider_connections.upsert(bogus).unwrap();
+        assert!(search_candidates(&state2).is_empty());
+        assert!(search_provider_hidden(&state2, "tavily", "anything"));
+        assert!(!search_provider_hidden(&state2, "exa", "search"));
+        // Alias-spelled hide, plain candidate: hiding
+        // `tavily-search/search` already refused legacy passthrough
+        // for `tavily`, but candidate selection only judged
+        // `[tavily]` and dispatched it in auto/explicit/combo.
+        let dir3 = tempfile::tempdir().unwrap();
+        let state3 =
+            crate::state::AppState::for_tests(Vec::new(), Some(dir3.path().to_path_buf()));
+        state3
+            .provider_connections
+            .upsert(conn("conn-t3", "tavily", Vec::new()))
+            .unwrap();
+        state3
+            .provider_connections
+            .upsert(conn("conn-t4", "tavily-search", vec!["search".into()]))
+            .unwrap();
+        state3
+            .provider_connections
+            .upsert(conn("conn-e3", "exa", Vec::new()))
+            .unwrap();
+        let visible: Vec<String> = search_candidates(&state3)
+            .into_iter()
+            .filter(|c| !search_candidate_is_hidden(&state3, c, "search"))
+            .map(|c| c.provider)
+            .collect();
+        assert_eq!(visible, vec!["exa".to_string()]);
+        // Same for the TinyFish alias spellings.
+        state3
+            .provider_connections
+            .upsert(conn("conn-t5", "tinysearch", vec!["search".into()]))
+            .unwrap();
+        let mut tiny = search_candidate("tinyfish");
+        tiny.kind = crate::search::SearchKind::TinyFish;
+        assert!(search_candidate_is_hidden(&state3, &tiny, "search"));
+        // Sibling selection that judges only `model_is_hidden`
+        // (chat explicit/combo/auto, model listing) must refuse the
+        // plain spelling too, not just normalized search selection.
+        assert!(state3.model_is_hidden("tavily", "search"));
+        assert!(state3.model_is_hidden("TAVILY", "Search"));
+        assert!(!state3.model_is_hidden("tavily", "anything"));
+        assert!(!state3.model_is_hidden("exa", "search"));
+        assert!(
+            crate::router::combo::resolve_candidates(&state3, "tavily/search").is_empty()
+        );
+        // Listing reads `models_for_provider` directly, whose hidden
+        // set is exact-provider only: the alias-spelled hide must
+        // still keep plain `tavily/search` (and the alias spelling)
+        // out of the roster, while an unhidden search provider
+        // keeps its seed.
+        assert!(!state3
+            .models_for_provider("tavily")
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("search")));
+        assert!(!state3
+            .models_for_provider("tavily-search")
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("search")));
+        assert!(state3
+            .models_for_provider("exa")
+            .iter()
+            .any(|m| m == "search"));
+    }
+
+    #[test]
+    fn disabled_search_provider_is_not_resurrected_keyless() {
+        // A disabled connection never enters `search_candidates`, so
+        // explicit `tavily/search` saw "nothing configured" and the
+        // keyless fallback dispatched anyway. The disabled check
+        // must report it configured-but-off; enabled and unconfigured
+        // providers stay eligible for their existing paths.
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let conn = |id: &str, provider: &str, enabled: bool| {
+            crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
+                custom_kind: None,
+                oauth: Default::default(),
+                id: id.into(),
+                provider: provider.into(),
+                name: id.into(),
+                api_key: Some(format!("key-{id}")),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                search_provider: None,
+                account_id: None,
+                proxy_url: None,
+                model_list: vec!["search".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: Vec::new(),
+                enabled,
+                priority: None,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+                allow_internal: None,
+                allow_internal_inferred: false,
+                allow_internal_token_url: false,
+            }
+        };
+        state
+            .provider_connections
+            .upsert(conn("conn-t1", "tavily", false))
+            .unwrap();
+        state
+            .provider_connections
+            .upsert(conn("conn-e1", "exa", true))
+            .unwrap();
+        assert!(search_provider_disabled_configured(&state, "tavily"));
+        assert!(search_provider_disabled_configured(&state, "TAVILY"));
+        assert!(!search_provider_disabled_configured(&state, "exa"));
+        assert!(!search_provider_disabled_configured(&state, "brave"));
+        // And the disabled credential itself is in no candidate list.
+        assert!(search_candidates(&state)
+            .iter()
+            .all(|c| c.provider != "tavily"));
+    }
+
+    #[test]
+    fn aux_passthrough_does_not_resurrect_disabled_or_hidden_provider() {
+        // Aux/legacy passthrough is the sibling of the search keyless
+        // fallback: a disabled local connection never enters the
+        // enabled pool, so the registry-base fallback dialed loopback
+        // keyless; a hidden model was dispatched on the very
+        // connection that hid it (legacy search included).
+        let dir = tempfile::tempdir().unwrap();
+        let mut state =
+            crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let conn = |id: &str, provider: &str, enabled: bool, hidden: Vec<String>| {
+            crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
+                custom_kind: None,
+                oauth: Default::default(),
+                id: id.into(),
+                provider: provider.into(),
+                name: id.into(),
+                api_key: Some(format!("key-{id}")),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                search_provider: None,
+                account_id: None,
+                proxy_url: None,
+                model_list: vec!["search".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: hidden,
+                enabled,
+                priority: None,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+                allow_internal: None,
+                allow_internal_inferred: false,
+                allow_internal_token_url: false,
+            }
+        };
+        state
+            .provider_connections
+            .upsert(conn("conn-o1", "ollama", false, Vec::new()))
+            .unwrap();
+        // Disabled-only and unconfigured local lanes are not a
+        // deliberate keyless dispatch; an enabled connection is.
+        assert!(!keyless_passthrough_configured(&state, "ollama", false));
+        assert!(keyless_passthrough_configured(&state, "ollama", true));
+        assert!(!keyless_passthrough_configured(&state, "lmstudio", false));
+        // A deliberate config opt-in still serves a keyless local lane.
+        state.config.credentials.insert(
+            "lmstudio".into(),
+            crate::config::ProviderCredentials {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(keyless_passthrough_configured(&state, "lmstudio", false));
+        // Disabled tuning with a base URL does not resurrect either.
+        state.config.tuning.insert(
+            "vllm".into(),
+            crate::config::ProviderTuning {
+                base_url: Some("http://127.0.0.1:8000/v1".into()),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!keyless_passthrough_configured(&state, "vllm", false));
+        // Hidden: legacy search and aux embeddings both refuse; the
+        // model-less surface label and visible models pass.
+        state
+            .provider_connections
+            .upsert(conn("conn-t1", "tavily", true, vec!["search".into()]))
+            .unwrap();
+        state
+            .provider_connections
+            .upsert(conn(
+                "conn-a1",
+                "openai",
+                true,
+                vec!["text-embedding-3-small".into()],
+            ))
+            .unwrap();
+        assert_eq!(
+            passthrough_hidden_model(&state, "tavily", "search", Some("tavily/search")),
+            Some("search".to_string())
+        );
+        // Any native spelling on the search surface still dials the
+        // search upstream, alias-spelled provider included.
+        assert_eq!(
+            passthrough_hidden_model(&state, "tavily", "search", Some("tavily/anything")),
+            Some("search".to_string())
+        );
+        assert_eq!(
+            passthrough_hidden_model(
+                &state,
+                "tavily-search",
+                "search",
+                Some("tavily-search/anything")
+            ),
+            Some("search".to_string())
+        );
+        assert_eq!(
+            passthrough_hidden_model(
+                &state,
+                "openai",
+                "embeddings",
+                Some("openai/text-embedding-3-small")
+            ),
+            Some("text-embedding-3-small".to_string())
+        );
+        assert_eq!(
+            passthrough_hidden_model(&state, "openai", "embeddings", Some("openai/embeddings")),
+            None
+        );
+        assert_eq!(
+            passthrough_hidden_model(
+                &state,
+                "openai",
+                "embeddings",
+                Some("openai/text-embedding-3-large")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn disabled_config_credentials_passthrough_is_not_configured_not_500() {
+        // A disabled config credentials entry suppresses the
+        // registry base (`base_url_for` returns None), so the
+        // no-base branch answered 500 "no upstream configured"
+        // before the keyless not-configured gate below it could
+        // run. The refused verdict must be judged first; a
+        // credentialed lane with no base stays a 500.
+        let dir = tempfile::tempdir().unwrap();
+        let mut state =
+            crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for provider in ["openai", "ollama"] {
+            state.config.credentials.insert(
+                provider.into(),
+                crate::config::ProviderCredentials {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(state.config.api_key_for(provider), None, "{provider}");
+            assert_eq!(
+                state.config.base_url_for(&state.registry, provider),
+                None,
+                "{provider}"
+            );
+        }
+        // Public ApiKey and local lanes alike: switched off is
+        // not-configured, never a server fault.
+        assert!(keyless_passthrough_refused(
+            &state, "openai", true, false, false
+        ));
+        assert!(keyless_passthrough_refused(
+            &state, "ollama", false, false, false
+        ));
+        // A credential of its own is never refused keyless: its
+        // missing base remains the honest 500 misconfiguration.
+        assert!(!keyless_passthrough_refused(
+            &state, "openai", true, false, true
+        ));
+        // Deliberate keyless lanes still serve: enabled local
+        // connection, enabled config opt-in.
+        assert!(!keyless_passthrough_refused(
+            &state, "ollama", false, true, false
+        ));
+        state.config.credentials.insert(
+            "lmstudio".into(),
+            crate::config::ProviderCredentials {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(!keyless_passthrough_refused(
+            &state, "lmstudio", false, false, false
+        ));
+        // Public ApiKey stays 404 keyless even with an enabled
+        // connection, exactly as the gate below always judged.
+        assert!(keyless_passthrough_refused(
+            &state, "openai", true, true, false
+        ));
+    }
+
+    #[test]
     fn multipart_text_fields_mask_and_file_bytes_survive() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::AppState::for_tests(
@@ -5071,6 +6168,175 @@ mod tests {
         headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", key.key).parse().unwrap());
         assert!(!super::scope_allows(&state, &headers, "openai", Some("gpt-x")));
         assert!(super::scope_allows(&state, &headers, "anthropic", Some("gpt-x")));
+    }
+
+    #[test]
+    fn raw_passthrough_judges_body_model_not_header_decoy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let headers_for = |models: Vec<&str>| {
+            let key = state
+                .api_keys
+                .try_create_scoped(
+                    "scoped",
+                    "user",
+                    Some("restricted"),
+                    models.into_iter().map(str::to_string).collect(),
+                    vec![],
+                    vec![],
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {}", key.key).parse().unwrap(),
+            );
+            headers
+        };
+        let exact = headers_for(vec!["openai/tts-1"]);
+        // Header decoy is allowed; every body spelling of another
+        // model is denied, routing-id and bare alike.
+        for body in ["openai/gpt-4o-mini-tts", "gpt-4o-mini-tts"] {
+            assert_eq!(
+                super::raw_passthrough_scope_denied(
+                    &state,
+                    &exact,
+                    "openai",
+                    Some("tts-1"),
+                    Some(body),
+                ),
+                Some(body),
+                "body model {body} must be judged"
+            );
+        }
+        // Allowed body model passes in either spelling.
+        for body in ["openai/tts-1", "tts-1"] {
+            assert_eq!(
+                super::raw_passthrough_scope_denied(
+                    &state,
+                    &exact,
+                    "openai",
+                    Some("tts-1"),
+                    Some(body),
+                ),
+                None
+            );
+        }
+        // Provider-only header still needs provider-wide grant,
+        // even with an allowed body model.
+        assert!(super::raw_passthrough_scope_denied(
+            &state,
+            &exact,
+            "openai",
+            Some("openai"),
+            Some("tts-1"),
+        )
+        .is_some());
+        // Wildcard control: a different body model is in scope.
+        let wildcard = headers_for(vec!["openai/*"]);
+        assert_eq!(
+            super::raw_passthrough_scope_denied(
+                &state,
+                &wildcard,
+                "openai",
+                Some("tts-1"),
+                Some("gpt-4o-mini-tts"),
+            ),
+            None
+        );
+        // Body extraction + media types are case-insensitive.
+        assert!(super::is_json_ct(Some("Application/JSON; charset=utf-8")));
+        assert!(super::is_multipart_ct(Some(
+            "Multipart/Form-Data; BOUNDARY=X"
+        )));
+        assert_eq!(
+            super::passthrough_body_model(
+                br#"{"model":"openai/gpt-4o-mini-tts"}"#,
+                Some("Application/JSON"),
+            )
+            .as_deref(),
+            Some("openai/gpt-4o-mini-tts")
+        );
+        assert_eq!(
+            super::passthrough_body_model(
+                &form("gpt-4o-mini-tts"),
+                Some("Multipart/Form-Data; BOUNDARY=X"),
+            )
+            .as_deref(),
+            Some("gpt-4o-mini-tts")
+        );
+        // JSON-shaped body under a wrong Content-Type is still judged.
+        assert_eq!(
+            super::passthrough_body_model(
+                br#"{"model":"gpt-4o-mini-tts"}"#,
+                Some("application/octet-stream"),
+            )
+            .as_deref(),
+            Some("gpt-4o-mini-tts")
+        );
+    }
+
+    #[test]
+    fn raw_passthrough_ambiguous_framing_and_json_shape() {
+        // JSON-shaped under any Content-Type, BOM included.
+        assert!(super::json_shaped_body(br#"{"model":"m"}"#));
+        assert!(super::json_shaped_body(b" \r\n{\"model\":\"m\"}"));
+        assert!(super::json_shaped_body(b"\xef\xbb\xbf{\"model\":\"m\"}"));
+        assert!(!super::json_shaped_body(b"[1,2]"));
+        assert!(!super::json_shaped_body(b"\x00\x01\x02"));
+        assert!(!super::json_shaped_body(b""));
+
+        let ct = Some("multipart/form-data; boundary=X");
+        assert!(super::multipart_framing_error(&form("tts-1"), ct).is_none());
+        // Duplicate boundary parameters, either spelling.
+        for bad_ct in [
+            "multipart/form-data; boundary=X; boundary=Y",
+            "multipart/form-data; BOUNDARY=X; Boundary=Y",
+            "multipart/form-data; boundary=X; boundary*=utf-8''Y",
+            "multipart/form-data; boundary*=utf-8''X",
+        ] {
+            assert!(
+                super::multipart_framing_error(&form("tts-1"), Some(bad_ct)).is_some(),
+                "{bad_ct}"
+            );
+        }
+        // Duplicate disposition name: file here, second model there.
+        let dup_name = b"--X\r\nContent-Disposition: form-data; name=\"file\"; name=\"model\"\r\n\r\nexpensive\r\n--X--\r\n";
+        assert!(super::multipart_framing_error(dup_name, ct).is_some());
+        // Duplicate Content-Disposition headers.
+        let dup_header = b"--X\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nexpensive\r\n--X--\r\n";
+        assert!(super::multipart_framing_error(dup_header, ct).is_some());
+        // RFC 5987 name* this parser would ignore.
+        let star = b"--X\r\nContent-Disposition: form-data; name*=utf-8''model\r\n\r\nexpensive\r\n--X--\r\n";
+        assert!(super::multipart_framing_error(star, ct).is_some());
+        // A file part named model is not a model field here.
+        let file_model = b"--X\r\nContent-Disposition: form-data; name=\"model\"; filename=\"m.txt\"\r\n\r\nexpensive\r\n--X--\r\n";
+        assert!(super::multipart_framing_error(file_model, ct).is_some());
+        // Empty filename on model: field here, file part upstream.
+        let empty_filename_model = b"--X\r\nContent-Disposition: form-data; name=\"model\"; filename=\"\"\r\n\r\ntts-1\r\n--X--\r\n";
+        assert!(super::multipart_framing_error(empty_filename_model, ct).is_some());
+        // Whitespace before the disposition colon: trimmed here,
+        // part skipped by raw-name parsers upstream.
+        for spaced in [
+            &b"--X\r\nContent-Disposition : form-data; name=\"model\"\r\n\r\ntts-1\r\n--X--\r\n"[..],
+            &b"--X\r\nContent-Disposition\t: form-data; name=\"model\"\r\n\r\ntts-1\r\n--X--\r\n"[..],
+        ] {
+            assert!(super::multipart_framing_error(spaced, ct).is_some());
+        }
+        // Controls: empty filename on a non-model field and a normal
+        // file part stay unambiguous.
+        let empty_filename_file = b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\nabc\r\n--X--\r\n";
+        assert!(super::multipart_framing_error(empty_filename_file, ct).is_none());
     }
 
     #[test]
@@ -5295,6 +6561,42 @@ mod tests {
             ]
         );
 
+        // The same connection named normally and as a quota-only
+        // reserve is one credential: keeping both would redraw it
+        // after its own dispatched quota refusal unlocks the
+        // reserve. The normal copy wins in either declaration
+        // order; distinct sibling connections stay separate.
+        combo("reserve-same", vec![
+            step("tavily/search"),
+            ComboTarget {
+                fallback_only_on_quota_exhaustion: true,
+                ..step("tavily/search")
+            },
+        ]);
+        assert_eq!(
+            ids("reserve-same"),
+            vec![
+                ("conn-t1".to_string(), false),
+                ("conn-t2".to_string(), false),
+            ]
+        );
+        combo("reserve-first-same", vec![
+            ComboTarget {
+                fallback_only_on_quota_exhaustion: true,
+                ..step("tavily/search")
+            },
+            step("exa/search"),
+            step("tavily/search"),
+        ]);
+        assert_eq!(
+            ids("reserve-first-same"),
+            vec![
+                ("conn-e1".to_string(), false),
+                ("conn-t1".to_string(), false),
+                ("conn-t2".to_string(), false),
+            ]
+        );
+
         combo("hidden-step", vec![
             ComboTarget { hidden: true, ..step("tavily/search") },
             step("exa/search"),
@@ -5349,6 +6651,45 @@ mod tests {
             ..step("inner-subset")
         }]);
         assert!(ids("outer-pin-inner-subset").is_empty());
+
+        // A diamond of repeated nested steps is not bounded by
+        // depth/cycle rules: 8 repeats over 8 nestings is ~19M step
+        // visits whose leaves dedupe to the same two candidates.
+        // The shared visit budget truncates traversal (the first
+        // path still fields both candidates) and the configured
+        // verdict turns unprovable instead of walking it all.
+        combo("dag-8", vec![step("tavily/search")]);
+        for level in (0..8).rev() {
+            combo(
+                &format!("dag-{level}"),
+                vec![step(&format!("dag-{}", level + 1)); 8],
+            );
+        }
+        assert_eq!(
+            ids("dag-0"),
+            vec![
+                ("conn-t1".to_string(), false),
+                ("conn-t2".to_string(), false),
+            ]
+        );
+        let configured = super::search_configured_providers(&state, "dag-0")
+            .expect("dag-0 is a combo");
+        assert!(
+            configured.iter().any(|provider| provider.is_empty()),
+            "budget exhaustion must yield the unprovable sentinel"
+        );
+        assert!(
+            configured.len() <= crate::router::combo::MAX_EXPANSION_VISITS + 1,
+            "configured providers stay within the visit budget: {}",
+            configured.len()
+        );
+        // A small diamond under the budget stays fully provable.
+        combo("small-2", vec![step("tavily/search")]);
+        combo("small-1", vec![step("small-2"); 2]);
+        combo("small-0", vec![step("small-1"); 2]);
+        let configured = super::search_configured_providers(&state, "small-0")
+            .expect("small-0 is a combo");
+        assert_eq!(configured, vec!["tavily".to_string(); 4]);
 
         assert!(search_combo_candidates(&state, "not-a-combo").is_none());
     }
@@ -5440,6 +6781,42 @@ mod tests {
         .unwrap();
         assert_eq!(out["data"][0]["embedding"][1], 0.2);
         assert!(out.get("usage").is_none(), "usage must not be invented");
+    }
+
+    #[test]
+    fn gemini_embedding_model_is_one_encoded_path_segment() {
+        // Crafted ids must not traverse or inject query/fragment:
+        // single and batch sub-paths carry the percent-encoded model,
+        // while the JSON body keeps the raw id.
+        for (input, suffix) in [
+            (r#"{"model":"../../v1beta/files","input":"hi"}"#, ":embedContent"),
+            (
+                r#"{"model":"m?key=evil#x","input":["a","b"]}"#,
+                ":batchEmbedContents",
+            ),
+        ] {
+            let (sub, body, _, _) = gemini_embedding_transform(input.as_bytes()).unwrap();
+            assert!(sub.starts_with("models/"), "{sub}");
+            assert!(sub.ends_with(suffix), "{sub}");
+            let segment = &sub["models/".len()..sub.len() - suffix.len()];
+            assert!(
+                !segment.contains(['/', '?', '#', ':']),
+                "raw separator in segment: {sub}"
+            );
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let raw = body
+                .pointer("/model")
+                .or_else(|| body.pointer("/requests/0/model"))
+                .and_then(Value::as_str)
+                .unwrap();
+            assert!(raw.starts_with("models/"), "{raw}");
+            assert!(!raw.contains('%'), "body model stays raw: {raw}");
+        }
+        let (sub, _, _, _) = gemini_embedding_transform(
+            br#"{"model":"../../v1beta/files","input":"hi"}"#,
+        )
+        .unwrap();
+        assert_eq!(sub, "models/..%2F..%2Fv1beta%2Ffiles:embedContent");
     }
 
     #[test]

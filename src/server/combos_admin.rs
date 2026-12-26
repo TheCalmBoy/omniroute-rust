@@ -941,7 +941,7 @@ impl ComboStore {
     }
 
     pub fn reload(&self) {
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => {
                 match serde_json::from_str::<Vec<ManagedCombo>>(&text) {
                     Ok(mut combos) => {
@@ -978,13 +978,22 @@ impl ComboStore {
 
     fn persist(&self, list: &[ManagedCombo]) -> Result<(), String> {
         // Unknown/future combo fields on disk would be dropped by
-        // this rewrite; refuse instead (GAP6 G2).
-        if let Ok(text) = std::fs::read_to_string(&self.path) {
+        // this rewrite; refuse instead (GAP6 G2). `default_model`
+        // is the one exception: a known removed legacy field that
+        // normalize() drops on purpose, so its presence must not
+        // brick every edit of a legacy combos.json.
+        if let Ok(text) = crate::read_regular_file_to_string(&self.path) {
             if let Ok(serde_json::Value::Array(rows)) =
                 serde_json::from_str::<serde_json::Value>(&text)
             {
-                let unknown: Vec<String> =
-                    rows.iter().flat_map(unknown_combo_fields).collect();
+                let mut unknown: Vec<String> = rows
+                    .iter()
+                    .flat_map(unknown_combo_fields)
+                    .filter(|field| field != "default_model")
+                    .collect();
+                unknown.sort();
+                unknown.dedup();
+                unknown.truncate(16);
                 if !unknown.is_empty() {
                     return Err(crate::unknown_fields_persist_error(
                         "combos.json",
@@ -1296,7 +1305,7 @@ impl QuotaStore {
     }
 
     pub fn reload(&self) {
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => {
                 match serde_json::from_str::<Vec<QuotaOverride>>(&text) {
                     Ok(value) => {
@@ -1332,6 +1341,30 @@ impl QuotaStore {
         self.health
             .check_persist("quota store is read-only")
             .map_err(|e| format!("persist blocked: {e}"))?;
+        // Unknown/future quota fields on disk would be dropped by
+        // this typed rewrite; refuse instead, like the sibling
+        // stores (GAP6 G2). Boot salvage rewrite still only runs
+        // after byte-for-byte quarantine.
+        const KNOWN: &[&str] = &[
+            "provider",
+            "label",
+            "tier",
+            "auth_kind",
+            "balance",
+            "currency",
+            "cutoff",
+            "rpm",
+            "concurrent",
+            "note",
+            "updated_at_ms",
+        ];
+        let unknown = crate::unknown_array_record_fields(&self.path, KNOWN, None);
+        if !unknown.is_empty() {
+            return Err(crate::unknown_fields_persist_error(
+                "quotas.json",
+                &unknown,
+            ));
+        }
         // Atomic replace, same reasoning as ComboStore::persist: a torn
         // quotas.json parses as "no overrides" on the next boot.
         let text = serde_json::to_string_pretty(list)
@@ -1484,6 +1517,37 @@ mod validation_tests {
         let providers: Vec<String> =
             store.list().into_iter().map(|row| row.provider).collect();
         assert_eq!(providers, vec!["good2".to_string()], "reload validates");
+    }
+
+    #[test]
+    fn quota_persist_preserves_unknown_fields_instead_of_dropping_them() {
+        // Unknown/future fields in a stored row: a mutation must
+        // refuse and leave the file byte-identical (and memory
+        // unchanged), like the sibling stores, not silently drop
+        // them in a typed rewrite.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quotas.json");
+        let stored = r#"[{"provider":"acme","cutoff":5,"future_quota_field":1},{"provider":"beta","future_quota_field":2,"another_future_field":3}]"#;
+        std::fs::write(&path, stored).unwrap();
+        let store = QuotaStore::new(dir.path());
+        assert_eq!(store.list().len(), 2);
+        let err = store
+            .try_upsert(QuotaOverride {
+                provider: "acme".into(),
+                cutoff: Some(9.0),
+                ..Default::default()
+            })
+            .unwrap_err();
+        for label in ["future_quota_field", "another_future_field"] {
+            assert!(err.contains(label), "{label} missing from {err}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        let acme = store
+            .list()
+            .into_iter()
+            .find(|row| row.provider == "acme")
+            .unwrap();
+        assert_eq!(acme.cutoff, Some(5.0), "memory rolled back");
     }
 
     #[test]
@@ -2110,6 +2174,20 @@ mod validation_tests {
             ..Default::default()
         };
         assert!(store2.try_upsert(big).is_err());
+        // Legacy default_model is known-removed, not future: an
+        // edit goes through and the rewrite drops it for good.
+        let dir3 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir3.path().join("combos.json"),
+            r#"[{"id":"c1","name":"a","providers":["p/m"],"default_model":"p/m"}]"#,
+        )
+        .unwrap();
+        let store3 = ComboStore::new(dir3.path());
+        let mut legacy = store3.get("c1").unwrap();
+        legacy.description = Some("edited".into());
+        store3.try_upsert(legacy).unwrap();
+        let text = std::fs::read_to_string(dir3.path().join("combos.json")).unwrap();
+        assert!(!text.contains("default_model"), "{text}");
     }
 
     #[test]

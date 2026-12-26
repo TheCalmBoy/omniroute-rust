@@ -184,7 +184,7 @@ impl CapabilityOverrideStore {
     }
 
     pub fn reload(&self) {
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => match serde_json::from_str::<Vec<CapabilityOverride>>(&text) {
                 Ok(value) => {
                     *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = value;
@@ -222,6 +222,59 @@ impl CapabilityOverrideStore {
 
     fn persist(&self, list: &[CapabilityOverride]) -> Result<(), String> {
         self.health.check_persist("capability override store is read-only")?;
+        // Unknown/future override fields on disk would be dropped by
+        // this typed rewrite; refuse instead, like the sibling
+        // stores (GAP6 G2). Known includes every ModelMetadata
+        // alias spelling, so an aliased row still persists (and is
+        // normalised to the canonical spelling). Boot salvage
+        // rewrite still only runs after byte-for-byte quarantine.
+        const KNOWN: &[&str] = &[
+            "provider",
+            "model",
+            "updated_at_ms",
+            "format",
+            "api",
+            "wireFormat",
+            "context_window",
+            "contextWindow",
+            "contextLength",
+            "context_length",
+            "max_output_tokens",
+            "maxOutputTokens",
+            "max_tokens",
+            "maxTokens",
+            "input",
+            "supports_vision",
+            "supportsVision",
+            "supports_pdf",
+            "supportsPdf",
+            "supports_reasoning",
+            "supportsReasoning",
+            "reasoning_efforts",
+            "reasoningEfforts",
+            "thinkingLevels",
+            "output",
+            "outputModalities",
+            "output_modalities",
+            "supports_tools",
+            "supportsTools",
+            "tool_call",
+            "toolCall",
+            "supports_structured_output",
+            "supportsStructuredOutput",
+            "structured_output",
+            "structuredOutput",
+            "kind",
+            "type",
+            "category",
+        ];
+        let unknown = crate::unknown_array_record_fields(&self.path, KNOWN, None);
+        if !unknown.is_empty() {
+            return Err(crate::unknown_fields_persist_error(
+                "model-capability-overrides.json",
+                &unknown,
+            ));
+        }
         let payload = serde_json::to_string_pretty(list)
             .map_err(|e| format!("serialize capability overrides failed: {e}"))?;
         crate::write_secret_file(&self.path, &payload)
@@ -584,6 +637,41 @@ mod tests {
         assert!(reloaded.remove("alpha", "m").unwrap());
         assert_eq!(reloaded.get("alpha", "m").unwrap().context_window, Some(111));
         assert!(!reloaded.remove("alpha", "m").unwrap());
+    }
+
+    #[test]
+    fn override_persist_preserves_unknown_fields_instead_of_dropping_them() {
+        // Unknown/future fields in a stored row: a mutation must
+        // refuse and leave the file byte-identical (and memory
+        // unchanged), like the sibling stores, not silently drop
+        // them in a typed rewrite. Alias spellings are known, so
+        // they are not named as unknown.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model-capability-overrides.json");
+        let stored = r#"[{"provider":"alpha","model":"m","contextWindow":100,"future_override_field":1},{"provider":"beta","model":"n","supportsVision":true,"future_override_field":2,"another_future_field":3}]"#;
+        std::fs::write(&path, stored).unwrap();
+        let store = CapabilityOverrideStore::new(dir.path());
+        assert_eq!(store.list().len(), 2);
+        let err = store.upsert(entry("alpha", "m", 200)).unwrap_err();
+        for label in ["future_override_field", "another_future_field"] {
+            assert!(err.contains(label), "{label} missing from {err}");
+        }
+        assert!(!err.contains("contextWindow"), "alias named unknown: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        assert_eq!(
+            store.get("alpha", "m").unwrap().context_window,
+            Some(100),
+            "memory unchanged"
+        );
+        // An alias-only document is known throughout: it persists.
+        std::fs::write(
+            &path,
+            r#"[{"provider":"alpha","model":"m","contextLength":100,"thinkingLevels":["low"]}]"#,
+        )
+        .unwrap();
+        let store = CapabilityOverrideStore::new(dir.path());
+        store.upsert(entry("alpha", "m", 200)).unwrap();
+        assert_eq!(store.get("alpha", "m").unwrap().context_window, Some(200));
     }
 
     #[test]

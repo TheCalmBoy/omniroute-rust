@@ -521,6 +521,30 @@ impl Backup {
                     ));
                 }
             }
+            if let Some(presets) = settings
+                .pointer("/ui/compression_presets")
+                .and_then(|v| v.as_array())
+            {
+                // Same rename restore applies, computed on clones
+                // so preview and restore cannot drift.
+                let mut names: Vec<String> = presets
+                    .iter()
+                    .filter_map(|preset| {
+                        preset.get("name").and_then(|n| n.as_str()).map(str::to_string)
+                    })
+                    .collect();
+                let mut name_refs: Vec<&mut String> =
+                    names.iter_mut().collect();
+                for (old, new) in
+                    crate::server::settings::rename_stored_builtin_presets(
+                        &mut name_refs,
+                    )
+                {
+                    out.push(format!(
+                        "settings.json custom compression preset \"{old}\" will be renamed to \"{new}\" on restore (built-in preset name)"
+                    ));
+                }
+            }
         }
         let missing: Vec<&str> = TRACKED
             .iter()
@@ -858,6 +882,7 @@ const NEVER_EXPORTED: &[&str] = &[
     "omniroute.toml",
     ".env",
     "omniroute.pid",
+    ".omniroute.lock",
     "model-catalog.json",
     "aa-quality.json",
 ];
@@ -890,8 +915,14 @@ pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>,
             "custom session_memo_file '{name}' {why}; refusing backup/restore over it"
         )
     };
-    if name.contains('\\') || name.chars().any(|c| c.is_control()) {
-        return Err(refuse("contains a path separator or control character this check cannot resolve",));
+    // Colon is the Windows alternate-data-stream spelling
+    // (`settings.json::$DATA` writes inside settings.json), and
+    // `<>"|?*` are invalid there; none of them can name a memo
+    // file this check can resolve on every filesystem.
+    if name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(refuse("contains a separator, stream, or invalid character this check cannot resolve",));
     }
     let rel = Path::new(name);
     if rel.is_absolute() {
@@ -916,6 +947,20 @@ pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>,
     };
     if base.ends_with('.') || base.ends_with(' ') {
         return Err(refuse("ends with a dot or space (a tracked-document spelling on some filesystems)",));
+    }
+    // Reserved Windows device names (`CON.json` is the console,
+    // `nul` the null device) in any component, stem before the
+    // first dot.
+    if components.iter().any(|part| {
+        let lower = part.to_ascii_lowercase();
+        matches!(
+            lower.split('.').next().unwrap_or(""),
+            "con" | "prn" | "aux" | "nul"
+                | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+                | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+        )
+    }) {
+        return Err(refuse("is a reserved device name on some filesystems"));
     }
     if components.len() > 1
         && components[..components.len() - 1].iter().any(|part| {
@@ -1118,7 +1163,7 @@ pub fn export_filtered_with_session_file(
     // only; unselected, it is never exported. Unreadable or
     // unparseable memo = cannot seed = refuse the redacted export.
     let _known_sessions = if redacted {
-        let seeded = match std::fs::read_to_string(&session_path) {
+        let seeded = match crate::read_regular_file_to_string(&session_path) {
             Ok(text) => extract_session_ids(&text).map_err(|e|
                 format!("refusing redacted export: cannot seed session ids: {e}"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -1132,6 +1177,46 @@ pub fn export_filtered_with_session_file(
     } else {
         None
     };
+    // Known-value backstop (Pedro simplify): seed every credential
+    // value the secret documents on disk carry, selected or not,
+    // so a plain-shaped key copied bare into another document's
+    // note masks exact even though no scheme/assignment shape
+    // proves it. Read for masking only; unselected secret
+    // documents are never exported. Unreadable or unparseable
+    // secret document = cannot seed = refuse the redacted export,
+    // same fail-closed rule as the session memo above.
+    let _known_credentials = if redacted {
+        let mut values = Vec::new();
+        for tracked in TRACKED.iter().filter(|t| t.secret && !t.text) {
+            let path = if tracked.name == SESSION_DOCUMENT {
+                session_path.clone()
+            } else {
+                data_dir.join(tracked.name)
+            };
+            match crate::read_regular_file_to_string(&path) {
+                Ok(text) => values.extend(
+                    collect_known_credential_values(tracked.name, &text)
+                        .map_err(|e| {
+                            format!(
+                                "refusing redacted export: cannot seed \
+                                 known credential values: {e}"
+                            )
+                        })?,
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "refusing redacted export: {} could not be read \
+                         ({e}); cannot seed known credential values",
+                        tracked.name
+                    ))
+                }
+            }
+        }
+        Some(KnownCredentialValuesGuard::install(values))
+    } else {
+        None
+    };
     let mut files = Vec::with_capacity(selected.len());
     for tracked in selected {
         let path = if tracked.name == SESSION_DOCUMENT {
@@ -1139,7 +1224,7 @@ pub fn export_filtered_with_session_file(
         } else {
             data_dir.join(tracked.name)
         };
-        let json = match std::fs::read_to_string(&path) {
+        let json = match crate::read_regular_file_to_string(&path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -1179,6 +1264,14 @@ pub fn export_filtered_with_session_file(
                 present: true,
             }
             }
+            Some(text) if redacted && tracked.text => BackupFile {
+                // Non-secret text document: no structure to walk,
+                // but a known credential value copied into it
+                // still masks exact.
+                name: tracked.name.to_string(),
+                json: Some(mask_known_credential_values(&text)),
+                present: true,
+            },
             Some(text) => {
                 if !tracked.text {
                     serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
@@ -1252,9 +1345,9 @@ fn redact_document(name: &str, text: &str) -> Result<String, String> {
         }
         "custom-system-prompt.txt" => Ok("[redacted]".to_string()),
         "opencode-free-sessions.json" => redact_opencode_sessions(text),
+        "selection-affinity.json" => redact_selection_affinity(text),
         "provider-credentials.json"
         | "quota-usage.json"
-        | "selection-affinity.json"
         | "discovered-providers.json"
         | "upstream-quota-anchors.json" => {
             let mut value = parse_redactable(text)?;
@@ -1331,6 +1424,234 @@ fn redact_opencode_sessions(text: &str) -> Result<String, String> {
         }
     }
     redact_credential_shaped(&mut value);
+    finish_redaction(&value)
+}
+
+/// Numeric counters of the selection-affinity stats block. Their
+/// names end in `_tokens`, so the generic credential walk masks
+/// them as numeric credentials (`cold_ingest_tokens: "****"`),
+/// restore then nulls the placeholder, and the strict u64
+/// validator refuses the whole redacted backup. They are counts,
+/// not credentials: the dedicated redactor below keeps them
+/// numeric and the restore sanitizer repairs legacy masked ones.
+const SELECTION_AFFINITY_STATS_COUNTERS: &[&str] = &[
+    "selections",
+    "affinity_hits",
+    "affinity_group_hits",
+    "new_conversations",
+    "affinity_broken",
+    "affinity_capped",
+    "combo_selections",
+    "combo_affinity_hits",
+    "combo_affinity_capped",
+    "combo_affinity_broken",
+    "spreads",
+    "cold_ingest_tokens",
+    "est_cache_saved_tokens",
+];
+
+/// Rename secret/session-shaped object keys, mirroring the
+/// generic walk in `redact_credential_shaped`. The dedicated
+/// redactor below walks unknown field *values* directly, so
+/// without this their *names* (and `reason_counts` keys, which
+/// are kept verbatim as counters) would ride out unrenamed.
+fn rename_secret_shaped_keys(object: &mut serde_json::Map<String, serde_json::Value>) {
+    let renames: Vec<String> = object
+        .keys()
+        .filter(|key| session_shaped(key) || contains_embedded_secret(key))
+        .cloned()
+        .collect();
+    for key in renames {
+        if let Some(slot) = object.remove(&key) {
+            let masked = if session_shaped(&key) {
+                mask(&key)
+            } else {
+                mask_embedded_secrets(&key)
+            };
+            object.insert(masked, slot);
+        }
+    }
+}
+
+/// Redact one unknown field of the selection-affinity document,
+/// mirroring the generic walk's per-field branches. Walking the
+/// value alone loses the field name, so a credential-named
+/// scalar (`api_key: 123456789`, `api_key: "abc12"`) reached the
+/// generic walk as a bare number/plain string and rode out
+/// verbatim; the name must decide masking exactly as it does
+/// inside `redact_credential_shaped`.
+fn redact_unknown_field(key: &str, slot: &mut serde_json::Value) {
+    let normalized = crate::normalized_field_name(key);
+    if crate::credential_shaped_name(key) {
+        if matches!(normalized.as_str(), "username" | "user" | "login")
+            && slot.is_string()
+        {
+            *slot = serde_json::json!("");
+        } else if crate::credential_numeric_is_secret(key) && slot.is_number() {
+            *slot = serde_json::json!(mask(&slot.to_string()));
+        } else {
+            mask_credential_value_named(slot, key);
+        }
+    } else if normalized.contains("proxyurl")
+        || normalized == "url"
+        || normalized.ends_with("url")
+    {
+        if let Some(raw) = slot.as_str() {
+            *slot = serde_json::json!(sanitize_url_for_redaction(raw));
+        } else {
+            redact_credential_shaped(slot);
+        }
+    } else if normalized == "providerspecificdata" {
+        *slot = serde_json::Value::Null;
+    } else {
+        redact_credential_shaped(slot);
+    }
+}
+
+/// Mask a `{name, value}` credential pair sitting directly on
+/// one of the selection-affinity objects (top level, a pin,
+/// stats), mirroring the generic walk's object-level pair step
+/// in `redact_credential_shaped`. The unknown-field loops walk
+/// each field alone, so neither `name: "api_key"` nor its
+/// `value` slot is credential-shaped by itself and the secret
+/// rode out verbatim; only the object as a whole shows the pair.
+fn redact_credential_pair(object: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some((pair_name, value_keys)) = crate::credential_pair_values(object) {
+        for value_key in value_keys {
+            if let Some(slot) = object.get_mut(&value_key) {
+                mask_credential_value_named(slot, &pair_name);
+            }
+        }
+    }
+}
+
+/// Dedicated redactor for the selection-affinity document. Pin
+/// keys embed a conversation hash and pins name the account and
+/// cache group, so those are stripped; provider/model and every
+/// numeric counter stay, keeping the document shape-valid for
+/// the restore validator. Unknown/future fields still get the
+/// generic walk. Fail closed on any misshapen known field.
+fn redact_selection_affinity(text: &str) -> Result<String, String> {
+    let mut value = parse_redactable(text)?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        "selection affinity document is not an object; cannot redact safely".to_string()
+    })?;
+    rename_secret_shaped_keys(object);
+    redact_credential_pair(object);
+    for (key, slot) in object.iter_mut() {
+        if key != "pins" && key != "stats" {
+            redact_unknown_field(key, slot);
+        }
+    }
+    if let Some(pins) = object.get_mut("pins") {
+        let pins = pins.as_object_mut().ok_or_else(|| {
+            "selection affinity pins is not an object; cannot redact safely".to_string()
+        })?;
+        let mut masked = serde_json::Map::new();
+        for (pin_key, pin) in pins.iter_mut() {
+            let pin = pin.as_object_mut().ok_or_else(|| {
+                "selection affinity pin is not an object; cannot redact safely".to_string()
+            })?;
+            for field in ["account_key", "group"] {
+                match pin.get(field) {
+                    None => {}
+                    Some(serde_json::Value::String(_)) => {
+                        pin.insert(field.to_string(), serde_json::json!(""));
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "selection affinity pin {field} is not a string; cannot redact safely"
+                        ))
+                    }
+                }
+            }
+            // Provider/model stay (normal ids unchanged), but
+            // they are exempt from the generic walk, so shape-
+            // check them here: a misshapen object/array under
+            // either name would otherwise ride out verbatim,
+            // secrets included. Embedded secret shapes inside
+            // an otherwise string id mask in place.
+            for field in ["provider", "model"] {
+                let masked = match pin.get(field) {
+                    None => None,
+                    Some(serde_json::Value::String(raw)) => {
+                        Some(mask_embedded_secrets(raw))
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "selection affinity pin {field} is not a string; cannot redact safely"
+                        ))
+                    }
+                };
+                if let Some(masked) = masked {
+                    pin.insert(field.to_string(), serde_json::json!(masked));
+                }
+            }
+            for field in ["est_prefix_tokens", "created_ms", "last_seen_ms", "hits"] {
+                if pin.get(field).is_some_and(|v| v.as_u64().is_none()) {
+                    return Err(format!(
+                        "selection affinity pin {field} is not a count; cannot redact safely"
+                    ));
+                }
+            }
+            rename_secret_shaped_keys(pin);
+            redact_credential_pair(pin);
+            for (key, slot) in pin.iter_mut() {
+                if !matches!(
+                    key.as_str(),
+                    "provider"
+                        | "model"
+                        | "account_key"
+                        | "group"
+                        | "est_prefix_tokens"
+                        | "created_ms"
+                        | "last_seen_ms"
+                        | "hits"
+                ) {
+                    redact_unknown_field(key, slot);
+                }
+            }
+            masked.insert(mask(pin_key), serde_json::Value::Object(pin.clone()));
+        }
+        *pins = masked;
+    }
+    if let Some(stats) = object.get_mut("stats") {
+        let stats = stats.as_object_mut().ok_or_else(|| {
+            "selection affinity stats is not an object; cannot redact safely".to_string()
+        })?;
+        for field in SELECTION_AFFINITY_STATS_COUNTERS {
+            if stats.get(*field).is_some_and(|v| v.as_u64().is_none()) {
+                return Err(format!(
+                    "selection affinity stats {field} is not a count; cannot redact safely"
+                ));
+            }
+        }
+        if let Some(counts) = stats.get_mut("reason_counts") {
+            let counts = counts.as_object_mut().ok_or_else(|| {
+                "selection affinity reason_counts is not an object; cannot redact safely"
+                    .to_string()
+            })?;
+            if counts.values().any(|v| v.as_u64().is_none()) {
+                return Err(
+                    "selection affinity reason_counts holds a non-count; cannot redact safely"
+                        .to_string(),
+                );
+            }
+            // Reason names are normally plain labels and stay
+            // verbatim; a secret/session-shaped key is not a
+            // reason and renames like the generic walk renames.
+            rename_secret_shaped_keys(counts);
+        }
+        rename_secret_shaped_keys(stats);
+        redact_credential_pair(stats);
+        for (key, slot) in stats.iter_mut() {
+            if key != "reason_counts"
+                && !SELECTION_AFFINITY_STATS_COUNTERS.contains(&key.as_str())
+            {
+                redact_unknown_field(key, slot);
+            }
+        }
+    }
     finish_redaction(&value)
 }
 
@@ -1433,8 +1754,8 @@ thread_local! {
     /// snapshotted for one redacted export, so a non-`ses_` warm id
     /// embedded in another document's string is masked too. Set by
     /// the export entry points; empty outside them.
-    static KNOWN_SESSION_IDS: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static KNOWN_SESSION_IDS: std::cell::RefCell<ExactValueMasker> =
+        const { std::cell::RefCell::new(ExactValueMasker::empty()) };
 }
 
 /// Install the known-session-id snapshot for a redacted export;
@@ -1459,7 +1780,8 @@ impl KnownSessionIdsGuard {
             .collect();
         ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
         ids.dedup();
-        KNOWN_SESSION_IDS.with(|slot| *slot.borrow_mut() = ids);
+        KNOWN_SESSION_IDS
+            .with(|slot| *slot.borrow_mut() = ExactValueMasker::new(ids));
         Self
     }
 }
@@ -1568,8 +1890,246 @@ fn extract_session_ids(text: &str) -> Result<Vec<String>, String> {
 
 impl Drop for KnownSessionIdsGuard {
     fn drop(&mut self) {
-        KNOWN_SESSION_IDS.with(|slot| slot.borrow_mut().clear());
+        KNOWN_SESSION_IDS
+            .with(|slot| *slot.borrow_mut() = ExactValueMasker::empty());
     }
+}
+
+thread_local! {
+    /// Credential values the secret documents carry, snapshotted
+    /// for one redacted export/copy so a known key copied bare
+    /// into a non-credential field of another document masks
+    /// exact. Set by the export/copy entry points; empty outside
+    /// them.
+    static KNOWN_CREDENTIAL_VALUES: std::cell::RefCell<ExactValueMasker> =
+        const { std::cell::RefCell::new(ExactValueMasker::empty()) };
+}
+
+/// Install the known-credential-value snapshot for a redacted
+/// export/copy; clears it on drop, including early returns.
+struct KnownCredentialValuesGuard;
+
+impl KnownCredentialValuesGuard {
+    fn install(values: Vec<String>) -> Self {
+        // Exact replacement is blunt: a short or vocabulary value
+        // (`bearer`, `password`, a 4-digit PIN) would mask prose,
+        // field names and unrelated ids wherever the substring
+        // occurs. Six-plus characters, not a placeholder, not
+        // shape-metadata vocabulary, not a repeated-char or
+        // already-masked form. Shorter credentials still mask in
+        // their own credential fields and assignment/scheme
+        // shapes; only the bare-copy backstop needs the floor.
+        let mut values: Vec<String> = values
+            .into_iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| {
+                value.chars().count() >= 6
+                    && !crate::value_looks_like_placeholder(value)
+                    && !crate::credential_metadata_is_enum("type", value)
+                    && !value.chars().all(|c| value.starts_with(c))
+                    && !(value == "****"
+                        || value.strip_suffix("****").is_some_and(|prefix| {
+                            prefix.chars().count() <= 2
+                        }))
+            })
+            .collect();
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        values.dedup();
+        KNOWN_CREDENTIAL_VALUES
+            .with(|slot| *slot.borrow_mut() = ExactValueMasker::new(values));
+        Self
+    }
+}
+
+impl Drop for KnownCredentialValuesGuard {
+    fn drop(&mut self) {
+        KNOWN_CREDENTIAL_VALUES
+            .with(|slot| *slot.borrow_mut() = ExactValueMasker::empty());
+    }
+}
+
+/// Every credential value one stored document carries, via the
+/// same collector request seeding uses
+/// (`secret_redaction::known_credential_values`), so the backup
+/// backstop and the request surface cannot diverge.
+fn collect_known_credential_values(
+    name: &str,
+    text: &str,
+) -> Result<Vec<String>, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("{name} is not valid JSON ({e})"))?;
+    if name == "selection-affinity.json" {
+        // `pins` is credential-shaped (the PIN family), so the
+        // collector treats every pin leaf as credential-context
+        // and seeds the pin's public provider/model ids and
+        // numeric counters as known credential values; the
+        // exact-match backstop then masks the id itself in the
+        // redacted export (`provider: "openai"` -> `"****"`),
+        // contradicting the dedicated redactor, which keeps
+        // those known fields verbatim. Drop exactly the fields
+        // `redact_selection_affinity` exempts as non-secret
+        // before collecting; `account_key`, `group` and every
+        // unknown/pair field in a pin still seed.
+        if let Some(pins) = value
+            .as_object_mut()
+            .and_then(|object| object.get_mut("pins"))
+            .and_then(|pins| pins.as_object_mut())
+        {
+            for pin in pins.values_mut() {
+                if let Some(pin) = pin.as_object_mut() {
+                    for field in [
+                        "provider",
+                        "model",
+                        "est_prefix_tokens",
+                        "created_ms",
+                        "last_seen_ms",
+                        "hits",
+                    ] {
+                        pin.remove(field);
+                    }
+                }
+            }
+        }
+    }
+    Ok(crate::server::secret_redaction::known_credential_values(
+        &value,
+    ))
+}
+
+/// Exact-value masker over one snapshot of known secret values
+/// (credential values or session ids), built once per redacted
+/// export/copy.
+///
+/// The previous per-value `contains`/`replace` loop scanned the
+/// whole text once per known value — values x bytes, under the
+/// backup io lock, for every string leaf. 10k values against a
+/// 10MB document is 100GB of scanning. An Aho-Corasick automaton
+/// finds every occurrence in one pass over the bytes, however
+/// many values are seeded.
+///
+/// Semantics match the old loop, longest value first: among
+/// overlapping occurrences the longest masks, so the tail of a
+/// longer secret never rides out because a shorter value started
+/// earlier. Masking can also form a star-bearing value across a
+/// mask boundary (`zz****` + following text); those re-scan
+/// until stable. A match flood (crafted overlapping values)
+/// fails closed to a whole-string mask instead of collecting
+/// unbounded matches, and an automaton that cannot build does
+/// the same — never a weaker redaction.
+struct ExactValueMasker {
+    values: Vec<String>,
+    automaton: Option<aho_corasick::AhoCorasick>,
+    /// Any value contains `*`: only then can masking form a new
+    /// occurrence across a mask boundary (every mask contains
+    /// `****`), so only then is a re-scan needed.
+    star_bearing: bool,
+    broken: bool,
+}
+
+impl ExactValueMasker {
+    const fn empty() -> Self {
+        Self {
+            values: Vec::new(),
+            automaton: None,
+            star_bearing: false,
+            broken: false,
+        }
+    }
+
+    fn new(values: Vec<String>) -> Self {
+        let star_bearing = values.iter().any(|value| value.contains('*'));
+        let (automaton, broken) = if values.is_empty() {
+            (None, false)
+        } else {
+            match aho_corasick::AhoCorasick::new(&values) {
+                Ok(automaton) => (Some(automaton), false),
+                Err(_) => (None, true),
+            }
+        };
+        Self {
+            values,
+            automaton,
+            star_bearing,
+            broken,
+        }
+    }
+
+    fn mask(&self, text: &str) -> String {
+        if text.is_empty() || self.values.is_empty() {
+            return text.to_string();
+        }
+        if self.broken {
+            return "****".to_string();
+        }
+        let Some(automaton) = &self.automaton else {
+            return "****".to_string();
+        };
+        let mut current = text.to_string();
+        // Bounded re-scan for boundary-formed values; still
+        // matching after the bound fails closed whole-string.
+        for _ in 0..8 {
+            // Match budget: legitimate occurrences are at least
+            // five bytes and mostly non-overlapping, so a quarter
+            // of the byte length plus slack is generous. Past it
+            // the values are crafted to flood; mask whole.
+            let budget = current.len() / 4 + 4096;
+            let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+            for found in automaton.find_overlapping_iter(&current) {
+                if matches.len() >= budget {
+                    return "****".to_string();
+                }
+                matches.push((
+                    found.start(),
+                    found.end(),
+                    found.pattern().as_usize(),
+                ));
+            }
+            if matches.is_empty() {
+                return current;
+            }
+            // Longest first, then earliest: the old loop's order.
+            matches.sort_by(|a, b| {
+                (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0))
+            });
+            let mut accepted: std::collections::BTreeMap<usize, (usize, usize)> =
+                std::collections::BTreeMap::new();
+            for (start, end, pattern) in matches {
+                let overlaps_before = accepted
+                    .range(..=start)
+                    .next_back()
+                    .is_some_and(|(_, &(before_end, _))| before_end > start);
+                let overlaps_after = accepted
+                    .range(start..)
+                    .next()
+                    .is_some_and(|(&after_start, _)| after_start < end);
+                if !overlaps_before && !overlaps_after {
+                    accepted.insert(start, (end, pattern));
+                }
+            }
+            let mut masked = String::with_capacity(current.len());
+            let mut cursor = 0;
+            for (start, (end, pattern)) in accepted {
+                masked.push_str(&current[cursor..start]);
+                masked.push_str(&mask(&self.values[pattern]));
+                cursor = end;
+            }
+            masked.push_str(&current[cursor..]);
+            current = masked;
+            if !self.star_bearing {
+                return current;
+            }
+        }
+        if automaton.find(&current).is_some() {
+            return "****".to_string();
+        }
+        current
+    }
+}
+
+/// Mask exact occurrences of the snapshotted known credential
+/// values. No-op outside a redacted export/copy.
+fn mask_known_credential_values(text: &str) -> String {
+    KNOWN_CREDENTIAL_VALUES.with(|slot| slot.borrow().mask(text))
 }
 
 /// Mask secrets embedded inside a larger string — a note
@@ -1581,7 +2141,13 @@ impl Drop for KnownSessionIdsGuard {
 /// glued to a word (`houses_…`) is not a session id and is left
 /// alone.
 fn mask_embedded_secrets(text: &str) -> String {
-    // Redaction's shape pass first: it knows shapes this scan does
+    // Known credential values exact first, before any shape pass
+    // can partially mask one and break the exact match: a plain
+    // key with no known prefix, scheme or assignment context is
+    // still a known secret wherever it was copied.
+    let known_masked = mask_known_credential_values(text);
+    let text = known_masked.as_str();
+    // Redaction's shape pass next: it knows shapes this scan does
     // not (`cfat_…`, lowercase `akia…`/`aiza…`, dotted token tails),
     // and its masks (`sk****`) are inert to the scan below, which
     // adds session ids, Basic, assignments and known ids.
@@ -1616,16 +2182,8 @@ fn mask_embedded_secrets(text: &str) -> String {
     };
     let text = shaped.as_str();
     // Exact known session ids next: their shape is not guaranteed.
-    let mut owned: Option<String> = None;
-    KNOWN_SESSION_IDS.with(|slot| {
-        for id in slot.borrow().iter() {
-            let current = owned.as_deref().unwrap_or(text);
-            if current.contains(id.as_str()) {
-                owned = Some(current.replace(id.as_str(), &mask(id)));
-            }
-        }
-    });
-    let text: &str = owned.as_deref().unwrap_or(text);
+    let owned = KNOWN_SESSION_IDS.with(|slot| slot.borrow().mask(text));
+    let text: &str = &owned;
     // Prefixed shapes, Bearer/Basic and the JWT/PEM/sk_live/npm
     // catalogue already ran in `mask_embedded_credential_shapes`
     // above — one catalogue, no divergent copy here. What remains
@@ -2229,6 +2787,29 @@ fn migrate_settings_document(text: &str) -> (String, Vec<String>) {
             }
         }
     }
+    if let Some(presets) = doc
+        .pointer_mut("/ui/compression_presets")
+        .and_then(|v| v.as_array_mut())
+    {
+        // Custom presets named like a built-in predate the
+        // validation block; rename exactly as SettingsStore::load
+        // does, settings preserved, instead of refusing a backup
+        // of a document the gateway itself loads fine.
+        let mut names: Vec<&mut String> = presets
+            .iter_mut()
+            .filter_map(|preset| match preset.get_mut("name") {
+                Some(serde_json::Value::String(name)) => Some(name),
+                _ => None,
+            })
+            .collect();
+        for (old, new) in
+            crate::server::settings::rename_stored_builtin_presets(&mut names)
+        {
+            warnings.push(format!(
+                "settings.json: custom compression preset \"{old}\" renamed to \"{new}\" (built-in preset name)"
+            ));
+        }
+    }
     if warnings.is_empty() {
         (text.to_string(), warnings)
     } else {
@@ -2310,16 +2891,70 @@ fn clear_placeholder_fields(
     hit
 }
 
+/// Clear every placeholder string leaf in a credential
+/// context's whole subtree, mirroring export's
+/// `mask_credential_value_named` (which masks every string leaf
+/// under a credential-shaped key or in a credential pair's value
+/// slots, however deeply nested in arrays/objects). Only
+/// placeholder leaves null; other leaves, numbers and booleans
+/// keep their type and value.
+fn clear_placeholder_value(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(raw) if is_placeholder(raw) => {
+            *value = serde_json::Value::Null;
+            true
+        }
+        serde_json::Value::Array(rows) => {
+            let mut hit = false;
+            for row in rows {
+                hit |= clear_placeholder_value(row);
+            }
+            hit
+        }
+        serde_json::Value::Object(object) => {
+            let mut hit = false;
+            for slot in object.values_mut() {
+                hit |= clear_placeholder_value(slot);
+            }
+            hit
+        }
+        _ => false,
+    }
+}
+
 fn clear_placeholder_recursive(value: &mut serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(object) => {
             let mut hit = false;
+            // Mirror export's object-level pair step
+            // (`redact_credential_shaped`): neither `name` nor
+            // `value` is credential-shaped by itself, so a
+            // `{name: "X-Signature", value: "ab****"}` pair's
+            // placeholder rode restore verbatim. Every duplicate
+            // value slot (`value`/`val`/`content`, compound
+            // `header_value`, …) is a credential slot, and its
+            // whole subtree clears like export masked it. A pair
+            // whose name is not credential-shaped is ordinary
+            // data and stays untouched.
+            let pair_value_keys: Vec<String> = crate::credential_pair_values(object)
+                .map(|(_, value_keys)| value_keys)
+                .unwrap_or_default();
+            for value_key in &pair_value_keys {
+                if let Some(slot) = object.get_mut(value_key) {
+                    hit |= clear_placeholder_value(slot);
+                }
+            }
             for (key, slot) in object.iter_mut() {
-                if crate::credential_shaped_name(key)
-                    && slot.as_str().is_some_and(is_placeholder)
-                {
-                    *slot = serde_json::Value::Null;
-                    hit = true;
+                if pair_value_keys.contains(key) {
+                    continue;
+                }
+                if crate::credential_shaped_name(key) {
+                    // Whole subtree, not just a direct string:
+                    // `api_token: ["ab****"]` and
+                    // `auth: {inner: "ab****"}` were masked leaf
+                    // by leaf on export, so every placeholder
+                    // leaf clears on restore.
+                    hit |= clear_placeholder_value(slot);
                 } else {
                     hit |= clear_placeholder_recursive(slot);
                 }
@@ -2546,11 +3181,31 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
             // to the config defaults; non-null values are untouched,
             // and no credential is invented (this document holds
             // settings/counters only).
+            //
+            // Placeholder clearing runs here, before the repair
+            // below, instead of in the final pass (which therefore
+            // keeps excluding this document): export redacts this
+            // document with the generic credential walk, so a
+            // masked pair/credential subtree in an unknown field
+            // must not go live, and a placeholder parked in a
+            // known typed field (`categories.passwords: "pa****"`,
+            // `counters.password: "pa****"`) first nulls, then
+            // the repair defaults/drops it, so the owner
+            // validator (`validate_config_document`: serde
+            // defaults, unknown fields ignored, mode/storage/
+            // ttl/label checked) accepts the result. Clearing
+            // only in the final pass would leave those nulls
+            // unrepaired and the backup unrestorable. Known
+            // non-credential strings (`mode`, `storage`,
+            // `label_style`) are untouched and still validated.
+            let mut repaired = 0usize;
+            if clear_placeholder_recursive(&mut value) {
+                repaired += 1;
+            }
             let defaults = serde_json::to_value(
                 crate::server::secret_redaction::SecretRedactionConfig::default(),
             )
             .unwrap_or(serde_json::Value::Null);
-            let mut repaired = 0usize;
             if let (Some(object), Some(default_object)) =
                 (value.as_object_mut(), defaults.as_object())
             {
@@ -2593,6 +3248,70 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
             if repaired > 0 {
                 warnings.push(format!(
                     "secret-redaction.json: {repaired} redacted null field(s) repaired to defaults"
+                ));
+            }
+        }
+        "selection-affinity.json" => {
+            // Legacy redacted exports masked the `_tokens`
+            // counters and pin account keys as credentials; the
+            // generic placeholder clearing then nulled them and
+            // the u64/String validator refused the backup.
+            // Repair known fields to inert defaults (counters 0,
+            // identity empty, placeholder-keyed pins dropped);
+            // unknown fields get the recursive clearing. No
+            // credential is invented: this document holds pins
+            // and counters only.
+            let mut repaired = 0usize;
+            if let Some(pins) = value.get_mut("pins").and_then(|v| v.as_object_mut()) {
+                let before = pins.len();
+                pins.retain(|key, _| !is_placeholder(key));
+                repaired += before - pins.len();
+                for pin in pins.values_mut() {
+                    if let Some(pin) = pin.as_object_mut() {
+                        for field in ["account_key", "group"] {
+                            if pin.get(field).is_some_and(|v| {
+                                v.is_null() || v.as_str().is_some_and(is_placeholder)
+                            }) {
+                                pin.insert(field.to_string(), serde_json::json!(""));
+                                repaired += 1;
+                            }
+                        }
+                        for field in ["est_prefix_tokens", "created_ms", "last_seen_ms", "hits"]
+                        {
+                            if pin.get(field).is_some_and(|v| {
+                                v.is_null() || v.as_str().is_some_and(is_placeholder)
+                            }) {
+                                pin.insert(field.to_string(), serde_json::json!(0));
+                                repaired += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(stats) = value.get_mut("stats").and_then(|v| v.as_object_mut()) {
+                for field in SELECTION_AFFINITY_STATS_COUNTERS {
+                    if stats.get(*field).is_some_and(|v| {
+                        v.is_null() || v.as_str().is_some_and(is_placeholder)
+                    }) {
+                        stats.insert(field.to_string(), serde_json::json!(0));
+                        repaired += 1;
+                    }
+                }
+                if let Some(counts) = stats
+                    .get_mut("reason_counts")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    let before = counts.len();
+                    counts.retain(|_, v| v.as_u64().is_some());
+                    repaired += before - counts.len();
+                }
+            }
+            if clear_placeholder_recursive(&mut value) {
+                repaired += 1;
+            }
+            if repaired > 0 {
+                warnings.push(format!(
+                    "selection-affinity.json: {repaired} redacted placeholder field(s) repaired or dropped"
                 ));
             }
         }
@@ -2656,8 +3375,10 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
     // Unknown/future credential fields in a document that does
     // restore (settings above all): a masked placeholder must not
     // go live just because its field name is new. Credential
-    // documents are preserved whole by a redacted restore, and
-    // secret-redaction/sessions have their own shape handling.
+    // documents are preserved whole by a redacted restore;
+    // secret-redaction already ran the same clearing in its own
+    // arm, before its null repair (see there), and sessions
+    // have their own shape handling.
     if !CREDENTIAL_DOCUMENTS.contains(&name)
         && name != "secret-redaction.json"
         && clear_placeholder_recursive(&mut value)
@@ -3060,6 +3781,26 @@ fn restore_with_writer(
     let (plan, skipped_absent, deleted_absent, history_db, mut warnings) =
         validated_documents(backup, allow_redacted, host)?;
 
+    // Snapshot any previously staged history restore before writing
+    // anything, like the document originals below. A pending path
+    // that exists but cannot be read as a regular file (FIFO,
+    // directory, permissions) refuses the restore: treating it as
+    // absent would suppress the retain/clear warnings, let a
+    // staging-failure rollback delete a file this restore never
+    // created, and (filtered restore) leave a FIFO that boot
+    // would read as the empty-file deletion tombstone.
+    let pending = data_dir.join(crate::history::PENDING_RESTORE_FILE);
+    let prior_pending = match crate::read_regular_file(&pending) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "refusing to restore: staged history.db restore ({}) could not be read ({e}); remove or repair it first",
+                pending.display()
+            ))
+        }
+    };
+
     // ── snapshot current state before writing anything ───────────────────
     // `original: None` means the file does not exist yet, so rolling back
     // means removing the file this restore created.
@@ -3072,7 +3813,7 @@ fn restore_with_writer(
     let mut unchanged = Vec::new();
     for (name, text) in plan {
         let path = doc_path(name);
-        let original = match std::fs::read_to_string(&path) {
+        let original = match crate::read_regular_file_to_string(&path) {
             Ok(existing) => Some(existing),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             // Unreadable (a directory in the way, permissions): we could
@@ -3106,7 +3847,7 @@ fn restore_with_writer(
     }
     for name in &deleted_absent {
         let path = doc_path(name);
-        let original = match std::fs::read_to_string(&path) {
+        let original = match crate::read_regular_file_to_string(&path) {
             Ok(existing) => Some(existing),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -3177,8 +3918,6 @@ fn restore_with_writer(
     // The same computation preview/dry-run report.
     let action = backup.history_action();
     debug_assert_eq!(history_db.is_some(), action == HistoryAction::StageSnapshot);
-    let pending = data_dir.join(crate::history::PENDING_RESTORE_FILE);
-    let prior_pending = std::fs::read(&pending).ok();
     let mut history_db_pending_restart = false;
     match action {
         HistoryAction::RetainPending => {
@@ -3465,7 +4204,7 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                     } else {
                         crate::server::providers_admin::SsrfPolicy::AllowInternal
                     };
-                    crate::server::providers_admin::validate_base_url(token_url, policy)
+                    crate::server::providers_admin::validate_token_url(token_url, policy)
                         .map_err(|e| format!("invalid provider connections document: {e}"))?;
                 }
                 if row.chat_path.as_deref().is_some_and(|path| {
@@ -3857,6 +4596,38 @@ impl Backup {
             }
         };
         let _known_sessions = KnownSessionIdsGuard::install_with(seeded);
+        // Known-value backstop, seeded from this snapshot's own
+        // present secret documents: a plain-shaped key copied
+        // bare into another document masks exact. A secret
+        // document this backup never carried cannot seed (unlike
+        // the session memo, whose absence refuses above, missing
+        // credential documents are routine in filtered
+        // snapshots); the shape/assignment passes still run.
+        // A present-but-unparseable secret document refuses:
+        // its values are unknown and it cannot redact safely.
+        let mut known_values = Vec::new();
+        for entry in &self.files {
+            let tracked = TRACKED.iter().find(|t| t.name == entry.name);
+            if let Some(tracked) = tracked.filter(|t| t.secret && !t.text) {
+                if matches!(self.document_state(&entry.name), DocumentState::Present)
+                {
+                    known_values.extend(
+                        collect_known_credential_values(
+                            tracked.name,
+                            entry.json.as_deref().unwrap_or_default(),
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "refusing redacted copy: cannot seed known \
+                                 credential values: {e}"
+                            )
+                        })?,
+                    );
+                }
+            }
+        }
+        let _known_credentials =
+            KnownCredentialValuesGuard::install(known_values);
         let mut files = Vec::with_capacity(self.files.len());
         for entry in &self.files {
             let tracked = TRACKED
@@ -3886,7 +4657,9 @@ impl Backup {
                         redact_credential_shaped(&mut value);
                         finish_redaction(&value)?
                     } else {
-                        text.to_string()
+                        // Non-secret text document: known
+                        // credential values still mask exact.
+                        mask_known_credential_values(text)
                     };
                     BackupFile {
                         name: entry.name.clone(),
@@ -3977,23 +4750,41 @@ pub fn parse_upload(bytes: &[u8]) -> Result<Backup, String> {
     }
     let raw: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("not a valid backup document: {e}"))?;
-    let mut backup: Backup = Backup::deserialize(&raw)
-        .map_err(|e| format!("not a valid backup document: {e}"))?;
     // Envelope blindness (GAP6 G8): unknown top-level / per-file
     // fields from a newer build were dropped by serde with no
     // trace. Warn in inspect/dry-run omissions; do not refuse —
     // the documents themselves are still validated semantically.
+    // Collected before the move into `Backup` so a history-carrying
+    // upload is never cloned whole just to read its keys.
     const ENVELOPE_KEYS: &[&str] = &[
         "format_version", "mode", "created_at_ms", "app_version", "files",
         "history_db", "complete",
     ];
     const FILE_KEYS: &[&str] = &["name", "json", "present"];
+    // Bounded while collecting, not after: a 96 MiB upload of tiny
+    // unknown keys would otherwise format millions of warning
+    // strings just to truncate them away, and one huge key would
+    // be embedded whole in the inspect response.
+    fn short_field(field: &str) -> String {
+        if field.chars().count() > 64 {
+            format!("{}...", field.chars().take(64).collect::<String>())
+        } else {
+            field.to_string()
+        }
+    }
+    let mut envelope_warnings: Vec<String> = Vec::new();
+    let mut extra_warnings = 0usize;
     if let Some(object) = raw.as_object() {
         for key in object.keys() {
             if !ENVELOPE_KEYS.contains(&key.as_str()) {
-                backup.envelope_warnings.push(format!(
-                    "unknown backup envelope field '{key}' ignored (newer build?); it will not be restored"
-                ));
+                if envelope_warnings.len() < 32 {
+                    envelope_warnings.push(format!(
+                        "unknown backup envelope field '{}' ignored (newer build?); it will not be restored",
+                        short_field(key)
+                    ));
+                } else {
+                    extra_warnings += 1;
+                }
             }
         }
         if let Some(files) = object.get("files").and_then(|f| f.as_array()) {
@@ -4001,16 +4792,31 @@ pub fn parse_upload(bytes: &[u8]) -> Result<Backup, String> {
                 if let Some(file) = file.as_object() {
                     for key in file.keys() {
                         if !FILE_KEYS.contains(&key.as_str()) {
-                            backup.envelope_warnings.push(format!(
-                                "unknown field '{key}' on backup document '{}' ignored",
-                                file.get("name").and_then(|n| n.as_str()).unwrap_or("?")
-                            ));
+                            if envelope_warnings.len() < 32 {
+                                envelope_warnings.push(format!(
+                                    "unknown field '{}' on backup document '{}' ignored",
+                                    short_field(key),
+                                    short_field(
+                                        file.get("name").and_then(|n| n.as_str()).unwrap_or("?")
+                                    )
+                                ));
+                            } else {
+                                extra_warnings += 1;
+                            }
                         }
                     }
                 }
             }
         }
     }
+    if extra_warnings > 0 {
+        envelope_warnings.push(format!(
+            "... and {extra_warnings} more unknown envelope field(s) ignored"
+        ));
+    }
+    let mut backup: Backup = serde_json::from_value(raw)
+        .map_err(|e| format!("not a valid backup document: {e}"))?;
+    backup.envelope_warnings = envelope_warnings;
     reject_unknown_entries(&backup)?;
     Ok(backup)
 }
@@ -4195,10 +5001,24 @@ mod backup_tests {
             .unwrap();
         assert!(target.path().join("other-name.json").exists());
         assert!(!target.path().join("opencode-free-sessions.json").exists());
-        // Collision with a tracked document is refused.
-        assert!(
-            export_with_session_file(source.path(), false, Some("settings.json")).is_err()
-        );
+        // Collision with a tracked document is refused, in any
+        // spelling that resolves to it or outside the data dir.
+        for bad in [
+            "settings.json",
+            "SETTINGS.JSON",
+            "settings.json.",
+            "../warm.json",
+            ".omniroute.lock",
+            "omniroute.pid",
+            "settings.json::$DATA",
+            "CON.json",
+            "nul",
+        ] {
+            assert!(
+                export_with_session_file(source.path(), false, Some(bad)).is_err(),
+                "{bad} must be refused"
+            );
+        }
     }
 
     #[test]
@@ -4217,6 +5037,22 @@ mod backup_tests {
         assert!(omissions.contains("lrc-dumps/"), "{omissions}");
         assert!(omissions.contains("history-jsonl-backup/"), "{omissions}");
         assert!(omissions.contains("created_at_ms is 0"), "{omissions}");
+        // Warning collection is bounded while collecting: many
+        // unknown keys (one of them huge) yield at most 32 named
+        // warnings plus a summary, each of bounded length.
+        let mut many = serde_json::json!({
+            "format_version": 2, "mode": "full", "created_at_ms": 1,
+            "app_version": "99.0.0", "files": [], "complete": false
+        });
+        let object = many.as_object_mut().unwrap();
+        object.insert("x".repeat(10_000), serde_json::json!(true));
+        for i in 0..100 {
+            object.insert(format!("unknown_{i}"), serde_json::json!(true));
+        }
+        let capped = parse_upload(many.to_string().as_bytes()).unwrap();
+        assert_eq!(capped.envelope_warnings.len(), 33, "{:?}", capped.envelope_warnings);
+        assert!(capped.envelope_warnings.iter().all(|w| w.len() < 256));
+        assert!(capped.envelope_warnings[32].contains("more unknown envelope"));
         // quota-usage {"zzz":1} is valid JSON, wrong shape: refused.
         assert!(validate_backup(&backup, false).is_err());
         // Duplicate combo ids + >1024 steps refused at validation.
@@ -4261,6 +5097,410 @@ mod backup_tests {
         assert_eq!(value["counters"]["openai"], 3);
         assert!(value["counters"].get("password").is_none());
         assert_eq!(value["enabled"], true);
+    }
+
+    #[test]
+    fn restore_placeholder_clearing_mirrors_export_pairs_and_subtrees() {
+        // Regression: export masks credential pairs and every
+        // leaf under a credential-shaped key, but restore only
+        // nulled a placeholder string sitting directly under a
+        // credential-shaped key. Pair values (`name`/`value`
+        // are not credential-shaped by themselves), duplicate
+        // and compound value slots, nested pair values, and
+        // array/object subtrees under credential keys therefore
+        // went live as placeholders. Benign pairs/fields, which
+        // export leaves alone, must stay untouched.
+        let future = serde_json::json!({
+            "sig_pair": {"name": "X-Signature", "value": "ab****"},
+            "token_pair": {"key": "API_TOKEN", "value": "ab****"},
+            "dup_pair": {"name": "api_key", "value": "ab****",
+                         "val": "cd****", "content": "ef****"},
+            "compound_pair": {"header_name": "X-Api-Key",
+                              "header_value": "ab****"},
+            "nested_pair": {"name": "api_key", "value": {
+                "inner": "ab****", "list": ["cd****", "keep"],
+                "label": "keep"}},
+            "array_pair": {"name": "api_key", "value": ["ab****", "keep"]},
+            "api_token": ["ab****", "keep", 123, true],
+            "auth": {"scheme": "bearer", "inner": "ab****",
+                     "nested": {"deep": "cd****"}, "count": 3},
+            "benign_pair": {"name": "model", "value": "gpt-x"},
+            "benign_placeholder_pair": {"name": "model", "value": "ab****"},
+            "benign_compound": {"header_name": "X-Model",
+                                "header_value": "ab****"},
+            "label": "ab****",
+            "note": "keep",
+            "show_full_api_keys": true
+        });
+        for (name, mut doc) in [
+            ("settings.json", serde_json::json!({})),
+            (
+                "selection-affinity.json",
+                serde_json::json!({"pins": {}, "stats": {"selections": 9}}),
+            ),
+        ] {
+            doc["future"] = future.clone();
+            let (repaired, warnings) = sanitize_placeholders(name, &doc.to_string()).unwrap();
+            assert!(!warnings.is_empty(), "{name}: {repaired}");
+            let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+            let future = &value["future"];
+            for slot in [
+                &future["sig_pair"]["value"],
+                &future["token_pair"]["value"],
+                &future["dup_pair"]["value"],
+                &future["dup_pair"]["val"],
+                &future["dup_pair"]["content"],
+                &future["compound_pair"]["header_value"],
+                &future["nested_pair"]["value"]["inner"],
+                &future["nested_pair"]["value"]["list"][0],
+                &future["array_pair"]["value"][0],
+                &future["api_token"][0],
+                &future["auth"]["inner"],
+                &future["auth"]["nested"]["deep"],
+            ] {
+                assert!(slot.is_null(), "{name} placeholder not cleared: {repaired}");
+            }
+            assert_eq!(future["sig_pair"]["name"], "X-Signature", "{name}");
+            assert_eq!(future["token_pair"]["key"], "API_TOKEN", "{name}");
+            assert_eq!(
+                future["compound_pair"]["header_name"], "X-Api-Key",
+                "{name}"
+            );
+            assert_eq!(future["nested_pair"]["value"]["list"][1], "keep", "{name}");
+            assert_eq!(future["nested_pair"]["value"]["label"], "keep", "{name}");
+            assert_eq!(future["array_pair"]["value"][1], "keep", "{name}");
+            assert_eq!(future["api_token"][1], "keep", "{name}");
+            assert_eq!(future["api_token"][2], 123, "{name}");
+            assert_eq!(future["api_token"][3], true, "{name}");
+            assert_eq!(future["auth"]["scheme"], "bearer", "{name}");
+            assert_eq!(future["auth"]["count"], 3, "{name}");
+            assert_eq!(future["benign_pair"]["value"], "gpt-x", "{name}");
+            assert_eq!(
+                future["benign_placeholder_pair"]["value"], "ab****",
+                "{name} benign pair touched: {repaired}"
+            );
+            assert_eq!(
+                future["benign_compound"]["header_value"], "ab****",
+                "{name}"
+            );
+            assert_eq!(future["label"], "ab****", "{name}");
+            assert_eq!(future["note"], "keep", "{name}");
+            assert_eq!(future["show_full_api_keys"], true, "{name}");
+            if name == "selection-affinity.json" {
+                assert_eq!(value["stats"]["selections"], 9, "{repaired}");
+            }
+        }
+
+        // Secret-redaction clears in its own arm, before the
+        // null repair: known typed placeholders repair to
+        // defaults/drop, unknown pair/subtree placeholders
+        // null, and the owner validator accepts the result.
+        let legacy = r#"{
+            "enabled": true, "mode": "vault", "storage": "ram",
+            "categories": {"provider_keys": true, "generic": true,
+                           "passwords": "pa****", "pii": false},
+            "counters": {"openai": 3, "password": "pa****"},
+            "overrides": {"key_1": {"enabled": false, "mode": "vault",
+                                    "name": "api_key", "value": "ab****"}},
+            "future_pair": {"name": "X-Signature", "value": "ab****"},
+            "api_token": ["ab****", "keep"]
+        }"#;
+        let (repaired, warnings) = sanitize_placeholders("secret-redaction.json", legacy).unwrap();
+        assert!(!warnings.is_empty());
+        validate_document("secret-redaction.json", &repaired).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(value["categories"]["passwords"], true, "{repaired}");
+        assert_eq!(value["counters"]["openai"], 3, "{repaired}");
+        assert!(value["counters"].get("password").is_none(), "{repaired}");
+        assert_eq!(value["overrides"]["key_1"]["mode"], "vault", "{repaired}");
+        assert!(value["overrides"]["key_1"]["value"].is_null(), "{repaired}");
+        assert!(value["future_pair"]["value"].is_null(), "{repaired}");
+        assert!(value["api_token"][0].is_null(), "{repaired}");
+        assert_eq!(value["api_token"][1], "keep", "{repaired}");
+        assert_eq!(value["mode"], "vault", "{repaired}");
+    }
+
+    #[test]
+    fn redacted_selection_affinity_round_trips_and_legacy_masks_repair() {
+        // Regression: the generic credential walk masked the
+        // `_tokens` counters (and pin account_key) as numeric /
+        // string credentials, restore nulled the placeholders,
+        // and the u64 validator refused every redacted backup
+        // carrying this document, even with allow_redacted.
+        let affinity = r#"{
+            "pins": {"openai\u001fgpt-x\u001fhashcanary": {
+                "provider": "openai", "model": "gpt-x",
+                "account_key": "acct-canary-123", "group": "org-canary",
+                "est_prefix_tokens": 123456, "created_ms": 1,
+                "last_seen_ms": 2, "hits": 3}},
+            "stats": {"selections": 9, "affinity_hits": 4,
+                "affinity_group_hits": 1, "new_conversations": 2,
+                "affinity_broken": 1, "spreads": 1,
+                "cold_ingest_tokens": 987654,
+                "est_cache_saved_tokens": 555555,
+                "reason_counts": {"affinity-hit": 4}}
+        }"#;
+        let source = data_dir_with(&[("selection-affinity.json", affinity)]);
+        let redacted = export(source.path(), true).unwrap();
+        let doc = redacted
+            .file("selection-affinity.json")
+            .unwrap()
+            .json
+            .clone()
+            .unwrap();
+        for canary in ["hashcanary", "acct-canary-123", "org-canary"] {
+            assert!(!doc.contains(canary), "{canary} leaked: {doc}");
+        }
+        let value: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        assert_eq!(value["stats"]["cold_ingest_tokens"], 987654);
+        assert_eq!(value["stats"]["est_cache_saved_tokens"], 555555);
+        validate_backup(&redacted, true).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &redacted, true).unwrap();
+        let installed =
+            std::fs::read_to_string(target.path().join("selection-affinity.json")).unwrap();
+        validate_document("selection-affinity.json", &installed).unwrap();
+        let installed: serde_json::Value = serde_json::from_str(&installed).unwrap();
+        assert_eq!(installed["stats"]["cold_ingest_tokens"], 987654);
+        assert!(
+            installed["pins"].as_object().unwrap().is_empty(),
+            "placeholder-keyed pins are dropped, not installed: {installed}"
+        );
+
+        // Legacy redacted shape (counters/account masked by the
+        // generic walk) repairs to inert defaults and validates.
+        let legacy = r#"{
+            "pins": {"openai\u001fgpt-x\u001fhash": {
+                "provider": "openai", "model": "gpt-x",
+                "account_key": "ac****", "group": "org",
+                "est_prefix_tokens": "****", "created_ms": 1,
+                "last_seen_ms": 2, "hits": 3}},
+            "stats": {"selections": 9, "affinity_hits": 4,
+                "affinity_group_hits": 1, "new_conversations": 2,
+                "affinity_broken": 1, "spreads": 1,
+                "cold_ingest_tokens": "****",
+                "est_cache_saved_tokens": null,
+                "reason_counts": {"affinity-hit": 4}}
+        }"#;
+        let (repaired, warnings) =
+            sanitize_placeholders("selection-affinity.json", legacy).unwrap();
+        assert!(!warnings.is_empty());
+        validate_document("selection-affinity.json", &repaired).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(value["stats"]["cold_ingest_tokens"], 0);
+        assert_eq!(value["stats"]["est_cache_saved_tokens"], 0);
+        assert_eq!(value["stats"]["selections"], 9);
+
+        // Misshapen known fields fail closed on redacted export.
+        let bad = data_dir_with(&[(
+            "selection-affinity.json",
+            r#"{"pins":{},"stats":{"cold_ingest_tokens":"many"}}"#,
+        )]);
+        assert!(export(bad.path(), true).is_err());
+    }
+
+    #[test]
+    fn redacted_selection_affinity_masks_misshapen_pin_and_secret_shaped_keys() {
+        // Regression: provider/model were exempt from the generic
+        // walk with no shape check, reason_counts keys stayed
+        // verbatim, and secret-shaped unknown field names were
+        // never renamed, so a misshapen document leaked secrets
+        // through a redacted export.
+        let affinity = r#"{
+            "sk-topcanary123456": {"note": "x"},
+            "pins": {"openai\u001fgpt-x\u001fhashcanary": {
+                "provider": "openai", "model": "sk-modelcanary123456",
+                "account_key": "acct-canary-123", "group": "org-canary",
+                "sk-pincanary123456": 1,
+                "est_prefix_tokens": 10, "created_ms": 1,
+                "last_seen_ms": 2, "hits": 3}},
+            "stats": {"selections": 9, "sk-statscanary123456": 1,
+                "reason_counts": {"affinity-hit": 4,
+                    "sk-reasoncanary123456": 2,
+                    "ses_reasoncanary123456": 1}}
+        }"#;
+        let source = data_dir_with(&[("selection-affinity.json", affinity)]);
+        let redacted = export(source.path(), true).unwrap();
+        let doc = redacted
+            .file("selection-affinity.json")
+            .unwrap()
+            .json
+            .clone()
+            .unwrap();
+        for canary in [
+            "topcanary",
+            "modelcanary",
+            "pincanary",
+            "statscanary",
+            "reasoncanary",
+            "hashcanary",
+            "acct-canary-123",
+            "org-canary",
+        ] {
+            assert!(!doc.contains(canary), "{canary} leaked: {doc}");
+        }
+        let value: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        let pin = value["pins"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(pin["provider"], "openai", "normal provider id unchanged: {doc}");
+        assert_eq!(
+            value["stats"]["reason_counts"]["affinity-hit"], 4,
+            "normal reason name unchanged: {doc}"
+        );
+
+        // A non-string provider (object smuggling a credential)
+        // fails closed instead of riding out verbatim.
+        let bad = data_dir_with(&[(
+            "selection-affinity.json",
+            r#"{"pins":{"k":{"provider":{"api_key":"sk-providercanary123456"},
+                "model":"gpt-x"}},"stats":{}}"#,
+        )]);
+        assert!(export(bad.path(), true).is_err());
+    }
+
+    #[test]
+    fn redacted_selection_affinity_masks_credential_named_unknown_scalars() {
+        // Regression: the unknown-field loops (top level, pin,
+        // stats) walked values without their field names, so a
+        // credential-named numeric or plain string with no known
+        // secret shape leaked verbatim in a redacted export.
+        for (label, secret, canary) in [
+            ("numeric", serde_json::json!(123456789), "123456789"),
+            ("short string", serde_json::json!("abc12"), "abc12"),
+            (
+                "plain long string",
+                serde_json::json!("plainlongcanaryvalue123"),
+                "plainlongcanaryvalue123",
+            ),
+        ] {
+            let affinity = serde_json::json!({
+                "api_key": secret.clone(),
+                "pins": {"pin-key": {
+                    "provider": "openai", "model": "gpt-x",
+                    "api_key": secret.clone(), "hits": 3}},
+                "stats": {"selections": 9, "api_key": secret.clone(),
+                    "reason_counts": {"affinity-hit": 4}}
+            })
+            .to_string();
+            let source = data_dir_with(&[("selection-affinity.json", &affinity)]);
+            let redacted = export(source.path(), true).unwrap();
+            let doc = redacted
+                .file("selection-affinity.json")
+                .unwrap()
+                .json
+                .clone()
+                .unwrap();
+            assert!(!doc.contains(canary), "{label} api_key leaked: {doc}");
+            let value: serde_json::Value = serde_json::from_str(&doc).unwrap();
+            let pin = value["pins"].as_object().unwrap().values().next().unwrap();
+            for (level, slot) in [
+                ("top", &value["api_key"]),
+                ("pin", &pin["api_key"]),
+                ("stats", &value["stats"]["api_key"]),
+            ] {
+                assert_ne!(slot, &secret, "{label} {level} api_key unmasked: {doc}");
+            }
+            assert_eq!(pin["provider"], "openai", "{label}: {doc}");
+            assert_eq!(pin["model"], "gpt-x", "{label}: {doc}");
+            assert_eq!(pin["hits"], 3, "{label}: {doc}");
+            assert_eq!(value["stats"]["selections"], 9, "{label}: {doc}");
+            assert_eq!(
+                value["stats"]["reason_counts"]["affinity-hit"], 4,
+                "{label}: {doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacted_selection_affinity_masks_credential_pairs() {
+        // Regression: the unknown-field loops (top level, pin,
+        // stats) walked each field alone, so a `{name, value}`
+        // credential pair sitting directly on one of those
+        // objects leaked verbatim: neither field is
+        // credential-shaped by itself. The generic walk masks
+        // the pair at object level; the dedicated redactor now
+        // does the same before its unknown-field loops.
+        for (label, secret, canary) in [
+            (
+                "string",
+                serde_json::json!("paircanaryvalue123"),
+                "paircanaryvalue123",
+            ),
+            ("numeric", serde_json::json!(123456789), "123456789"),
+        ] {
+            let affinity = serde_json::json!({
+                "name": "api_key", "value": secret.clone(),
+                "val": secret.clone(),
+                "pins": {"pin-key": {
+                    "provider": "openai", "model": "gpt-x",
+                    "name": "api_key", "value": secret.clone(),
+                    "hits": 3}},
+                "stats": {"selections": 9,
+                    "name": "api_key", "value": secret.clone(),
+                    "reason_counts": {"affinity-hit": 4}}
+            })
+            .to_string();
+            let source = data_dir_with(&[("selection-affinity.json", &affinity)]);
+            let redacted = export(source.path(), true).unwrap();
+            let doc = redacted
+                .file("selection-affinity.json")
+                .unwrap()
+                .json
+                .clone()
+                .unwrap();
+            assert!(!doc.contains(canary), "{label} pair value leaked: {doc}");
+            let value: serde_json::Value = serde_json::from_str(&doc).unwrap();
+            let pin = value["pins"].as_object().unwrap().values().next().unwrap();
+            for (level, slot) in [
+                ("top", &value["value"]),
+                ("top duplicate", &value["val"]),
+                ("pin", &pin["value"]),
+                ("stats", &value["stats"]["value"]),
+            ] {
+                assert_ne!(slot, &secret, "{label} {level} pair value unmasked: {doc}");
+            }
+            assert_eq!(pin["provider"], "openai", "{label}: {doc}");
+            assert_eq!(pin["model"], "gpt-x", "{label}: {doc}");
+            assert_eq!(pin["hits"], 3, "{label}: {doc}");
+            assert_eq!(value["stats"]["selections"], 9, "{label}: {doc}");
+            assert_eq!(
+                value["stats"]["reason_counts"]["affinity-hit"], 4,
+                "{label}: {doc}"
+            );
+        }
+
+        // A pair whose name is not credential-shaped is ordinary
+        // data and stays verbatim at every level.
+        let affinity = serde_json::json!({
+            "name": "model", "value": "gpt-x",
+            "pins": {"pin-key": {
+                "provider": "openai", "model": "gpt-x",
+                "name": "model", "value": "gpt-x", "hits": 3}},
+            "stats": {"selections": 9,
+                "name": "model", "value": "gpt-x",
+                "reason_counts": {"affinity-hit": 4}}
+        })
+        .to_string();
+        let source = data_dir_with(&[("selection-affinity.json", &affinity)]);
+        let redacted = export(source.path(), true).unwrap();
+        let doc = redacted
+            .file("selection-affinity.json")
+            .unwrap()
+            .json
+            .clone()
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        let pin = value["pins"].as_object().unwrap().values().next().unwrap();
+        for (level, slot) in [
+            ("top", &value["value"]),
+            ("pin", &pin["value"]),
+            ("stats", &value["stats"]["value"]),
+        ] {
+            assert_eq!(slot, "gpt-x", "benign {level} pair value changed: {doc}");
+        }
+        assert_eq!(pin["provider"], "openai", "{doc}");
+        assert_eq!(pin["hits"], 3, "{doc}");
+        assert_eq!(value["stats"]["selections"], 9, "{doc}");
+        assert_eq!(value["stats"]["reason_counts"]["affinity-hit"], 4, "{doc}");
     }
 
     #[test]
@@ -5566,6 +6806,43 @@ mod backup_tests {
     }
 
     #[test]
+    fn builtin_named_custom_preset_renames_then_validates_on_restore() {
+        // A backup carrying a custom preset named like a built-in
+        // (API-created before validation rejected them) restores
+        // with the same rename load applies, disclosed in preview
+        // and omissions (Eli B6), settings preserved.
+        let settings = r#"{"ui":{"locale":"en","compression_presets":[{"name":"Safe","settings":{"mode":"lrc"}},{"name":"Mine","settings":{}}]},"future_field":{"x":1}}"#;
+        let source = data_dir_with(&[("settings.json", settings)]);
+        let backup = export(source.path(), false).unwrap();
+        let preview = preview_backup(&backup, false, false).unwrap();
+        assert!(
+            preview.warnings.iter().any(|w| w.contains("renamed to \"Safe (custom)\"")),
+            "rename disclosed in preview: {preview:?}"
+        );
+        assert!(
+            backup.omissions().iter().any(|o| o.contains("renamed to \"Safe (custom)\"")),
+            "rename disclosed in omissions"
+        );
+        let target = tempfile::tempdir().unwrap();
+        let report = restore(target.path(), &backup, false).unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("renamed to \"Safe (custom)\"")),
+            "{report:?}"
+        );
+        let restored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(target.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored["ui"]["compression_presets"][0]["name"], "Safe (custom)");
+        assert_eq!(
+            restored["ui"]["compression_presets"][0]["settings"]["mode"], "lrc",
+            "preset settings preserved"
+        );
+        assert_eq!(restored["ui"]["compression_presets"][1]["name"], "Mine");
+        assert_eq!(restored["future_field"]["x"], 1, "unknown fields survive migration");
+    }
+
+    #[test]
     fn redacted_export_masks_embedded_session_ids() {
         // ses_ embedded in a note, a map key, and a URL path — not
         // just whole-string values (Eli major canaries).
@@ -5600,6 +6877,13 @@ mod backup_tests {
             "settings.json.",
             "backups/warm.json",
             "sub\\settings.json",
+            "settings.json::$DATA",
+            "CON.json",
+            "nul",
+            "sub/CON.json",
+            "warm?.json",
+            ".omniroute.lock",
+            "omniroute.pid",
         ] {
             assert!(
                 export_with_session_file(source.path(), false, Some(name)).is_err(),
@@ -5792,6 +7076,10 @@ mod backup_tests {
             "client_secret", "refresh_token", "authorization",
             "cookie", "credentials", "password", "pin", "otp", "dsn",
             "x-api-key", "encryptionKey", "masterKey",
+            "key_value", "salt_value", "hmac_value", "code_value",
+            "sig_value", "secret_public_key", "token_cache_key",
+            "pin_public_key", "code_public_key", "username_value",
+            "app_salt", "basic_auth", "db_username",
         ];
         let canary = "Canary9f8e7d6c5b4a3210";
         for name in names {
@@ -6057,7 +7345,6 @@ mod backup_tests {
             "Authorization: Basic abcdefgh".to_string(),
             "Token abcdefghijklm".to_string(),
             "ApiKey abcdefghijklm".to_string(),
-            format!("Authorization: Negotiate {canary}"),
             format!("Authorization: Digest username=\"usercanary123\", response=\"{canary}\""),
             format!("Bearer \"{canary}\""),
             "Bearer \"abcdefghij\"".to_string(),
@@ -6131,7 +7418,7 @@ mod backup_tests {
         // mask_embedded_secrets and structured redaction.
         let canary = "Canary9f8e7d6c5b4a3210";
         let mut spellings: Vec<String> = Vec::new();
-        for scheme in ["Bearer", "Token", "ApiKey", "Basic", "Negotiate", "NTLM", "HMAC"] {
+        for scheme in ["Bearer", "Token", "ApiKey", "Basic", "OAuth", "OAuth2"] {
             for value in ["abcdefgh", "abcdefghij", "abcdefghijkl", "abcdefghijklm"] {
                 spellings.push(format!("{scheme} {value}"));
                 spellings.push(format!("{scheme} `{value}`"));
@@ -6324,6 +7611,31 @@ mod backup_tests {
         assert!(
             report.warnings.iter().any(|w| w.contains("still pending")),
             "{report:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_pending_restore_refuses_restore_before_any_write() {
+        let source = data_dir_with(&[("combos.json", "[]")]);
+        let complete = export(source.path(), false).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let pending =
+            target.path().join(crate::history::PENDING_RESTORE_FILE);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&pending)
+            .status()
+            .unwrap()
+            .success());
+        let err = restore(target.path(), &complete, false).unwrap_err();
+        assert!(err.contains("refusing to restore"), "{err}");
+        assert!(
+            !target.path().join("combos.json").exists(),
+            "refusal happens before any document write"
+        );
+        assert!(
+            std::fs::symlink_metadata(&pending).is_ok(),
+            "the FIFO this restore never created is left in place"
         );
     }
 
@@ -6661,6 +7973,174 @@ mod backup_tests {
         let blob = filtered.files.iter().filter_map(|f| f.json.as_deref()).collect::<Vec<_>>().join("\n");
         assert!(!blob.contains("diskcanary12345"), "{blob}");
         assert!(filtered.file("opencode-free-sessions.json").is_none());
+    }
+
+    #[test]
+    fn known_api_key_values_mask_exact_everywhere_in_redacted_backup() {
+        // Pedro simplify call: spelling chase ends, known values
+        // are the backstop. A plain-shaped provider/gateway key
+        // (no known prefix, no assignment, no scheme) copied bare
+        // into a non-credential field of another document must
+        // still mask exact in a redacted export/copy — including
+        // a filtered export that does not select the key document.
+        let provider_key = "plainkeycanary98765";
+        let gateway_key = "gatewaykeycanary12345";
+        let connections = format!(
+            r#"[{{"id":"c1","provider":"acme","api_key":"{provider_key}","enabled":true}}]"#
+        );
+        let api_keys = format!(r#"[{{"id":"key_1","key":"{gateway_key}"}}]"#);
+        let combos = format!(
+            r#"[{{"id":"c1","name":"note {provider_key} and {gateway_key} end","providers":["p/m"]}}]"#
+        );
+        let source = data_dir_with(&[
+            ("provider-connections.json", &connections),
+            ("api-keys.json", &api_keys),
+            ("combos.json", &combos),
+        ]);
+        for documents in [None, Some(vec!["combos.json".to_string()])] {
+            let exported =
+                export_filtered(source.path(), true, documents.as_deref()).unwrap();
+            let blob = exported
+                .files
+                .iter()
+                .filter_map(|f| f.json.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!blob.contains(provider_key), "{blob}");
+            assert!(!blob.contains(gateway_key), "{blob}");
+            assert!(blob.contains("note"), "{blob}");
+        }
+        let backup = backup_with(vec![
+            BackupFile {
+                name: "opencode-free-sessions.json".into(),
+                json: Some(r#"{"memo":{},"warm":{}}"#.into()),
+                present: true,
+            },
+            BackupFile {
+                name: "provider-connections.json".into(),
+                json: Some(connections),
+                present: true,
+            },
+            BackupFile {
+                name: "api-keys.json".into(),
+                json: Some(api_keys),
+                present: true,
+            },
+            BackupFile {
+                name: "combos.json".into(),
+                json: Some(combos.clone()),
+                present: true,
+            },
+        ]);
+        let copy = backup.redacted_copy().unwrap();
+        let blob = copy
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!blob.contains(provider_key), "{blob}");
+        assert!(!blob.contains(gateway_key), "{blob}");
+        assert!(blob.contains("note"), "{blob}");
+        // Seeding fails closed: a corrupt secret document on disk
+        // means its credential values are unknown, so even a
+        // filtered redacted export that does not select it
+        // refuses instead of seeding fewer values.
+        let corrupt = data_dir_with(&[
+            ("provider-connections.json", "[{\"api_key\":"),
+            ("combos.json", &combos),
+        ]);
+        assert!(
+            export_filtered(
+                corrupt.path(),
+                true,
+                Some(&["combos.json".to_string()])
+            )
+            .is_err(),
+            "corrupt secret document must refuse redacted export"
+        );
+    }
+
+    #[test]
+    fn known_value_masking_prefers_longest_overlapping_value() {
+        // Overlapping known values: the longer one masks first
+        // even when a shorter one starts earlier, so the tail of
+        // the longer secret never rides out verbatim.
+        let _guard = KnownCredentialValuesGuard::install(vec![
+            "xxcanaryoverlap".to_string(),
+            "canaryoverlapyyyy".to_string(),
+        ]);
+        assert_eq!(
+            mask_known_credential_values("xxcanaryoverlapyyyy"),
+            "xxca****"
+        );
+    }
+
+    #[test]
+    fn known_value_masking_catches_value_formed_across_mask_boundary() {
+        // Masking the longer value forms the shorter star-bearing
+        // value across the mask boundary; it must mask too, not
+        // ride out because it was absent from the original text.
+        let _guard = KnownCredentialValuesGuard::install(vec![
+            "zzcanarylongvalue".to_string(),
+            "zz****tailcanary".to_string(),
+        ]);
+        assert_eq!(
+            mask_known_credential_values("zzcanarylongvaluetailcanary"),
+            "zz****"
+        );
+    }
+
+    #[test]
+    #[ignore = "timing fixture: run manually with --ignored --nocapture"]
+    fn known_value_masking_timing_fixture() {
+        // Bounded stand-in for the 10k-values x 10MB-text case:
+        // 2,000 known values against 1MB of text. The old
+        // per-value contains/replace loop scans values x bytes;
+        // the automaton scans bytes once.
+        let values: Vec<String> = (0..2_000)
+            .map(|i| format!("canaryvalue{i:05}secret"))
+            .collect();
+        let _guard = KnownCredentialValuesGuard::install(values);
+        let mut text = "filler text with no secrets here. ".repeat(30_000);
+        text.push_str("canaryvalue01999secret");
+        let started = std::time::Instant::now();
+        let masked = mask_known_credential_values(&text);
+        eprintln!(
+            "known-value masking: {} bytes, 2000 values, {:?}",
+            text.len(),
+            started.elapsed()
+        );
+        assert!(!masked.contains("canaryvalue01999secret"));
+    }
+
+    #[test]
+    fn exact_value_masker_flood_fails_closed_whole_string() {
+        // Crafted overlapping values against a repetitive text
+        // would yield unbounded overlapping matches; the masker
+        // fails closed to a whole-string mask instead of
+        // collecting them (or scanning values x bytes).
+        let values: Vec<String> = (6..=300).map(|n| "a".repeat(n)).collect();
+        let masker = ExactValueMasker::new(values);
+        assert_eq!(masker.mask(&"a".repeat(5_000)), "****");
+    }
+
+    #[test]
+    fn exact_value_masker_many_values_large_text() {
+        // Bounded stand-in for 10k values x 10MB: every planted
+        // value masks, surrounding text survives.
+        let values: Vec<String> = (0..5_000)
+            .map(|i| format!("canaryvalue{i:05}secret"))
+            .collect();
+        let masker = ExactValueMasker::new(values);
+        let mut text = "filler text with no secrets here. ".repeat(6_000);
+        text.push_str("canaryvalue00000secret mid canaryvalue04999secret end");
+        let masked = masker.mask(&text);
+        assert!(!masked.contains("canaryvalue00000secret"), "{masked:.200}");
+        assert!(!masked.contains("canaryvalue04999secret"));
+        assert!(masked.contains("filler text"));
+        assert!(masked.contains(" mid "));
+        assert!(masked.ends_with(" end"));
     }
 
     #[test]

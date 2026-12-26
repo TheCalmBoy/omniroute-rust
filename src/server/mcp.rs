@@ -545,16 +545,27 @@ fn list_models(state: &AppState, arguments: &Value) -> Result<Value, ToolError> 
     let mut models: Vec<Value> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut total = 0usize;
-    for provider in state.providers_with_keys() {
-        if crate::opencode_free::is_free_lane_provider(&provider) && provider != keep_lane {
-            continue;
-        }
-        if let Some(want) = &provider_filter {
-            if &provider != want {
-                continue;
-            }
-        }
-        let mut ids = state.models_for_provider(&provider);
+    // One grouped connection scan for every presented provider,
+    // not a whole-store rescan per provider; the lane-alias and
+    // provider filters drop ids before the scan, as the loop
+    // skipped them, and order/lists are unchanged.
+    let presented: Vec<String> = state
+        .providers_with_keys()
+        .into_iter()
+        .filter(|provider| {
+            !(crate::opencode_free::is_free_lane_provider(provider)
+                && provider.as_str() != keep_lane)
+        })
+        .filter(|provider| {
+            provider_filter
+                .as_ref()
+                .map(|want| provider == want)
+                .unwrap_or(true)
+        })
+        .collect();
+    let mut models_by_provider = state.models_for_providers(&presented);
+    for provider in presented {
+        let mut ids = models_by_provider.remove(&provider).unwrap_or_default();
         // A keyless free-lane provider can only serve its live roster;
         // mirror `/v1/models` so the tool never advertises a delisted id.
         if state.api_key_for(&provider).is_none()
@@ -648,7 +659,8 @@ fn usage_summary(state: &AppState, arguments: &Value) -> Result<Value, ToolError
         let tokens = e.prompt_tokens + e.completion_tokens;
         // Attribute to what actually served, not the combo name asked for
         // (same rule as /v1/usage/analytics).
-        let served = e.routed_model.clone().unwrap_or_else(|| e.model.clone());
+        let served =
+            crate::state::model_label(e.routed_model.as_deref().unwrap_or(e.model.as_str()));
         let provider = e.provider.clone().unwrap_or_else(|| "(unrouted)".to_string());
         let m = by_model.entry((provider.clone(), served)).or_default();
         m.0 += 1;
@@ -797,5 +809,63 @@ mod tests {
         .unwrap();
         assert_eq!(response["id"], "ok");
         assert_eq!(sanitize_name("a\r\nb\u{202e}c"), "abc");
+    }
+
+    /// Grouped-scan characterization: `list_models` judges every
+    /// presented provider from one grouped model scan whose lists
+    /// already exclude hidden models, instead of rescanning per
+    /// provider. The provider filter still narrows to one
+    /// provider, and a model hidden there stays out while the
+    /// sibling provider advertising the same id still lists it.
+    #[test]
+    fn grouped_list_models_still_excludes_hidden_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (provider, hidden) in [
+            ("openai", vec!["zz-grouped-hidden".to_string()]),
+            ("groq", Vec::new()),
+        ] {
+            state
+                .provider_connections
+                .upsert(crate::server::providers_admin::ProviderConnection {
+                    id: format!("grouped-{provider}"),
+                    provider: provider.into(),
+                    api_key: Some("k".into()),
+                    model_list: vec![
+                        "zz-grouped-visible".into(),
+                        "zz-grouped-hidden".into(),
+                    ],
+                    hidden_models: hidden,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let ids = |arguments: &Value| -> Vec<String> {
+            list_models(&state, arguments)
+                .ok()
+                .expect("list_models should succeed")["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let all = ids(&json!({"limit": 2000}));
+        assert!(all.iter().any(|id| id == "groq/zz-grouped-hidden"), "{all:?}");
+        assert!(!all.iter().any(|id| id == "openai/zz-grouped-hidden"), "{all:?}");
+        let openai = ids(&json!({"provider": "openai", "limit": 2000}));
+        assert!(
+            openai.iter().any(|id| id == "openai/zz-grouped-visible"),
+            "{openai:?}"
+        );
+        assert!(
+            openai.iter().all(|id| id.starts_with("openai/")),
+            "{openai:?}"
+        );
+        assert!(
+            !openai.iter().any(|id| id == "openai/zz-grouped-hidden"),
+            "{openai:?}"
+        );
     }
 }

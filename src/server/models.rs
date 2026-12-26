@@ -14,24 +14,88 @@ pub fn context_length_for(provider: &str, model: &str) -> i64 {
     crate::registry::model_context_length(provider, model)
 }
 
-fn visible_combo_candidates(state: &AppState, name: &str) -> Vec<crate::router::combo::Candidate> {
-    let connected = state.providers_with_keys();
-    {
-        let _preview = crate::router::combo::PreviewGuard::enter();
-        crate::router::combo::resolve_candidates(state, name)
-    }
+/// Keyed provider ids as a set, snapshotted once per listing call.
+/// `providers_with_keys` scans credentials, registry ids and every
+/// provider connection; resolving it inside `visible_combo_candidates`
+/// paid that whole-store scan (plus a linear membership scan per
+/// candidate) once per combo listed. Callers listing many combos
+/// snapshot once and thread the set through; the verdict per candidate
+/// is the same membership test.
+pub fn connected_provider_ids(state: &AppState) -> std::collections::HashSet<String> {
+    state.providers_with_keys().into_iter().collect()
+}
+
+/// Providers with an enabled connection carrying a usable key or base
+/// URL, snapshotted once per listing call. `/v1/providers` judged this
+/// per provider by cloning the whole connection store
+/// (`all_unmasked`, synced model lists and secrets included) and
+/// scanning it, so listing N providers cloned the store N times.
+/// Same predicate, judged once over a borrowed slice.
+fn usable_connection_providers(
+    connections: &[crate::server::providers_admin::ProviderConnection],
+) -> std::collections::HashSet<String> {
+    connections
+        .iter()
+        .filter(|connection| {
+            connection.enabled
+                && (connection
+                    .api_key
+                    .as_ref()
+                    .is_some_and(|key| crate::config::is_usable_api_key(key))
+                    || connection
+                        .base_url
+                        .as_ref()
+                        .is_some_and(|url| crate::config::is_usable_base_url(url)))
+        })
+        .map(|connection| connection.provider.clone())
+        .collect()
+}
+
+/// The visible subset of an already-resolved chain: connected
+/// provider, not a hidden member, model not hidden. Pure over the
+/// snapshot so a caller that already resolved the chain (combo
+/// studio) derives listing fields from that one expansion instead of
+/// resolving the combo a second time for them.
+fn visible_candidates(
+    candidates: &[crate::router::combo::Candidate],
+    connected: &std::collections::HashSet<String>,
+    model_hidden: impl Fn(&crate::router::combo::Candidate) -> bool,
+) -> Vec<crate::router::combo::Candidate> {
+    candidates
         .iter()
         .filter(|candidate| {
-            connected.iter().any(|provider| provider == &candidate.provider)
+            connected.contains(&candidate.provider)
                 && !candidate.hidden
-                && !state.model_is_hidden(&candidate.provider, &candidate.model)
+                && !model_hidden(candidate)
         })
         .cloned()
         .collect()
 }
 
+fn visible_combo_candidates_in(
+    state: &AppState,
+    name: &str,
+    connected: &std::collections::HashSet<String>,
+) -> Vec<crate::router::combo::Candidate> {
+    let resolved = {
+        let _preview = crate::router::combo::PreviewGuard::enter();
+        crate::router::combo::resolve_candidates(state, name)
+    };
+    visible_candidates(&resolved, connected, |candidate| {
+        state.model_is_hidden(&candidate.provider, &candidate.model)
+    })
+}
+
+fn combo_capabilities_in(
+    state: &AppState,
+    name: &str,
+    connected: &std::collections::HashSet<String>,
+) -> Vec<crate::registry::ModelCapabilities> {
+    candidates_capabilities(state, &visible_combo_candidates_in(state, name, connected))
+}
+
 fn combo_capabilities(state: &AppState, name: &str) -> Vec<crate::registry::ModelCapabilities> {
-    candidates_capabilities(state, &visible_combo_candidates(state, name))
+    combo_capabilities_in(state, name, &connected_provider_ids(state))
 }
 
 /// Capabilities for a candidate list with one connection-store scan
@@ -65,7 +129,17 @@ fn candidates_capabilities(
 /// contextWindow), and each `auto/*` resolve is a full catalog scan —
 /// 72 full scans per /v1/models at imported scale.
 pub fn combo_summary(state: &AppState, name: &str) -> (bool, bool, Option<i64>) {
-    let caps = combo_capabilities(state, name);
+    combo_summary_in(state, name, &connected_provider_ids(state))
+}
+
+/// [`combo_summary`] against a keyed-provider snapshot the caller
+/// took once for a whole listing (see [`connected_provider_ids`]).
+pub fn combo_summary_in(
+    state: &AppState,
+    name: &str,
+    connected: &std::collections::HashSet<String>,
+) -> (bool, bool, Option<i64>) {
+    let caps = combo_capabilities_in(state, name, connected);
     (
         caps.iter().any(|c| c.supports_vision),
         caps.iter().any(|c| c.supports_pdf),
@@ -80,6 +154,26 @@ pub fn combo_summary(state: &AppState, name: &str) -> (bool, bool, Option<i64>) 
 /// candidates against the actual request size before trying the chain.
 pub fn combo_context_length(state: &AppState, name: &str) -> Option<i64> {
     combo_capabilities(state, name)
+        .iter()
+        .filter(|c| c.context_known)
+        .map(|c| c.context_window)
+        .max()
+}
+
+/// [`combo_context_length`] derived from a chain the caller already
+/// resolved, judged against its keyed-provider snapshot: the same
+/// visible subset and the same max, without a second expansion of
+/// the combo (fresh budget, store clone and keyed-provider scan)
+/// just to read one number off it.
+pub fn combo_context_length_for(
+    state: &AppState,
+    candidates: &[crate::router::combo::Candidate],
+    connected: &std::collections::HashSet<String>,
+) -> Option<i64> {
+    let visible = visible_candidates(candidates, connected, |candidate| {
+        state.model_is_hidden(&candidate.provider, &candidate.model)
+    });
+    candidates_capabilities(state, &visible)
         .iter()
         .filter(|c| c.context_known)
         .map(|c| c.context_window)
@@ -1021,13 +1115,13 @@ fn build_models_body(
     // no connection at all), so presenting every id it returns listed each free
     // model twice under two ids the client cannot tell apart. Show one alias:
     // the id that actually has a connection, else the canonical one.
-    let connected_ids: Vec<String> = state
-        .provider_connections
-        .all_unmasked()
-        .into_iter()
-        .filter(|c| c.enabled)
-        .map(|c| c.provider)
-        .collect();
+    let connected_ids: Vec<String> = state.provider_connections.with_connections(|connections| {
+        connections
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.provider.clone())
+            .collect()
+    });
     let lane_alias: Option<&str> = if crate::opencode_free::is_free_lane_provider(
         &connected_ids
             .iter()
@@ -1042,18 +1136,27 @@ fn build_models_body(
     } else {
         None
     };
-    for id in state.providers_with_keys() {
+    // One grouped connection scan for every presented provider:
+    // `models_for_provider` per provider rescanned the whole store
+    // per provider. Provider order and each model list (hidden
+    // models already excluded) are unchanged; a mid-call connection
+    // change is seen whole or not at all. The non-presented lane
+    // alias is dropped before the scan, as the loop skipped it.
+    let keep = lane_alias.unwrap_or(crate::opencode_free::CANONICAL_LANE_PROVIDER);
+    let presented: Vec<String> = state
+        .providers_with_keys()
+        .into_iter()
+        .filter(|id| !crate::opencode_free::is_free_lane_provider(id) || id.as_str() == keep)
+        .collect();
+    let mut models_by_provider = state.models_for_providers(&presented);
+    for id in presented {
         // opencode / opencode-zen are two names for one upstream, presented as
         // the canonical id. A restricted key's allow list may use either
         // spelling, so the free-lane filter must admit the union of both
         // spellings — otherwise an entry written against the alias hides
         // models the key is allowed to call (and vice versa).
         let free_lane_alias = crate::opencode_free::is_free_lane_provider(&id);
-        let keep = lane_alias.unwrap_or(crate::opencode_free::CANONICAL_LANE_PROVIDER);
-        if free_lane_alias && id != keep {
-            continue;
-        }
-        let mut models = state.models_for_provider(&id);
+        let mut models = models_by_provider.remove(&id).unwrap_or_default();
         // A keyless OpenCode Zen provider exists only because of the anonymous
         // free lane, so expose exactly what the lane can actually serve —
         // the live directory ∩ the free verdict — rather than the static seed
@@ -1112,6 +1215,10 @@ fn build_models_body(
     // Combos are first-class model ids for OpenAI-compatible clients. Include
     // persisted dashboard combos, TOML combos and the built-in auto/* catalog
     // so clients can discover and select routing policies from `/v1/models`.
+    // One keyed-provider snapshot for the whole combo loop: each combo
+    // still resolves under its own fresh expansion budget, but the
+    // whole-store keyed scan is not repaid per combo listed.
+    let connected = connected_provider_ids(state);
     for name in state
         .combos
         .list()
@@ -1127,7 +1234,7 @@ fn build_models_body(
             }
             // Resolve once: candidates, capabilities and context all derive
             // from this single scan (auto/* resolves scan the whole catalog).
-            let candidates = visible_combo_candidates(state, &name);
+            let candidates = visible_combo_candidates_in(state, &name, &connected);
             if candidates.is_empty() {
                 continue;
             }
@@ -1265,13 +1372,14 @@ pub async fn catalog_choices(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let connected: std::collections::HashSet<String> = state
-        .provider_connections
-        .all_unmasked()
-        .into_iter()
-        .filter(|c| c.enabled)
-        .map(|c| c.provider)
-        .collect();
+    let connected: std::collections::HashSet<String> =
+        state.provider_connections.with_connections(|connections| {
+            connections
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.provider.clone())
+                .collect()
+        });
     let lane_keep = crate::opencode_free::CANONICAL_LANE_PROVIDER;
     let connected_lane = connected
         .iter()
@@ -1287,11 +1395,17 @@ pub async fn catalog_choices(
     };
     let mut providers: Vec<Value> = Vec::new();
     let mut choices: Vec<String> = Vec::new();
-    for id in state.providers_with_keys() {
-        if !presented(&id) {
-            continue;
-        }
-        let mut models = state.models_for_provider(&id);
+    // One grouped connection scan for every presented provider,
+    // not a whole-store rescan per provider; order and lists
+    // (hidden models already excluded) are unchanged.
+    let presented_ids: Vec<String> = state
+        .providers_with_keys()
+        .into_iter()
+        .filter(|id| presented(id))
+        .collect();
+    let mut models_by_provider = state.models_for_providers(&presented_ids);
+    for id in presented_ids {
+        let mut models = models_by_provider.remove(&id).unwrap_or_default();
         if state.api_key_for(&id).is_none() && crate::opencode_free::is_free_lane_provider(&id) {
             let roster: std::collections::HashSet<String> =
                 crate::opencode_free::models().into_iter().collect();
@@ -1314,6 +1428,14 @@ pub async fn catalog_choices(
     // Only combos that can actually resolve right now: a stored allow entry for
     // an unreachable combo would be a promise the gateway cannot keep.
     let mut combos: Vec<Value> = Vec::new();
+    // One keyed-provider snapshot for the whole combo loop (the
+    // per-combo form rescanned credentials/registry/connections for
+    // every combo listed), and a seen set instead of rescanning the
+    // rows built so far. A name is marked only once listed, matching
+    // the old row scan: an invisible duplicate is re-judged, a listed
+    // one is skipped, order unchanged.
+    let keyed = connected_provider_ids(&state);
+    let mut listed: std::collections::HashSet<String> = std::collections::HashSet::new();
     for name in state
         .combos
         .list()
@@ -1323,12 +1445,13 @@ pub async fn catalog_choices(
         .chain(state.config.combos.iter().map(|c| c.name.clone()))
         .chain(crate::router::combo::AUTO_COMBO_NAMES.iter().map(|s| s.to_string()))
     {
-        if combos.iter().any(|c| c["name"] == Value::String(name.clone())) {
+        if listed.contains(&name) {
             continue;
         }
-        if visible_combo_candidates(&state, &name).is_empty() {
+        if visible_combo_candidates_in(&state, &name, &keyed).is_empty() {
             continue;
         }
+        listed.insert(name.clone());
         combos.push(json!({ "name": name }));
     }
     (
@@ -1353,22 +1476,20 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         .into_iter()
         .map(|runtime| (runtime.id.clone(), runtime))
         .collect();
+    let usable_connections = state
+        .provider_connections
+        .with_connections(usable_connection_providers);
+    // One combo-definition index for the whole listing; asking
+    // per provider rescanned every combo definition per row.
+    let combo_usage = crate::server::dashboard::combo_usage_index(&state);
     for id in state.providers_with_keys() {
         let Some(entry) = state.registry.get(&id) else { continue };
         let keyless = crate::opencode_free::is_free_lane_provider(&id)
             && state.free_lane_enabled();
+        let has_key = state.api_key_for(&id).is_some();
         let connected = keyless
-            || state.api_key_for(&id).is_some()
-            || state
-                .provider_connections
-                .all_unmasked()
-                .iter()
-                .any(|connection| {
-                    connection.enabled
-                        && connection.provider == id
-                        && (connection.api_key.as_ref().is_some_and(|key| crate::config::is_usable_api_key(key))
-                            || connection.base_url.as_ref().is_some_and(|url| crate::config::is_usable_base_url(url)))
-                })
+            || has_key
+            || usable_connections.contains(&id)
             || state
                 .config
                 .tuning
@@ -1383,7 +1504,7 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
             "baseUrl": base,
             "authType": format!("{:?}", entry.auth_type).to_lowercase(),
             "isLocal": entry.is_local,
-            "hasKey": state.api_key_for(&id).is_some(),
+            "hasKey": has_key,
             "keyless": keyless,
             "builtIn": crate::opencode_free::is_free_lane_provider(&id),
             "label": if crate::opencode_free::is_free_lane_provider(&id) {
@@ -1399,7 +1520,7 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
             "cooldownReason": runtime.as_ref().and_then(|r| r.cooldown_reason.clone()),
             "coolingAccounts": runtime.as_ref().map(|r| r.cooling_accounts).unwrap_or(0),
             "accountCount": runtime.as_ref().map(|r| r.account_count).unwrap_or(0),
-            "comboUsage": crate::server::dashboard::combo_usage_json(&state, &id, None),
+            "comboUsage": combo_usage(&state, &id, None),
         }));
     }
     (axum::http::StatusCode::OK, axum::Json(json!({ "providers": data }))).into_response()
@@ -1983,12 +2104,31 @@ fn account_quota_windows(reading: Option<&crate::opencode_quota::Usage>, now_ms:
 
 /// Build the grouped view shared by both endpoints.
 fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
+    // One connection-store snapshot for the whole listing: the
+    // probed-credential pass, the learned per-connection pass and
+    // the connected-provider set each cloned the whole store
+    // (`all_unmasked`, synced model lists and secrets included),
+    // so one account-quotas call paid three full clones and could
+    // judge its three passes against three different rosters.
+    // The keyed-provider list is snapshotted alongside it for the
+    // same reason; readings, overrides and learned windows stay
+    // live reads, as before.
+    let connections = state.provider_connections.all_unmasked();
+    let keyed_providers = state.providers_with_keys();
+    account_quota_groups_from(state, &connections, &keyed_providers)
+}
+
+fn account_quota_groups_from(
+    state: &Arc<AppState>,
+    connections: &[crate::server::providers_admin::ProviderConnection],
+    keyed_providers: &[String],
+) -> Vec<Value> {
     let readings = crate::opencode_quota::snapshot_all();
     let overrides = state.quota_overrides.list();
 
     // credential fingerprint → the connection names registered with it
     let mut by_credential: Vec<(String, String, Vec<Value>)> = Vec::new();
-    for conn in state.provider_connections.all_unmasked() {
+    for conn in connections {
         if !conn.enabled {
             continue;
         }
@@ -2099,7 +2239,7 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
     // 2+3+7 across three accounts).
     {
         let mut rows: Vec<Value> = Vec::new();
-        for conn in state.provider_connections.all_unmasked() {
+        for conn in connections {
             if !conn.enabled || probed_providers.contains(&conn.provider) {
                 continue;
             }
@@ -2125,21 +2265,19 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
                 "currency": Value::Null,
             }));
         }
-        let connected_providers: std::collections::HashSet<String> = state
-            .provider_connections
-            .all_unmasked()
+        let connected_providers: std::collections::HashSet<String> = connections
             .iter()
             .map(|conn| conn.provider.clone())
             .collect();
-        for provider in state.providers_with_keys() {
-            if connected_providers.contains(&provider)
-                || probed_providers.contains(&provider)
+        for provider in keyed_providers {
+            if connected_providers.contains(provider)
+                || probed_providers.contains(provider)
             {
                 continue;
             }
             let windows = state
                 .ratelimit
-                .observed_windows_for_account(&provider, &provider, now_ms() as u64);
+                .observed_windows_for_account(provider, provider, now_ms() as u64);
             let learned = windows.iter().any(|w| w["learned"] == true);
             let observed = windows.iter().any(|w| w["limitLower"].is_number());
             rows.push(json!({
@@ -2196,6 +2334,9 @@ pub async fn combos(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    // One keyed-provider snapshot for every row (see
+    // `connected_provider_ids`); each combo still resolves fresh.
+    let connected = connected_provider_ids(&state);
     let row = |name: &str,
                strategy: Option<String>,
                providers: Vec<String>,
@@ -2203,7 +2344,7 @@ pub async fn combos(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
                targets: serde_json::Value,
                enabled: bool,
                source: &str| {
-        let caps = combo_capabilities(&state, name);
+        let caps = combo_capabilities_in(&state, name, &connected);
         let combo_vision = caps.iter().any(|cap| cap.supports_vision);
         let combo_pdf = caps.iter().any(|cap| cap.supports_pdf);
         json!({
@@ -2939,6 +3080,238 @@ mod tests {
         assert!(paginate_models_body(body.as_bytes(), "limit=0").is_err());
         assert!(paginate_models_body(body.as_bytes(), "after=nope").is_err());
         assert!(paginate_models_body(body.as_bytes(), "").unwrap().is_none());
+    }
+
+    /// Grouped-scan characterization: `/v1/models` (and
+    /// `catalog_choices`, same pattern) now judge every presented
+    /// provider from one grouped model scan whose lists already
+    /// exclude hidden models, instead of rescanning per provider.
+    /// A model hidden on one provider stays out of its rows while
+    /// the sibling provider advertising the same id still lists
+    /// it, and provider order is unchanged.
+    #[test]
+    fn grouped_models_body_still_excludes_hidden_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        );
+        for (provider, hidden) in [
+            ("openai", vec!["zz-grouped-hidden".to_string()]),
+            ("groq", Vec::new()),
+        ] {
+            state
+                .provider_connections
+                .upsert(crate::server::providers_admin::ProviderConnection {
+                    id: format!("grouped-{provider}"),
+                    provider: provider.into(),
+                    api_key: Some("k".into()),
+                    model_list: vec![
+                        "zz-grouped-visible".into(),
+                        "zz-grouped-hidden".into(),
+                    ],
+                    hidden_models: hidden,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let (body, _index) = super::build_models_body(&state, &None, 0);
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("\"id\":\"groq/zz-grouped-hidden\""), "{body}");
+        assert!(body.contains("\"id\":\"groq/zz-grouped-visible\""), "{body}");
+        assert!(body.contains("\"id\":\"openai/zz-grouped-visible\""), "{body}");
+        assert!(!body.contains("\"id\":\"openai/zz-grouped-hidden\""), "{body}");
+        // Sorted provider order: groq rows precede openai rows.
+        assert!(
+            body.find("\"id\":\"groq/zz-grouped-visible\"").unwrap()
+                < body.find("\"id\":\"openai/zz-grouped-visible\"").unwrap(),
+            "{body}"
+        );
+    }
+
+    /// `/v1/providers` snapshots usable-connection providers once
+    /// instead of cloning+scanning the whole store per provider;
+    /// the snapshot predicate must keep the old verdicts exactly:
+    /// enabled with a usable key OR usable base URL counts, disabled
+    /// and placeholder-only connections do not.
+    #[test]
+    fn usable_connection_providers_snapshot_keeps_verdicts() {
+        let conn = |value: Value| -> crate::server::providers_admin::ProviderConnection {
+            serde_json::from_value(value).unwrap()
+        };
+        let connections = vec![
+            conn(json!({"provider": "keyed", "apiKey": "sk-real-123"})),
+            conn(json!({"provider": "based", "baseUrl": "https://api.acme.test/v1"})),
+            conn(json!({"provider": "off", "enabled": false, "apiKey": "sk-real-123"})),
+            conn(json!({"provider": "placeholder", "apiKey": "your-key-here"})),
+            conn(json!({"provider": "example", "baseUrl": "https://api.example.com/v1"})),
+            conn(json!({"provider": "bare"})),
+            // One usable sibling rescues a provider whose other
+            // connection is a placeholder (old `any` semantics).
+            conn(json!({"provider": "mixed", "apiKey": "changeme"})),
+            conn(json!({"provider": "mixed", "baseUrl": "http://localhost:11434/v1"})),
+        ];
+        let usable = super::usable_connection_providers(&connections);
+        assert_eq!(
+            usable,
+            ["keyed", "based", "mixed"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<std::collections::HashSet<_>>()
+        );
+    }
+
+    /// Account quotas judge all three passes (probed credentials,
+    /// learned per-connection rows, keyed-but-unconnected
+    /// providers) against one connection snapshot instead of
+    /// cloning the whole store per pass; the snapshot must keep
+    /// the old verdicts exactly and stay isolated from later
+    /// store writes, while the live wrapper sees them.
+    #[test]
+    fn account_quota_groups_snapshot_keeps_verdicts_and_isolates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let conn = |value: Value| -> crate::server::providers_admin::ProviderConnection {
+            serde_json::from_value(value).unwrap()
+        };
+        let connections = vec![
+            conn(json!({"id": "c1", "provider": "openrouter", "name": "one",
+                        "apiKey": "sk-shared-quota-snapshot"})),
+            conn(json!({"id": "c2", "provider": "openrouter", "name": "two",
+                        "apiKey": "sk-shared-quota-snapshot"})),
+            conn(json!({"id": "c3", "provider": "deepseek", "name": "three",
+                        "apiKey": "sk-other-quota-snapshot"})),
+            conn(json!({"id": "c4", "provider": "acme-learned", "name": "four",
+                        "apiKey": "sk-acme-quota-snapshot"})),
+            conn(json!({"id": "c5", "provider": "acme-learned", "name": "five",
+                        "apiKey": "sk-acme-quota-snapshot"})),
+            conn(json!({"id": "c6", "provider": "acme-off", "name": "six",
+                        "apiKey": "sk-off-quota-snapshot", "enabled": false})),
+        ];
+        // Sorted, as `providers_with_keys` returns it; `env-only`
+        // is keyed without a connection (learned provider row),
+        // `acme-off` is connected but disabled (no row anywhere).
+        let keyed: Vec<String> = ["acme-learned", "acme-off", "deepseek", "env-only", "openrouter"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let groups = super::account_quota_groups_from(&state, &connections, &keyed);
+        assert_eq!(
+            groups,
+            super::account_quota_groups_from(&state, &connections, &keyed),
+            "repeat judging of one snapshot is stable"
+        );
+        let group = |probe: &str| {
+            groups
+                .iter()
+                .find(|g| g["probe"] == probe)
+                .unwrap_or_else(|| panic!("{probe} group in {groups:?}"))
+        };
+        // One shared key under one provider: one credential row
+        // naming both accounts, never two quota rows.
+        let openrouter = group("openrouter")["accounts"].as_array().unwrap();
+        assert_eq!(openrouter.len(), 1);
+        let accounts = openrouter[0]["accounts"].as_array().unwrap();
+        assert_eq!(
+            accounts
+                .iter()
+                .map(|a| a["connectionId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["c1", "c2"]
+        );
+        assert_eq!(openrouter[0]["providers"], json!(["openrouter"]));
+        assert_eq!(openrouter[0]["source"], "unknown");
+        let deepseek = group("deepseek")["accounts"].as_array().unwrap();
+        assert_eq!(deepseek.len(), 1);
+        assert_eq!(deepseek[0]["accounts"][0]["connectionId"], "c3");
+        // Learned rows stay per connection (c4/c5 not merged),
+        // then the keyed-but-unconnected provider row.
+        let learned = group("learned")["accounts"].as_array().unwrap();
+        assert_eq!(
+            learned
+                .iter()
+                .map(|r| r["provider"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["acme-learned", "acme-learned", "env-only"]
+        );
+        assert_eq!(learned[0]["connectionId"], "c4");
+        assert_eq!(learned[1]["connectionId"], "c5");
+        assert!(learned[2]["connectionId"].is_null());
+        assert!(
+            !serde_json::to_string(&groups)
+                .unwrap()
+                .contains("acme-off"),
+            "disabled connection surfaces nowhere: {groups:?}"
+        );
+        // A store write after the snapshot does not leak into
+        // judging that snapshot; the live wrapper does see it.
+        state
+            .provider_connections
+            .upsert(conn(json!({"id": "c7", "provider": "late-provider",
+                                "name": "seven", "apiKey": "sk-late-quota-snapshot"})))
+            .unwrap();
+        let judged = super::account_quota_groups_from(&state, &connections, &keyed);
+        assert!(
+            !serde_json::to_string(&judged)
+                .unwrap()
+                .contains("late-provider"),
+            "snapshot isolation: {judged:?}"
+        );
+        let live = super::account_quota_groups(&state);
+        assert!(
+            serde_json::to_string(&live)
+                .unwrap()
+                .contains("late-provider"),
+            "live wrapper reads the current store: {live:?}"
+        );
+    }
+
+    /// The snapshot filter behind the listing loops must keep the
+    /// exact verdicts the per-combo scan had: connected provider,
+    /// not a hidden member, model not hidden — order preserved.
+    /// Combo studio derives `contextLength` from its already
+    /// resolved chain through this filter instead of resolving the
+    /// combo a second time, so a drift here would silently change
+    /// which candidates count toward the advertised context.
+    #[test]
+    fn visible_candidates_snapshot_filter_keeps_verdicts() {
+        fn candidate(provider: &str, model: &str, hidden: bool) -> crate::router::combo::Candidate {
+            crate::router::combo::Candidate {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                combo: None,
+                position: 0,
+                weight: 1.0,
+                order_locked: false,
+                label: None,
+                hidden,
+                quota_only: false,
+                decision_reason: None,
+                pinned_connection_id: None,
+                allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
+                promoted_over_blocked: false,
+            }
+        }
+        let chain = vec![
+            candidate("alpha", "m1", false),
+            candidate("beta", "m2", false),
+            candidate("alpha", "secret", true),
+            candidate("alpha", "hidden-model", false),
+            candidate("alpha", "m5", false),
+        ];
+        let connected: std::collections::HashSet<String> =
+            ["alpha".to_string()].into_iter().collect();
+        let visible = super::visible_candidates(&chain, &connected, |c| c.model == "hidden-model");
+        let ids: Vec<String> = visible
+            .iter()
+            .map(|c| format!("{}/{}", c.provider, c.model))
+            .collect();
+        assert_eq!(ids, vec!["alpha/m1".to_string(), "alpha/m5".to_string()]);
     }
 
     /// Oracle for the pre-G5 row path: `json!` Value, drop top-level

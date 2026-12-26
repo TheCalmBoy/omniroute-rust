@@ -381,10 +381,36 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
+/// Fields `provider_options` must never override: the normalized query,
+/// the result-count budget caps, and credential-shaped fields. The escape
+/// hatch is for provider extras, not for silently un-capping a search or
+/// swapping the query/auth the gateway accounted for.
+fn is_protected_option(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "query"
+            | "q"
+            | "input"
+            | "max_results"
+            | "maxresults"
+            | "numresults"
+            | "num"
+            | "count"
+            | "limit"
+            | "api_key"
+            | "apikey"
+            | "x-api-key"
+            | "authorization"
+            | "x-subscription-token"
+    )
+}
+
 fn merge_options(body: &mut Value, options: &Map<String, Value>) {
     if let Some(object) = body.as_object_mut() {
         for (key, value) in options {
-            object.insert(key.clone(), value.clone());
+            if !is_protected_option(key) {
+                object.insert(key.clone(), value.clone());
+            }
         }
     }
 }
@@ -414,6 +440,9 @@ fn query_string(params: &[(String, String)]) -> String {
 
 fn scalar_options(params: &mut Vec<(String, String)>, options: &Map<String, Value>) {
     for (name, value) in options {
+        if is_protected_option(name) {
+            continue;
+        }
         if let Some(value) = value.as_str() {
             params.push((name.clone(), value.to_string()));
         } else if let Some(value) = value.as_u64() {
@@ -1207,6 +1236,69 @@ mod tests {
 
         // Wrong shape is a failed attempt, not an empty success.
         assert!(normalize_response(SearchKind::Tavily, &r, &json!({"nope": []})).is_none());
+    }
+
+    #[test]
+    fn provider_options_cannot_override_query_count_or_auth() {
+        let r = SearchRequest::parse(&json!({
+            "query": "real query", "max_results": 5,
+            "provider_options": {"query": "swapped", "q": "swapped",
+                "max_results": 10000, "numResults": 10000, "num": 10000,
+                "count": 10000, "limit": 10000, "api_key": "attacker",
+                "authorization": "attacker", "extra": "kept"}
+        }))
+        .unwrap();
+        for kind in [
+            SearchKind::Tavily,
+            SearchKind::Exa,
+            SearchKind::Serper,
+            SearchKind::Firecrawl,
+            SearchKind::Jina,
+        ] {
+            let up = build_request(kind, kind.default_base(), Some("k"), &r);
+            let body: Value = serde_json::from_slice(&up.body.unwrap()).unwrap();
+            assert!(body.get("api_key").is_none(), "{kind:?}: {body}");
+            assert!(body.get("authorization").is_none(), "{kind:?}: {body}");
+            assert_eq!(body["extra"], "kept", "{kind:?}");
+            let count = body
+                .get("max_results")
+                .or_else(|| body.get("numResults"))
+                .or_else(|| body.get("num"))
+                .or_else(|| body.get("limit"))
+                .unwrap();
+            assert_eq!(count, 5, "{kind:?} count cap must survive provider_options");
+            let query = body.get("query").or_else(|| body.get("q")).unwrap();
+            assert_eq!(query, "real query", "{kind:?}");
+        }
+        let up = build_request(
+            SearchKind::Brave,
+            SearchKind::Brave.default_base(),
+            Some("k"),
+            &r,
+        );
+        assert!(up.url.contains("q=real%20query"), "{}", up.url);
+        assert!(up.url.contains("count=5"), "{}", up.url);
+        assert!(
+            !up.url.contains("10000") && !up.url.contains("swapped"),
+            "{}",
+            up.url
+        );
+        assert!(!up.url.contains("attacker"), "{}", up.url);
+        assert!(up.url.contains("extra=kept"), "{}", up.url);
+        let up = build_request(
+            SearchKind::TinyFish,
+            SearchKind::TinyFish.default_base(),
+            Some("k"),
+            &r,
+        );
+        assert!(up.url.contains("query=real%20query"), "{}", up.url);
+        assert!(
+            !up.url.contains("10000") && !up.url.contains("swapped"),
+            "{}",
+            up.url
+        );
+        assert!(!up.url.contains("attacker"), "{}", up.url);
+        assert!(up.url.contains("extra=kept"), "{}", up.url);
     }
 
     #[test]

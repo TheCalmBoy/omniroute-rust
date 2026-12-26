@@ -55,16 +55,12 @@
 .lg-qchip:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2px; }
 .lg-qmore { background: none; border: 0; color: var(--color-text-muted); font: inherit; font-size: var(--fs-2); cursor: pointer; padding: 2px 4px; text-decoration: underline; text-underline-offset: 3px; }
 .lg-qmore:hover { color: var(--color-primary); }
-.lg-toolbar { flex-wrap: wrap; overflow: visible; row-gap: var(--sp-2); }
-.lg-toolbar .ui-search { flex: 1 1 220px; max-width: 420px; }
 .lg-live-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--color-text-muted); display: inline-block; }
 .lg-live[aria-pressed="true"] { color: var(--color-primary); border-color: color-mix(in srgb, var(--color-primary) 40%, transparent); }
 .lg-live[aria-pressed="true"] .lg-live-dot { background: var(--color-primary); box-shadow: 0 0 0 3px var(--ci-color-accent-surface-subtle); }
 .lg-counters { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .lg-counters .ok { color: var(--ui-ok); }
 .lg-counters .err { color: var(--ui-err); font-weight: 600; }
-.lg-export-fmt { height: 30px; }
-.lg-fmt { display: inline-flex; align-items: center; gap: 6px; }
 .lg-filter-wrap .ui-popover { left: auto; right: 0; }
 .lg-filter-wrap { position: relative; }
 .lg-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }
@@ -98,7 +94,6 @@
 .lg-tbl .prov, .lg-tbl .lg-combo, .lg-tbl .lg-key, .lg-tbl .lg-acct, .lg-tbl .lg-endpoint { color: var(--color-text-muted); max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
 .lg-tbl .lg-key { color: var(--color-text-main); }
 .lg-tbl .cache-hit { color: var(--ui-ok); }
-.lg-status { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
 .lg-tbl tbody tr { height: 32px; }
 .lg-tbl td { padding-top: 3px; padding-bottom: 3px; }
 .lg-pill { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 7px; border-radius:999px; font-size:11px; font-weight:650; border:1px solid var(--color-border); background:var(--color-bg-alt); color:var(--color-text-muted); max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; vertical-align:middle; }
@@ -155,10 +150,8 @@
   .lg-tbl td, .lg-tbl th { padding-left: 6px; padding-right: 6px; }
   .lg-table-wrap { max-height: 58vh; }
   .lg-facet-grid { grid-template-columns: 1fr; }
-  .lg-toolbar .ui-search { max-width: none; flex-basis: 100%; }
   /* anchor the filter popover to the toolbar, not the button: right-aligned
      to a left-side button it hung off the left edge of the viewport */
-  .lg-toolbar { position: relative; }
   .lg-filter-wrap { position: static; }
   .lg-filter-wrap .ui-popover { left: 0; right: 0; width: auto; }
 }
@@ -226,8 +219,6 @@
 .ua-legend i.tok { background: var(--color-text-muted); }
 .ua-legend i.err { background: var(--ui-err); }
 .ua-tbl-wrap { max-height: 340px; overflow: auto; }
-.ua-bar { position: relative; height: 4px; border-radius: 999px; background: var(--color-bg-alt); min-width: 56px; }
-.ua-bar i { position: absolute; inset: 0 auto 0 0; border-radius: 999px; background: var(--color-primary); }
 .ua-foot { display: flex; gap: var(--sp-3); flex-wrap: wrap; }
 .ua-body { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
 .ua-body > * { min-width: 0; }
@@ -417,6 +408,27 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
   const requesterOf = (r) => r.requester || '(no key)';
   const accountOf = (r) => r.account || '(none)';
   const endpointOf = (r) => r.endpoint || '(unknown)';
+  /* Legacy rows carry raw resource ids in endpoint/model labels;
+     facet grouping uses the templated label (mirrors the server's
+     route_label/model_label) so ids do not mint one group each. */
+  const routeLabel = (s) => {
+    const v = String(s || '');
+    const prefix = v.startsWith('/v1/') ? '/v1/' : '';
+    const parts = v.slice(prefix.length).split('/');
+    const [res, id, suffix] = parts;
+    if (!['batches', 'files', 'videos', 'uploads'].includes(res) || !id) return v;
+    /* Only videos/generations is a literal route; a files/batches/
+       uploads id that happens to read "generations" still templates. */
+    if (res === 'videos' && id === 'generations') return v;
+    const keep = parts.length === 3 &&
+      ['content', 'cancel', 'parts', 'complete'].includes(suffix) ? '/' + suffix : '';
+    return prefix + res + '/{id}' + keep;
+  };
+  const modelLabel = (s) => {
+    const v = String(s || '');
+    const i = v.indexOf('/');
+    return i < 0 ? v : v.slice(0, i + 1) + routeLabel(v.slice(i + 1));
+  };
   const maskIp = (ip) => {
     const s = String(ip || '');
     if (!s) return '—';
@@ -731,9 +743,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             const k = group === 'status' ? Math.floor(N(r.status) / 100) + 'xx'
               : group === 'provider' ? providerOf(r)
               : group === 'combo' ? comboOf(r)
-              : group === 'model' ? modelOf(r)
+              : group === 'model' ? modelLabel(modelOf(r))
               : group === 'account' ? accountOf(r)
-              : group === 'requester' ? requesterOf(r) : endpointOf(r);
+              : group === 'requester' ? requesterOf(r) : routeLabel(endpointOf(r));
             map.set(k, (map.get(k) || 0) + 1);
           }
           entries = [...map.entries()].sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
@@ -1098,7 +1110,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               onClick=${() => { resetPage(); setFilters((f) => ({ ...f, provider: [providerOf(r)] })); setSel(null); }}>
               Filter to provider</${Button}>
             <${Button} variant="ghost" icon="filter_alt"
-              onClick=${() => { resetPage(); setFilters((f) => ({ ...f, model: [modelOf(r)] })); setSel(null); }}>
+              onClick=${() => { resetPage(); setFilters((f) => ({ ...f, model: [modelLabel(modelOf(r))] })); setSel(null); }}>
               Filter to model</${Button}>
             <${Button} variant="ghost" icon="key"
               onClick=${() => { resetPage(); setFilters((f) => ({ ...f, requester: [requesterOf(r)] })); setSel(null); }}>
@@ -1627,7 +1639,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
        the chart DOM for a marker nobody can aim at. The line + readout
        (crosshair) still cover every day. */
     const dots = pts.length > 400 ? [] : on.map((s) => pts.map((p, i) =>
-      `<circle class="dot" data-s="${s.key}" data-i="${i}" cx="${x(i).toFixed(1)}" cy="${yOf(s, p[s.key]).toFixed(1)}" r="3" fill="${s.sw === 'req' ? 'var(--color-primary)' : s.sw === 'tok' ? 'var(--color-text-muted)' : 'var(--ui-err)'}" visibility="hidden"></circle>`).join('')).join('');
+      `<circle class="dot" data-i="${i}" cx="${x(i).toFixed(1)}" cy="${yOf(s, p[s.key]).toFixed(1)}" r="3" fill="${s.sw === 'req' ? 'var(--color-primary)' : s.sw === 'tok' ? 'var(--color-text-muted)' : 'var(--ui-err)'}" visibility="hidden"></circle>`).join('')).join('');
 
     const xLabs = (() => {
       if (!pts.length) return '';

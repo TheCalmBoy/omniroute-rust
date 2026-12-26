@@ -484,6 +484,74 @@ impl Default for QuotaLimits {
     }
 }
 
+/// Report unknown fields inside one stored [`LimitSet`] object
+/// (including its `windows` modes and `fixed` anchors), labelled
+/// under `prefix`, for the persist guard in [`QuotaLimits::save`].
+/// Known includes every alias spelling, so an aliased set still
+/// persists and normalises.
+fn report_unknown_limit_set_fields(
+    object: &serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+    report: &mut dyn FnMut(String),
+) {
+    const KNOWN: &[&str] = &[
+        "rps",
+        "tps",
+        "rpm",
+        "tpm",
+        "rph",
+        "tph",
+        "rpd",
+        "tpd",
+        "rpw",
+        "tpw",
+        "rpMonth",
+        "tpMonth",
+        "rp_month",
+        "tp_month",
+        "windows",
+        "unit",
+        "unitsPer1kTokens",
+        "units_per_1k_tokens",
+    ];
+    crate::report_unknown_keys(object, prefix, KNOWN, &mut *report);
+    if let Some(windows) = object.get("windows").and_then(|v| v.as_object()) {
+        let windows_prefix = format!("{prefix}.windows");
+        crate::report_unknown_keys(
+            windows,
+            &windows_prefix,
+            &[
+                "rps", "tps", "rpm", "tpm", "rph", "tph", "rpd", "tpd", "rpw", "tpw", "rpMonth",
+                "tpMonth",
+            ],
+            &mut *report,
+        );
+        for (field, mode) in windows {
+            if let Some(variants) = mode.as_object() {
+                for (variant, body) in variants {
+                    if variant == "fixed" {
+                        if let Some(body) = body.as_object() {
+                            crate::report_unknown_keys(
+                                body,
+                                &format!("{windows_prefix}.{field}.fixed"),
+                                &[
+                                    "anchorMinute",
+                                    "anchorWeekday",
+                                    "anchor_minute",
+                                    "anchor_weekday",
+                                ],
+                                &mut *report,
+                            );
+                        }
+                    } else {
+                        report(format!("{windows_prefix}.{field}.{variant}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl QuotaLimits {
     pub fn path_in(data_dir: &Path) -> PathBuf {
         data_dir.join(FILE_NAME)
@@ -495,7 +563,7 @@ impl QuotaLimits {
     /// the operator's limits document with no trace of what was lost.
     pub fn load(data_dir: &Path) -> Self {
         let path = Self::path_in(data_dir);
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = crate::read_regular_file_to_string(&path) else {
             return Self::default();
         };
         // Per-entry/field salvage: one bad field must not erase every
@@ -655,6 +723,64 @@ impl QuotaLimits {
     /// target, so a crash never leaves a half-written document behind.
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
         let path = Self::path_in(data_dir);
+        // Unknown/future fields on disk (top level, inside a
+        // provider/account limit set or its windows, or inside a
+        // pool/member) would be dropped by this typed rewrite;
+        // refuse instead, like the sibling stores (GAP6 G2).
+        // Load salvage already quarantines a copy of a document
+        // with invalid fields but leaves the original in place,
+        // so this guard is what stops the next save erasing the
+        // unknown fields. Callers persist before applying live
+        // (quota admin, onboarding with rollback), so a refusal
+        // leaves the file byte-identical and memory unpublished.
+        let unknown = crate::unknown_object_fields(&path, |document, report| {
+            crate::report_unknown_keys(
+                document,
+                "",
+                &["providerDefaults", "accounts", "pools", "queueWaitMs"],
+                &mut *report,
+            );
+            for section in ["providerDefaults", "accounts"] {
+                if let Some(entries) = document.get(section).and_then(|v| v.as_object()) {
+                    for entry in entries.values() {
+                        if let Some(entry) = entry.as_object() {
+                            report_unknown_limit_set_fields(entry, section, &mut *report);
+                        }
+                    }
+                }
+            }
+            if let Some(pools) = document.get("pools").and_then(|v| v.as_array()) {
+                for pool in pools {
+                    let Some(pool) = pool.as_object() else { continue };
+                    crate::report_unknown_keys(
+                        pool,
+                        "pools",
+                        &["id", "name", "members", "limits", "enabled"],
+                        &mut *report,
+                    );
+                    if let Some(members) = pool.get("members").and_then(|v| v.as_array()) {
+                        for member in members {
+                            if let Some(member) = member.as_object() {
+                                crate::report_unknown_keys(
+                                    member,
+                                    "pools.members",
+                                    &["provider", "connectionId", "connection_id"],
+                                    &mut *report,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(limits) = pool.get("limits").and_then(|v| v.as_object()) {
+                        report_unknown_limit_set_fields(limits, "pools.limits", &mut *report);
+                    }
+                }
+            }
+        });
+        if !unknown.is_empty() {
+            return Err(std::io::Error::other(
+                crate::unknown_fields_persist_error(FILE_NAME, &unknown),
+            ));
+        }
         std::fs::create_dir_all(data_dir)?;
         let mut payload = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         payload.push('\n');
@@ -1081,7 +1207,7 @@ impl QuotaTracker {
             tracing::warn!(path = %path.display(), "quota usage file oversized; ignoring");
             return;
         }
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(text) = crate::read_regular_file_to_string(path) else {
             return;
         };
         let persisted: PersistedUsage = match serde_json::from_str(&text) {
@@ -3569,6 +3695,48 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains("corrupt")));
+    }
+
+    #[test]
+    fn limits_persist_preserves_unknown_fields_instead_of_dropping_them() {
+        // Unknown/future fields at every nesting level: a save
+        // must refuse and leave the file byte-identical, like the
+        // sibling stores. Alias spellings are known, so they are
+        // not named as unknown.
+        let dir = tempfile::tempdir().unwrap();
+        let path = QuotaLimits::path_in(dir.path());
+        let stored = r#"{"providerDefaults":{},"accounts":{"conn-1":{"rpm":10,"rp_month":100,"future_limit":1,"windows":{"rpm":{"fixed":{"anchor_minute":540,"future_anchor":1}},"future_window":"rolling"}}},"pools":[{"id":"shared","name":"","members":[{"provider":"p","connection_id":"conn-1","future_member":1}],"limits":{"tpm":1000,"future_pool_limit":1},"enabled":true,"future_pool":1}],"queueWaitMs":5000,"future_top_field":1}"#;
+        std::fs::write(&path, stored).unwrap();
+        let mut limits = QuotaLimits::load(dir.path());
+        limits.queue_wait_ms = 6_000;
+        let err = limits.save(dir.path()).unwrap_err().to_string();
+        for label in [
+            "future_top_field",
+            "accounts.future_limit",
+            "accounts.windows.future_window",
+            "accounts.windows.rpm.fixed.future_anchor",
+            "pools.future_pool",
+            "pools.members.future_member",
+            "pools.limits.future_pool_limit",
+        ] {
+            assert!(err.contains(label), "{label} missing from {err}");
+        }
+        for alias in ["rp_month", "anchor_minute", "connection_id"] {
+            assert!(!err.contains(alias), "alias named unknown: {err}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        // An alias-only document is known throughout: it persists
+        // and normalises to the canonical spellings.
+        std::fs::write(
+            &path,
+            r#"{"providerDefaults":{},"accounts":{"conn-1":{"rp_month":100,"units_per_1k_tokens":1.5,"windows":{"rpw":{"fixed":{"anchor_minute":540,"anchor_weekday":1}}}}},"pools":[{"id":"shared","members":[{"connection_id":"conn-1"}],"limits":{"tp_month":1000},"enabled":true}],"queueWaitMs":5000}"#,
+        )
+        .unwrap();
+        let limits = QuotaLimits::load(dir.path());
+        limits.save(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"rpMonth\""), "{saved}");
+        assert!(saved.contains("\"connectionId\""), "{saved}");
     }
 
     #[test]

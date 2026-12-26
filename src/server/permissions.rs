@@ -3309,6 +3309,14 @@ mod block339_tests {
             &admin_headers,
             mk("i-pub", "http://127.0.0.1:9/v1", false)
         ));
+        // Literal internal base without allowInternal: no spawn for
+        // the operator either (the create/edit/import path must not
+        // convert into a background dial).
+        assert!(!crate::server::admin::spawn_connection_sync(
+            &state,
+            &op_headers,
+            mk("i-op", "http://127.0.0.1:9/v1", false)
+        ));
     }
 
     #[tokio::test]

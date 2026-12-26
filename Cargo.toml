@@ -7,6 +7,12 @@ rust-version = "1.88"
 description = "OmniRoute AI gateway rewritten in Rust: OpenAI-compatible endpoint, multi-provider routing, quota-aware fallback, SSE streaming"
 license = "MIT"
 
+[features]
+# Embeds the secret-detector int8 weights (3,792,784 B). Off by
+# default: the detector is unwired and out of the -31 package;
+# tests always embed them so the pinned pair stays validated.
+secret-detector = []
+
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "fs", "io-util"] }
@@ -37,6 +43,9 @@ base64 = "0.22"
 ring = "0.17"
 once_cell = "1"
 fancy-regex = "0.15"
+# Single-pass exact known-value masking in redacted backups;
+# already in the tree via regex-automata, so no new crate.
+aho-corasick = "1"
 # Dashboard asset precompression; already in the tree via reqwest gzip.
 flate2 = "1"
 brotli = "9"

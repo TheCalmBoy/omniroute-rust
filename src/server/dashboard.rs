@@ -21,6 +21,24 @@ pub fn combo_usage_json(
     provider: &str,
     connection_id: Option<&str>,
 ) -> serde_json::Value {
+    combo_usage_index(state)(state, provider, connection_id)
+}
+
+/// Combo-usage index for a batch of provider/account queries:
+/// the managed store is cloned and every combo name's root/nested
+/// definitions are derived once, when the index is built, instead
+/// of once per provider a listing renders (`/v1/providers`, the
+/// provider catalog and provider quotas each asked per row, so
+/// listing N providers rescanned every combo definition N times).
+/// The returned closure judges one provider/account per call
+/// against that snapshot; traversal, pin/subset semantics,
+/// verdicts and combo order are exactly `combo_usage_json`'s.
+/// Per-query state stays per query: each call gets its own visit
+/// budget and auto-roster memo, so one provider's walk can never
+/// spend or memoise another provider's verdict.
+pub fn combo_usage_index(
+    state: &AppState,
+) -> impl Fn(&AppState, &str, Option<&str>) -> serde_json::Value {
     // Dispatch semantics, exactly: the innermost pin wins, the
     // innermost subset wins independently, and a candidate carrying
     // both must satisfy pin AND subset. The leaf provider is the
@@ -32,9 +50,11 @@ pub fn combo_usage_json(
     // same provider/model does not widen a restricted key — the
     // deny-whole gate judges configured provider/model members
     // regardless of pin/subset, so the member was already in scope.
-    let provider = state.resolve_provider_token(provider);
     // One definition step: (target, pin, subset).
     type ComboStep = (String, Option<String>, Vec<String>);
+    // Per name: (root definitions, nested definitions).
+    type ComboDefinitions =
+        std::collections::HashMap<String, (Vec<Vec<ComboStep>>, Vec<Vec<ComboStep>>)>;
     // Definitions of one combo name, in dispatch precedence.
     // Root: resolution tries every enabled managed mirror, then
     // every config mirror, serving the first that fields a
@@ -44,7 +64,11 @@ pub fn combo_usage_json(
     // enabled/config stands in its place (delete warning trail).
     // Nested: combo_reference takes the first enabled managed,
     // else the first config — later mirrors never dispatch nested.
-    fn definitions_of(state: &AppState, name: &str, root: bool) -> Vec<Vec<ComboStep>> {
+    fn definitions_of(
+        managed: &[&crate::server::combos_admin::ManagedCombo],
+        config: &[&crate::config::ComboConfig],
+        root: bool,
+    ) -> Vec<Vec<ComboStep>> {
         let managed_steps = |combo: &crate::server::combos_admin::ManagedCombo| {
             // Dispatch expands `providers`; `targets` are step
             // metadata matched positionally by spec (stale or
@@ -105,23 +129,11 @@ pub fn combo_usage_json(
                 .map(|spec| (spec.clone(), None, Vec::new()))
                 .collect::<Vec<_>>()
         };
-        let managed: Vec<_> = state
-            .combos
-            .list()
-            .into_iter()
-            .filter(|c| c.name == name)
-            .collect();
-        let config: Vec<_> = state
-            .config
-            .combos
-            .iter()
-            .filter(|c| c.name == name)
-            .collect();
         if root {
             let mut definitions: Vec<_> = managed
                 .iter()
                 .filter(|c| c.enabled)
-                .map(managed_steps)
+                .map(|c| managed_steps(c))
                 .filter(|steps| !steps.is_empty())
                 .collect();
             definitions.extend(
@@ -138,7 +150,7 @@ pub fn combo_usage_json(
                 definitions.extend(
                     managed
                         .iter()
-                        .map(managed_steps)
+                        .map(|c| managed_steps(c))
                         .filter(|steps| !steps.is_empty()),
                 );
             }
@@ -152,7 +164,7 @@ pub fn combo_usage_json(
             // delete-warning rule as the root case above.
             managed
                 .iter()
-                .map(managed_steps)
+                .map(|c| managed_steps(c))
                 .filter(|steps| !steps.is_empty())
                 .collect()
         } else {
@@ -204,9 +216,18 @@ pub fn combo_usage_json(
             None => restriction_can_serve(state, provider, pin, subset),
         }
     }
+    // `true` means "counts as used": a proven hit, or the visit
+    // budget ran out with steps still unexamined. Exhaustion must
+    // never read as unused — this feeds the delete warning, so an
+    // unprovable combo warns (fail-safe) instead of clearing the
+    // account for deletion. Depth/cycle pruning stays exact
+    // (`false`): dispatch prunes those branches too. A proven hit
+    // returns at once so later roots keep their share of the
+    // budget instead of paying for an already-decided verdict.
     #[allow(clippy::too_many_arguments)]
     fn walk(
         state: &AppState,
+        definitions: &ComboDefinitions,
         name: &str,
         inherited_pin: Option<&str>,
         inherited_subset: &[String],
@@ -215,18 +236,36 @@ pub fn combo_usage_json(
         connection_id: Option<&str>,
         depth: usize,
         root: bool,
+        visits: &mut usize,
+        auto_memo: &mut std::collections::HashMap<&'static str, bool>,
     ) -> bool {
         if depth > crate::router::combo::MAX_COMBO_DEPTH || chain.iter().any(|seen| seen == name) {
             return false;
         }
-        let definitions = definitions_of(state, name, root);
-        if definitions.is_empty() {
+        let Some((root_definitions, nested_definitions)) = definitions.get(name) else {
+            return false;
+        };
+        let selected = if root {
+            root_definitions
+        } else {
+            nested_definitions
+        };
+        if selected.is_empty() {
             return false;
         }
         chain.push(name.to_string());
-        let mut hit = false;
-        for steps in &definitions {
+        for steps in selected {
             for (target, step_pin, step_subset) in steps {
+                // Charge every step before any skip path, as in
+                // dispatch/search expansion: depth/cycle alone do
+                // not bound a diamond of repeated nested steps
+                // (8 repeats over 8 nestings is ~19M step visits
+                // whose leaves may all miss this provider).
+                if *visits == 0 {
+                    chain.pop();
+                    return true;
+                }
+                *visits -= 1;
                 // Innermost wins, independently per kind: this step's
                 // pin/subset override the enclosing step's only when set,
                 // exactly as expansion fills unset fields outward-in.
@@ -251,9 +290,19 @@ pub fn combo_usage_json(
                             // for this provider (dispatch expansion),
                             // never "counts for nobody". Any account
                             // of a roster provider may serve it.
-                            if crate::router::combo::auto_usage_contains(state, canonical, provider)
-                            {
-                                hit = true;
+                            // Roster membership depends only on
+                            // (canonical, provider) and provider is
+                            // fixed per call; memoise so a diamond
+                            // of auto steps cannot re-scan the
+                            // roster per charged visit.
+                            let member = *auto_memo.entry(canonical).or_insert_with(|| {
+                                crate::router::combo::auto_usage_contains(
+                                    state, canonical, provider,
+                                )
+                            });
+                            if member {
+                                chain.pop();
+                                return true;
                             }
                         } else {
                             // Restricted auto step: only its pin/subset
@@ -286,19 +335,18 @@ pub fn combo_usage_json(
                                     },
                                 })
                             {
-                                hit = true;
+                                chain.pop();
+                                return true;
                             }
                         }
                         continue;
                     }
                 }
                 let nested = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
-                if !is_provider
-                    && (state.combos.list().iter().any(|c| c.name == nested)
-                        || state.config.combos.iter().any(|c| c.name == nested))
-                {
+                if !is_provider && definitions.contains_key(nested) {
                     if walk(
                         state,
+                        definitions,
                         nested,
                         pin,
                         subset,
@@ -307,8 +355,11 @@ pub fn combo_usage_json(
                         connection_id,
                         depth + 1,
                         false,
+                        visits,
+                        auto_memo,
                     ) {
-                        hit = true;
+                        chain.pop();
+                        return true;
                     }
                     continue;
                 }
@@ -316,39 +367,100 @@ pub fn combo_usage_json(
                     continue;
                 }
                 if account_hit(state, provider, connection_id, pin, subset) {
-                    hit = true;
+                    chain.pop();
+                    return true;
                 }
             }
         }
         chain.pop();
-        hit
+        false
     }
-    let mut names: Vec<String> = state
-        .combos
-        .list()
-        .iter()
-        .map(|combo| combo.name.clone())
-        .chain(state.config.combos.iter().map(|combo| combo.name.clone()))
+    // One snapshot for the whole batch: the managed store is
+    // cloned once and every name's root/nested definitions are
+    // derived from it (store-sized work), instead of
+    // `combos.list()` cloning the store again at every node the
+    // walk visits or for every provider a listing renders.
+    let managed = state.combos.list();
+    let mut managed_by_name: std::collections::HashMap<
+        &str,
+        Vec<&crate::server::combos_admin::ManagedCombo>,
+    > = std::collections::HashMap::new();
+    for combo in &managed {
+        managed_by_name
+            .entry(combo.name.as_str())
+            .or_default()
+            .push(combo);
+    }
+    let mut config_by_name: std::collections::HashMap<&str, Vec<&crate::config::ComboConfig>> =
+        std::collections::HashMap::new();
+    for combo in &state.config.combos {
+        config_by_name
+            .entry(combo.name.as_str())
+            .or_default()
+            .push(combo);
+    }
+    let mut names: Vec<String> = managed_by_name
+        .keys()
+        .chain(config_by_name.keys())
+        .map(|name| name.to_string())
         .collect();
     names.sort();
     names.dedup();
-    let combos: Vec<String> = names
-        .into_iter()
-        .filter(|name| {
-            walk(
-                state,
-                name,
-                None,
-                &[],
-                &mut Vec::new(),
-                &provider,
-                connection_id,
-                0,
-                true,
-            )
-        })
-        .collect();
-    serde_json::json!({ "count": combos.len(), "combos": combos })
+    let definitions: ComboDefinitions =
+        names
+            .iter()
+            .map(|name| {
+                let managed_mirrors = managed_by_name
+                    .get(name.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let config_mirrors = config_by_name
+                    .get(name.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                (
+                    name.clone(),
+                    (
+                        definitions_of(managed_mirrors, config_mirrors, true),
+                        definitions_of(managed_mirrors, config_mirrors, false),
+                    ),
+                )
+            })
+            .collect();
+    move |state, provider, connection_id| {
+        let provider = state.resolve_provider_token(provider);
+        // One visit budget for the whole query, not per root:
+        // every root is walked, so a per-root budget would still
+        // scale with the number of planted diamond roots. Roots
+        // the budget never reaches count as used (see `walk`),
+        // never as unused. The budget and the auto-roster memo
+        // are fresh per query, never shared across the batch:
+        // both encode this provider's verdicts only.
+        let mut visits = crate::router::combo::MAX_EXPANSION_VISITS;
+        let mut auto_memo: std::collections::HashMap<&'static str, bool> =
+            std::collections::HashMap::new();
+        let combos: Vec<String> = names
+            .iter()
+            .filter(|name| {
+                walk(
+                    state,
+                    &definitions,
+                    name,
+                    None,
+                    &[],
+                    &mut Vec::new(),
+                    &provider,
+                    connection_id,
+                    0,
+                    true,
+                    &mut visits,
+                    &mut auto_memo,
+                )
+            })
+            .cloned()
+            .collect();
+        serde_json::json!({ "count": combos.len(), "combos": combos })
+    }
 }
 
 fn success_rate_pct(requests: u64, errors: u64) -> f64 {
@@ -955,13 +1067,16 @@ fn latency_summary(mut latencies: Vec<u64>) -> serde_json::Value {
 /// busiest route first. Rows written before `endpoint` existed group under
 /// `(unknown)` rather than vanishing or inventing a route.
 fn route_latency(entries: &[crate::state::RequestLogEntry]) -> Vec<serde_json::Value> {
-    let mut by_route: std::collections::BTreeMap<&str, Vec<&crate::state::RequestLogEntry>> =
+    let mut by_route: std::collections::BTreeMap<String, Vec<&crate::state::RequestLogEntry>> =
         std::collections::BTreeMap::new();
     for e in entries {
+        // Normalize at read time too: rows logged before write-side
+        // templating carry a raw resource id per route, which would
+        // otherwise mint one stats row per file/batch/video id.
         let route = if e.endpoint.is_empty() {
-            "(unknown)"
+            "(unknown)".to_string()
         } else {
-            e.endpoint.as_str()
+            crate::state::route_label(&e.endpoint)
         };
         by_route.entry(route).or_default().push(e);
     }
@@ -1003,6 +1118,25 @@ fn occupancy_pct(entries: usize, capacity: usize) -> f64 {
     }
 }
 
+/// Model-cooling row counts by kind in one pass:
+/// (`model-cooldown`, `account-model-cooldown`, `model-ban`).
+/// Rows of any other kind count nowhere, as the three separate
+/// `count_kind` filter passes this replaces counted them.
+fn model_cooling_kind_counts(
+    rows: &[crate::router::circuit::ModelCooldownRow],
+) -> (usize, usize, usize) {
+    let (mut cooldowns, mut account_cooldowns, mut bans) = (0, 0, 0);
+    for row in rows {
+        match row.kind {
+            "model-cooldown" => cooldowns += 1,
+            "account-model-cooldown" => account_cooldowns += 1,
+            "model-ban" => bans += 1,
+            _ => {}
+        }
+    }
+    (cooldowns, account_cooldowns, bans)
+}
+
 /// `GET /v1/stats` — gateway runtime stats (uptime, request counters, RSS)
 /// plus honest observability detail: per-route latency percentiles over a
 /// labelled ring sample, live circuit rows (cooling connections, open
@@ -1015,10 +1149,10 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
         return e.into();
     }
     let providers = state.providers_with_keys();
-    let models: usize = providers
-        .iter()
-        .map(|id| state.models_for_provider(id).len())
-        .sum();
+    // One grouped connection scan for every keyed provider's
+    // roster count; judging each provider separately rescanned
+    // every connection per provider.
+    let models: usize = state.model_counts_for_providers(&providers).iter().sum();
     let sample = state.request_log_snapshot(STATS_ROUTE_SAMPLE);
     let ring_capacity = state.request_log_capacity();
     // True ring ends, not the capped latency sample's: when the ring
@@ -1035,15 +1169,16 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
     let tracked = state.circuits.snapshot();
     let cooling = state.circuits.cooldown_snapshot();
     let model_cooling = state.circuits.model_cooldown_snapshot();
-    let count_kind = |kind: &str| model_cooling.iter().filter(|r| r.kind == kind).count();
+    let (model_cooldowns, account_model_cooldowns, model_bans) =
+        model_cooling_kind_counts(&model_cooling);
     let circuits = serde_json::json!({
         "tracked_connections": tracked.len(),
         "in_flight": tracked.iter().map(|(_, n, _)| (*n).max(0)).sum::<i64>(),
         "cooling_connections": cooling.len(),
         "open_breakers": cooling.iter().filter(|r| r.breaker_remaining_ms > 0).count(),
-        "model_cooldowns": count_kind("model-cooldown"),
-        "account_model_cooldowns": count_kind("account-model-cooldown"),
-        "model_bans": count_kind("model-ban"),
+        "model_cooldowns": model_cooldowns,
+        "account_model_cooldowns": account_model_cooldowns,
+        "model_bans": model_bans,
         "cooling": cooling.iter().map(|r| serde_json::json!({
             "provider": r.provider,
             "connection_id": r.connection_id,
@@ -1358,6 +1493,80 @@ pub(crate) fn combo_hit(
     }
 }
 
+/// Legacy (`combo_known == false`) rows grouped by the combos
+/// [`combo_hit`] would credit them to, indexed once per call.
+///
+/// Combo health prefiltered the ring to legacy rows, then still
+/// rescanned every one of them inside every combo's loop
+/// (combos x legacy rows, each step walking that combo's
+/// providers/models). Inverting the match pays one index build
+/// over the combo definitions plus one pass over the legacy rows:
+/// a row hits a combo exactly when its model equals the combo
+/// name, a declared model, or a provider (exact index), or when
+/// a provider is the row model's prefix up to a `/` — every such
+/// prefix is a slash-prefix of the model, including the empty
+/// prefix of a model starting with `/` and slash-bearing
+/// providers (`a/b` for `a/b/c`). A row matching one combo
+/// several ways is credited once, and each combo's rows keep
+/// their original ring order, so the per-model tallies built
+/// from them are unchanged. Rows with `combo_known` set are not
+/// legacy rows and are never grouped here; the cumulative
+/// counters already carry them.
+fn legacy_entries_by_combo<'a>(
+    legacy: &[&'a crate::state::RequestLogEntry],
+    combos: &[(&str, &[String], &[String])],
+) -> Vec<Vec<&'a crate::state::RequestLogEntry>> {
+    let mut exact: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    let mut provider_prefix: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, (name, providers, models)) in combos.iter().enumerate() {
+        exact.entry(name).or_default().push(idx);
+        for model in *models {
+            exact.entry(model.as_str()).or_default().push(idx);
+        }
+        for provider in *providers {
+            exact.entry(provider.as_str()).or_default().push(idx);
+            provider_prefix
+                .entry(provider.as_str())
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut grouped: Vec<Vec<&crate::state::RequestLogEntry>> = vec![Vec::new(); combos.len()];
+    // Stamp per row instead of a contains-scan: many combos can
+    // share one provider, and deduping their hits must stay
+    // linear in the hits actually credited.
+    let mut credited: Vec<u64> = vec![0; combos.len()];
+    for (row, entry) in legacy.iter().enumerate() {
+        if entry.combo_known {
+            continue;
+        }
+        let stamp = row as u64 + 1;
+        let mut credit = |idx: usize, grouped: &mut Vec<Vec<&'a crate::state::RequestLogEntry>>| {
+            if credited[idx] != stamp {
+                credited[idx] = stamp;
+                grouped[idx].push(*entry);
+            }
+        };
+        if let Some(idxs) = exact.get(entry.model.as_str()) {
+            for &idx in idxs {
+                credit(idx, &mut grouped);
+            }
+        }
+        for (slash, ch) in entry.model.char_indices() {
+            if ch != '/' {
+                continue;
+            }
+            if let Some(idxs) = provider_prefix.get(&entry.model[..slash]) {
+                for &idx in idxs {
+                    credit(idx, &mut grouped);
+                }
+            }
+        }
+    }
+    grouped
+}
+
 /// Parsed `/v1/logs` filters, evaluated against ring rows. Mirrors
 /// the SQL predicates in `history::log_filter_clauses` exactly (AND
 /// across facets, OR within a comma-separated facet) so the ring and
@@ -1446,21 +1655,27 @@ impl LogPredicates {
             // are not pushed out of a newest-N window by unrelated
             // traffic.
             "combo" => bucket_match(e.combo.as_deref(), "(none)", &self.combos),
-            "endpoint" => bucket_match(Some(e.endpoint.as_str()), "(unknown)", &self.endpoints),
+            "endpoint" => {
+                // Legacy rows carry raw resource ids; the facet
+                // label is templated, so matching must be too.
+                let label = crate::state::route_label(&e.endpoint);
+                bucket_match(Some(label.as_str()), "(unknown)", &self.endpoints)
+            }
             "status_class" => {
                 (self.statuses.is_empty() || self.statuses.contains(&e.status))
                     && (self.classes.is_empty() || self.classes.contains(&(e.status / 100)))
                     && (!self.errors || e.status >= 400)
             }
             "stream" => self.stream.is_none_or(|stream| e.stream == stream),
-            "model" => bucket_match(
-                e.routed_model
-                    .as_deref()
-                    .filter(|v| !v.is_empty())
-                    .or(Some(e.model.as_str())),
-                "(none)",
-                &self.models_exact,
-            ),
+            "model" => {
+                let label = crate::state::model_label(
+                    e.routed_model
+                        .as_deref()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(e.model.as_str()),
+                );
+                bucket_match(Some(label.as_str()), "(none)", &self.models_exact)
+            }
             "account" => bucket_match(e.account.as_deref(), "(none)", &self.accounts),
             "api_key" => bucket_match(e.requester.as_deref(), "(no key)", &self.requesters),
             _ => true,
@@ -1567,7 +1782,7 @@ fn facet_dim_value(e: &crate::state::RequestLogEntry, dim: &str) -> String {
             if e.endpoint.is_empty() {
                 "(unknown)".into()
             } else {
-                e.endpoint.clone()
+                crate::state::route_label(&e.endpoint)
             }
         }
         "status_class" => format!("{}xx", e.status / 100),
@@ -1576,6 +1791,7 @@ fn facet_dim_value(e: &crate::state::RequestLogEntry, dim: &str) -> String {
             .clone()
             .filter(|v| !v.is_empty())
             .or_else(|| Some(e.model.clone()).filter(|v| !v.is_empty()))
+            .map(|v| crate::state::model_label(&v))
             .unwrap_or_else(|| "(none)".into()),
         "account" => e
             .account
@@ -2222,31 +2438,60 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
     // Snapshot rows still contribute for entries written before the combo field
     // existed (`combo_known == false`), which the counters never saw.
     let entries = state.request_log_snapshot(1000);
-    let aggregates = state
-        .model_aggregates
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    // Group the cumulative counters by combo once, and prefilter the
+    // legacy ring rows once: scanning the whole aggregate map and the
+    // whole ring inside the per-combo loop made one health poll
+    // combos x (aggregates + ring) before any combo even resolved.
+    // Grouping preserves each combo's aggregate iteration order, and
+    // the snapshot also drops the aggregates lock before the
+    // per-combo resolutions below instead of holding it across them.
+    let mut aggregates_by_combo: std::collections::HashMap<
+        String,
+        Vec<(String, u64, u64, u64)>,
+    > = std::collections::HashMap::new();
+    {
+        let aggregates = state
+            .model_aggregates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for ((combo_name, model), agg) in aggregates.iter() {
+            aggregates_by_combo
+                .entry(combo_name.clone())
+                .or_default()
+                .push((model.clone(), agg.requests, agg.errors, agg.latency_total));
+        }
+    }
+    let legacy_entries: Vec<_> = entries.iter().filter(|e| !e.combo_known).collect();
+    // Group those legacy rows by credited combo once (see
+    // `legacy_entries_by_combo`): filtering the prefiltered rows
+    // again inside every combo's loop still cost combos x legacy
+    // rows per poll.
+    let combo_keys: Vec<(&str, &[String], &[String])> = merged
+        .iter()
+        .map(|c| (c.name.as_str(), c.providers.as_slice(), c.models.as_slice()))
+        .collect();
+    let legacy_by_combo = legacy_entries_by_combo(&legacy_entries, &combo_keys);
+    // One roster snapshot for every candidate judged below:
+    // overlapping combos repeat providers/models, and per-candidate
+    // truth re-cloned each provider pool (plus a whole-registry
+    // config-credential walk for account-less candidates) every
+    // time. Live gates still judge fresh per candidate.
+    let truth_snapshot = crate::router::combo::CandidateTruthSnapshot::new();
     let out: Vec<serde_json::Value> = merged
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(combo_idx, c)| {
             // Per routed model: which concrete `provider/model` actually served
             // this combo, and how often. Derived from `routed_model` (set since
             // the combo/model split), so a combo of three models shows its
             // real load distribution rather than an aggregate.
-            let mut by_model: Vec<(String, u64, u64, u64)> = Vec::new();
-            for ((combo_name, model), agg) in aggregates.iter() {
-                if combo_name != &c.name {
-                    continue;
-                }
-                by_model.push((model.clone(), agg.requests, agg.errors, agg.latency_total));
-            }
+            let mut by_model: Vec<(String, u64, u64, u64)> =
+                aggregates_by_combo.remove(&c.name).unwrap_or_default();
 
             // Legacy rows: written before entries carried `combo`, so the
-            // counters never saw them. Matched by model/provider instead.
-            for e in entries
-                .iter()
-                .filter(|e| !e.combo_known && combo_hit(e, &c.name, &c.providers, &c.models))
-            {
+            // counters never saw them. Matched by model/provider instead,
+            // grouped once above in ring order.
+            for e in &legacy_by_combo[combo_idx] {
                 let Some(rm) = e.routed_model.as_deref() else {
                     continue;
                 };
@@ -2312,7 +2557,8 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                     // THE lane truth, same verdict dispatch/skip/
                     // ordering judge: account rows aggregate each
                     // identity's lanes to its best lane verdict.
-                    let truth = crate::router::combo::candidate_truth(state, cand);
+                    let truth =
+                        crate::router::combo::candidate_truth_in(state, cand, &truth_snapshot);
                     let banned = truth
                         .lanes
                         .iter()
@@ -2689,11 +2935,97 @@ pub async fn provider_catalog(
     cached_json(body)
 }
 
+/// Connection snapshot grouped by provider, each group in store
+/// order with its store position: a catalog row matches its id
+/// plus canonical id, and merging the two groups by position
+/// reproduces the old per-row filter's order exactly (first
+/// match, connection ids, counts) without rescanning every
+/// connection per row.
+type ConnectionsByProvider<'a> = HashMap<
+    &'a str,
+    Vec<(usize, &'a crate::server::providers_admin::ProviderConnection)>,
+>;
+
+fn connections_by_provider(
+    connections: &[crate::server::providers_admin::ProviderConnection],
+) -> ConnectionsByProvider<'_> {
+    let mut by_provider: ConnectionsByProvider<'_> = HashMap::new();
+    for (position, connection) in connections.iter().enumerate() {
+        by_provider
+            .entry(connection.provider.as_str())
+            .or_default()
+            .push((position, connection));
+    }
+    by_provider
+}
+
+fn matching_connections<'a>(
+    by_provider: &ConnectionsByProvider<'a>,
+    id: &str,
+    canonical_id: &str,
+) -> Vec<&'a crate::server::providers_admin::ProviderConnection> {
+    let mine = by_provider.get(id).map(Vec::as_slice).unwrap_or(&[]);
+    if canonical_id == id {
+        return mine.iter().map(|(_, c)| *c).collect();
+    }
+    let canonical = by_provider
+        .get(canonical_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut merged = Vec::with_capacity(mine.len() + canonical.len());
+    let (mut a, mut b) = (0, 0);
+    while a < mine.len() && b < canonical.len() {
+        if mine[a].0 < canonical[b].0 {
+            merged.push(mine[a].1);
+            a += 1;
+        } else {
+            merged.push(canonical[b].1);
+            b += 1;
+        }
+    }
+    merged.extend(mine[a..].iter().map(|(_, c)| *c));
+    merged.extend(canonical[b..].iter().map(|(_, c)| *c));
+    merged
+}
+
+/// Runtime snapshot indexed by every catalog id it can answer
+/// for: a row's live entry was the first runtime whose id equals
+/// the row id or ends with `-{id}` (linear find, allocating that
+/// suffix per comparison). A runtime id answers for itself and
+/// for every suffix after a `-`, so indexing those candidates
+/// first-wins keeps the earliest runtime in snapshot order --
+/// an earlier `x-openai` still beats a later exact `openai`.
+fn runtime_by_catalog_id(
+    runtime: &[crate::state::ProviderRuntime],
+) -> HashMap<&str, &crate::state::ProviderRuntime> {
+    let mut by_id: HashMap<&str, &crate::state::ProviderRuntime> = HashMap::new();
+    for entry in runtime {
+        by_id.entry(entry.id.as_str()).or_insert(entry);
+        for (at, ch) in entry.id.char_indices() {
+            if ch == '-' {
+                by_id.entry(&entry.id[at + 1..]).or_insert(entry);
+            }
+        }
+    }
+    by_id
+}
+
 fn provider_catalog_body(state: &AppState) -> serde_json::Value {
     let catalog = provider_catalog_value();
     let connections = state.provider_connections.all_unmasked();
     let runtime = state.provider_runtime_snapshot();
     let known_ids = crate::server::provider_prefixes::known_provider_ids(state);
+    // One index/snapshot set for the whole catalog; per row this
+    // used to rescan every connection (matching, models,
+    // capability metadata), linear-find the runtime snapshot
+    // allocating a `-{id}` suffix per comparison, rescan the
+    // known-provider set deriving prefixes, and rescan the
+    // override/free-catalog lists per model/row.
+    let combo_usage = combo_usage_index(state);
+    let by_provider = connections_by_provider(&connections);
+    let runtime_by_id = runtime_by_catalog_id(&runtime);
+    let prefixes = state.provider_prefixes.prefix_index(&known_ids);
+    let tag_index = crate::server::capability_tags::CapabilityTagsIndex::new(state, &connections);
     let listed: Vec<serde_json::Value> = catalog
         .as_array()
         .map(|a| {
@@ -2701,14 +3033,9 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                 .map(|p| {
                     let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                     let canonical_id = crate::registry::resolve_provider_alias(id).unwrap_or(id);
-                    let matching: Vec<_> = connections
-                        .iter()
-                        .filter(|c| c.provider == id || c.provider == canonical_id)
-                        .collect();
+                    let matching = matching_connections(&by_provider, id, canonical_id);
                     let conn = matching.first();
-                    let live = runtime
-                        .iter()
-                        .find(|r| r.id == id || r.id.ends_with(&format!("-{id}")));
+                    let live = runtime_by_id.get(id).copied();
                     let has_key = live.map(|l| l.has_key).unwrap_or(false)
                         || matching.iter().any(|c| {
                             c.api_key.is_some()
@@ -2728,39 +3055,51 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                     // Visible set is backend truth: enabled accounts,
                     // provider-wide hidden union, no resurrection when
                     // everything is hidden or all accounts disabled.
-                    let models = if total > 0 && connected == 0 {
+                    let mut models = if total > 0 && connected == 0 {
                         Vec::new()
                     } else if total > 0 {
-                        state.models_for_provider(id)
+                        // Exact-id group only, as models_for_provider
+                        // judged it; canonical matches above do not
+                        // contribute models.
+                        let candidates: Vec<_> = by_provider
+                            .get(id)
+                            .map(|group| group.iter().map(|(_, c)| *c).collect())
+                            .unwrap_or_default();
+                        state.models_for_provider_from(id, &candidates)
                     } else {
                         state.registry.models_for(id)
                     };
+                    // No connection under this row's spelling does not
+                    // mean unconnected: an alias-spelled connection
+                    // (`tavily-search`) hides the search surface for
+                    // the plain row too, so its registry seed must
+                    // not re-advertise `search` (see `model_is_hidden`).
+                    if crate::search::SearchKind::for_provider(id).is_some()
+                        && state.model_is_hidden(id, "search")
+                    {
+                        models.retain(|m| !m.eq_ignore_ascii_case("search"));
+                    }
                     let mut v = p.clone();
                     if crate::oauth::is_subscription_provider(canonical_id) {
                         v["category"] = serde_json::json!("oauth");
                         v["auth"] = serde_json::json!("oauth");
                     }
-                    v["prefix"] =
-                        serde_json::json!(state.provider_prefixes.prefix_for_known(id, &known_ids));
-                    v["defaultPrefix"] = serde_json::json!(
-                        state.provider_prefixes.default_prefix_known(id, &known_ids)
-                    );
-                    v["customPrefix"] = serde_json::json!(state.provider_prefixes.is_custom(id));
+                    v["prefix"] = serde_json::json!(prefixes.prefix_for(id));
+                    v["defaultPrefix"] = serde_json::json!(prefixes.default_prefix(id));
+                    v["customPrefix"] = serde_json::json!(prefixes.is_custom(id));
                     // Capability tags replace serviceKinds: derived from
                     // the catalogue row, known models, and the free
                     // catalog (see capability_tags.rs).
                     if let Some(obj) = v.as_object_mut() {
                         obj.remove("serviceKinds");
                     }
-                    v["capabilityTags"] =
-                        serde_json::json!(crate::server::capability_tags::capability_tags_visible(
-                            state,
-                            id,
-                            Some(p),
-                            &models,
-                            None,
-                            total > 0,
-                        ));
+                    v["capabilityTags"] = serde_json::json!(tag_index.tags_visible(
+                        id,
+                        Some(p),
+                        &models,
+                        None,
+                        total > 0,
+                    ));
                     v["canonicalId"] = serde_json::json!(canonical_id);
                     {
                         let reg = state.registry.get(id);
@@ -2808,7 +3147,7 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                         serde_json::json!(live.map(|l| l.cooling_accounts).unwrap_or(0));
                     v["accountCount"] =
                         serde_json::json!(live.map(|l| l.account_count).unwrap_or(0));
-                    v["comboUsage"] = combo_usage_json(state, id, None);
+                    v["comboUsage"] = combo_usage(state, id, None);
                     v["inFlight"] = serde_json::json!(live.map(|l| l.in_flight).unwrap_or(0));
                     v["connectionId"] = serde_json::json!(conn.map(|c| c.id.clone()));
                     v["connectionIds"] = serde_json::json!(
@@ -2853,6 +3192,11 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                 let mut v = c.model_list.clone();
                 v.extend(c.synced_models.clone());
                 v.retain(|m| !c.hidden_models.contains(m));
+                if crate::search::SearchKind::for_provider(&c.provider).is_some()
+                    && state.model_is_hidden(&c.provider, "search")
+                {
+                    v.retain(|m| !m.eq_ignore_ascii_case("search"));
+                }
                 v.sort();
                 v.dedup();
                 v
@@ -2866,11 +3210,11 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                 "kind": kind,
                 "customKind": custom_kind.map(|k| k.as_str()),
                 "apiType": c.api_type,
-                "prefix": state.provider_prefixes.prefix_for_known(&c.provider, &known_ids),
-                "defaultPrefix": state.provider_prefixes.default_prefix_known(&c.provider, &known_ids),
-                "customPrefix": state.provider_prefixes.is_custom(&c.provider),
-                "capabilityTags": crate::server::capability_tags::capability_tags_visible(
-                    &state, &c.provider, None, &node_models, c.api_type.as_deref(), true),
+                "prefix": prefixes.prefix_for(&c.provider),
+                "defaultPrefix": prefixes.default_prefix(&c.provider),
+                "customPrefix": prefixes.is_custom(&c.provider),
+                "capabilityTags": tag_index.tags_visible(
+                    &c.provider, None, &node_models, c.api_type.as_deref(), true),
                 "enabled": c.enabled,
                 "hasKey": c.api_key.is_some() || c.oauth.access_token.is_some() || c.oauth.refresh_token.is_some(),
                 "seedClassification": "operator-supplied",
@@ -3025,7 +3369,25 @@ pub async fn providers_test_batch(
             continue;
         };
         let conn = &conn;
-        if crate::server::admin::internal_connection_probe_gate(&state, &headers, conn).is_err() {
+        // Admin-tier gate first (its skip shape is established), then
+        // the literal-internal opt-in gate every caller owes: a
+        // batch run must not dial an internal base the row never
+        // opted into, operator included. Skipped per item, never a
+        // whole-batch refusal, and no verdict is recorded.
+        let skip_error = if crate::server::admin::internal_connection_probe_gate(
+            &state, &headers, conn,
+        )
+        .is_err()
+        {
+            Some("internal provider connection not probed for an admin API key".to_string())
+        } else if let Err(e) =
+            crate::server::admin::literal_internal_base_dial_gate(&state, conn)
+        {
+            Some(e.message)
+        } else {
+            None
+        };
+        if let Some(error) = skip_error {
             results.push(serde_json::json!({
                 "provider": conn.provider,
                 "connectionId": conn.id,
@@ -3035,7 +3397,7 @@ pub async fn providers_test_batch(
                 "verdict": "inconclusive",
                 "failureClass": {"type": "not_proven"},
                 "latencyMs": 0,
-                "error": "internal provider connection not probed for an admin API key",
+                "error": error,
                 "diagnosis": {"type": "not_proven"},
                 "statusCode": null,
             }));
@@ -3162,17 +3524,59 @@ pub async fn free_tiers(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    (StatusCode::OK, axum::Json(free_tiers_body(&state))).into_response()
+}
+
+fn free_tiers_body(state: &AppState) -> serde_json::Value {
     let catalog = provider_catalog_value();
     let free_catalog = crate::free_catalog::merged_from_data_dir(&state.config.data_dir);
     let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
     let connections = state.provider_connections.all_unmasked();
+    // One snapshot/index set for the whole listing: per free-tier
+    // row this used to rescan every connection for the matching
+    // set, rescan them again inside models_for_provider, rescan
+    // connections/overrides/free baseline per model inside
+    // capability_tags_visible, and rescan every free-catalog entry
+    // for its active models -- the same per-row store scans the
+    // provider catalog already indexed away. Grouping/indexing
+    // once keeps matching order, model verdicts and tags identical.
+    let by_provider = connections_by_provider(&connections);
+    let tag_index = crate::server::capability_tags::CapabilityTagsIndex::new(state, &connections);
+    // Active free-catalog models by every id an entry answers for:
+    // its own id and that id without a `-free` suffix (a row also
+    // matches by its slug, looked up beside its id below).
+    let mut catalog_free_by_id: HashMap<&str, std::collections::HashSet<String>> =
+        HashMap::new();
+    for entry in &free_catalog.providers {
+        let active: Vec<&str> = entry
+            .models
+            .iter()
+            .filter(|model| model.status == "active")
+            .map(|model| model.id.as_str())
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        for key in [Some(entry.id.as_str()), entry.id.strip_suffix("-free")]
+            .into_iter()
+            .flatten()
+        {
+            catalog_free_by_id
+                .entry(key)
+                .or_default()
+                .extend(active.iter().map(|model| model.to_string()));
+        }
+    }
     let mut tiers = Vec::new();
     let mut by_category: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for p in catalog.as_array().map(|a| a.iter()).into_iter().flatten() {
         if p.get("freeTier").and_then(|v| v.as_bool()).unwrap_or(false) {
             let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            let matching: Vec<_> = connections.iter().filter(|c| c.provider == id).collect();
+            let matching: Vec<_> = by_provider
+                .get(id)
+                .map(|group| group.iter().map(|(_, c)| *c).collect())
+                .unwrap_or_default();
             let connected = matching.iter().any(|c| c.enabled);
             // A connection that has synced its authoritative model list drops the
             // static registry seeds (they would only repeat a synced id) while
@@ -3182,26 +3586,25 @@ pub async fn free_tiers(
             let models = if matching.is_empty() {
                 state.registry.models_for(id)
             } else if connected {
-                state.models_for_provider(id)
+                state.models_for_provider_from(id, &matching)
             } else {
                 Vec::new()
             };
             let slug = crate::registry::short_provider_slug(id);
-            let catalog_free: std::collections::HashSet<String> = free_catalog
-                .providers
-                .iter()
-                .filter(|entry| {
-                    entry.id == id
-                        || entry.id == slug
-                        || entry.id.strip_suffix("-free") == Some(id)
-                        || entry.id.strip_suffix("-free") == Some(slug)
-                })
-                .flat_map(|entry| entry.models.iter())
-                .filter(|model| model.status == "active")
-                .map(|model| model.id.clone())
-                .collect();
+            let catalog_free: std::collections::HashSet<String> =
+                if matching.is_empty() {
+                    let mut set = catalog_free_by_id.get(id).cloned().unwrap_or_default();
+                    if slug != id {
+                        if let Some(by_slug) = catalog_free_by_id.get(slug) {
+                            set.extend(by_slug.iter().cloned());
+                        }
+                    }
+                    set
+                } else {
+                    std::collections::HashSet::new()
+                };
             let empty = std::collections::HashSet::new();
-            let models = free_tier_models(
+            let mut models = free_tier_models(
                 &merged_free,
                 id,
                 models,
@@ -3211,6 +3614,15 @@ pub async fn free_tiers(
                     &empty
                 },
             );
+            // Exact-spelling matching above misses an alias-spelled
+            // connection, whose hide still disables this row's
+            // search surface; neither the registry seed nor the
+            // free catalog may re-advertise it.
+            if crate::search::SearchKind::for_provider(id).is_some()
+                && state.model_is_hidden(id, "search")
+            {
+                models.retain(|m| !m.eq_ignore_ascii_case("search"));
+            }
             *by_category
                 .entry(
                     p.get("category")
@@ -3228,8 +3640,8 @@ pub async fn free_tiers(
                 "color": p.get("color"),
                 "website": p.get("website"),
                 "freeNote": p.get("freeNote"),
-                "capabilityTags": crate::server::capability_tags::capability_tags_visible(
-                    &state, id, Some(p), &models, None, !matching.is_empty()),
+                "capabilityTags": tag_index.tags_visible(
+                    id, Some(p), &models, None, !matching.is_empty()),
                 "connected": connected,
                 "enabledConnections": matching.iter().filter(|c| c.enabled).count(),
                 "totalConnections": matching.len(),
@@ -3251,20 +3663,16 @@ pub async fn free_tiers(
         .iter()
         .filter(|t| t["connected"].as_bool().unwrap_or(false))
         .count();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "summary": {
-                "freeProviders": tiers.len(),
-                "connected": connected,
-                "byCategory": by_category,
-            },
-            "tiers": tiers,
-            "headlineTokensPerMonth": null,
-            "headlineReason": "the Rust build reports the free-tier catalog, never a summed pool-budget figure",
-        })),
-    )
-        .into_response()
+    serde_json::json!({
+        "summary": {
+            "freeProviders": tiers.len(),
+            "connected": connected,
+            "byCategory": by_category,
+        },
+        "tiers": tiers,
+        "headlineTokensPerMonth": null,
+        "headlineReason": "the Rust build reports the free-tier catalog, never a summed pool-budget figure",
+    })
 }
 
 /// `POST /v1/provider-connections/test-all` — probe every enabled connection.
@@ -3284,12 +3692,27 @@ pub async fn provider_connections_test_all(
         if !conn.enabled {
             continue;
         }
-        if crate::server::admin::internal_connection_probe_gate(&state, &headers, &conn).is_err() {
+        // Same two gates as test-batch: admin tier, then the
+        // literal-internal opt-in every caller owes.
+        let skip_detail = if crate::server::admin::internal_connection_probe_gate(
+            &state, &headers, &conn,
+        )
+        .is_err()
+        {
+            Some("internal provider connection not probed for an admin API key".to_string())
+        } else if let Err(e) =
+            crate::server::admin::literal_internal_base_dial_gate(&state, &conn)
+        {
+            Some(e.message)
+        } else {
+            None
+        };
+        if let Some(detail) = skip_detail {
             results.push(serde_json::json!({
                 "id": conn.id, "provider": conn.provider, "ok": false,
                 "skipped": true, "verdict": "inconclusive",
                 "failureClass": "not_proven", "latency_ms": 0,
-                "detail": "internal provider connection not probed for an admin API key",
+                "detail": detail,
             }));
             continue;
         }
@@ -3898,7 +4321,21 @@ impl AnalyticsAcc {
         // fixed for those views.
         // Borrow keys; clone only on first sight of a model/provider. At
         // 283k entries the per-row clones dominated this loop.
-        let served: &str = e.routed_model.unwrap_or(e.model);
+        // Legacy passthrough rows label the model
+        // `provider/files/<raw id>`; template before grouping or
+        // every id mints its own byModel row. Fast path keeps the
+        // borrowed key for ordinary model names.
+        let served_raw: &str = e.routed_model.unwrap_or(e.model);
+        let served_owned: String;
+        let served: &str = if ["/batches/", "/files/", "/videos/", "/uploads/"]
+            .iter()
+            .any(|p| served_raw.contains(p))
+        {
+            served_owned = crate::state::model_label(served_raw);
+            &served_owned
+        } else {
+            served_raw
+        };
         if !self.models.contains(served) {
             self.models.insert(served.to_string());
         }
@@ -4275,6 +4712,9 @@ pub async fn combos_managed(
 /// writes that emptiness back over the stored value (tags did exactly
 /// that — config combos emitted `"tags": []`, managed ones omitted it).
 fn managed_combos_body(state: &AppState) -> Vec<serde_json::Value> {
+    // One keyed-provider snapshot for the whole listing; each combo
+    // still resolves under its own fresh expansion budget.
+    let connected = crate::server::models::connected_provider_ids(state);
     let mut out: Vec<serde_json::Value> = state
         .config
         .combos
@@ -4285,7 +4725,7 @@ fn managed_combos_body(state: &AppState) -> Vec<serde_json::Value> {
                 .clone()
                 .unwrap_or_else(|| state.default_combo_strategy());
             let (supports_vision, supports_pdf, context_length) =
-                crate::server::models::combo_summary(&state, &c.name);
+                crate::server::models::combo_summary_in(state, &c.name, &connected);
             serde_json::json!({
                 "id": format!("config:{}", c.name),
                 "name": c.name,
@@ -4314,7 +4754,7 @@ fn managed_combos_body(state: &AppState) -> Vec<serde_json::Value> {
             .clone()
             .unwrap_or_else(|| state.default_combo_strategy());
         let (supports_vision, supports_pdf, context_length) =
-            crate::server::models::combo_summary(&state, &c.name);
+            crate::server::models::combo_summary_in(state, &c.name, &connected);
         out.push(serde_json::json!({
             "id": c.id, "name": c.name, "strategy": strategy,
             "providers": c.providers, "models": c.models, "enabled": c.enabled,
@@ -4818,28 +5258,70 @@ pub async fn provider_quotas(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    (StatusCode::OK, axum::Json(provider_quotas_body(&state))).into_response()
+}
+
+fn provider_quotas_body(state: &AppState) -> serde_json::Value {
     let overrides = state.quota_overrides.list();
     // Only providers the operator has actually connected. The runtime snapshot
     // enumerates the whole registry, so it also carries every built-in provider
     // — listing those here advertised hundreds of providers nobody had set up,
     // and buried the handful that exist.
     let connections = state.provider_connections.all_unmasked();
-    let connected: std::collections::HashSet<String> =
-        connections.iter().map(|c| c.provider.clone()).collect();
+    // One snapshot/index set for the whole listing: per connection
+    // this used to linear-find the live runtime list and the
+    // circuit snapshot, rescan every connection inside
+    // models_for_provider (again for every sibling account of the
+    // same provider), linear-find the overrides, and recount
+    // sibling accounts by rescanning all connections; the
+    // key-only and override-only loops then took a second runtime
+    // snapshot and rescanned live/providers-with-keys per row.
+    // Indexing once (first match wins, as the old finds did)
+    // keeps verdicts, counts and row order identical.
+    let connected: std::collections::HashSet<&str> =
+        connections.iter().map(|c| c.provider.as_str()).collect();
+    let by_provider = connections_by_provider(&connections);
     let circuits = state.circuits.snapshot();
-    let live = state
-        .provider_runtime_snapshot()
-        .into_iter()
-        .filter(|p| connected.contains(&p.id))
-        .collect::<Vec<_>>();
+    let mut circuit_by_key: HashMap<&str, i64> = HashMap::new();
+    for (key, concurrent, _) in &circuits {
+        circuit_by_key.entry(key.as_str()).or_insert(*concurrent);
+    }
+    let runtime = state.provider_runtime_snapshot();
+    let mut runtime_by_id: HashMap<&str, &crate::state::ProviderRuntime> = HashMap::new();
+    for entry in &runtime {
+        runtime_by_id.entry(entry.id.as_str()).or_insert(entry);
+    }
+    let live_ids: std::collections::HashSet<&str> = runtime
+        .iter()
+        .map(|p| p.id.as_str())
+        .filter(|id| connected.contains(id))
+        .collect();
+    let mut override_by_provider: HashMap<&str, &crate::server::combos_admin::QuotaOverride> =
+        HashMap::new();
+    for ov in &overrides {
+        override_by_provider
+            .entry(ov.provider.as_str())
+            .or_insert(ov);
+    }
+    let providers_with_keys = state.providers_with_keys();
+    let with_keys: std::collections::HashSet<&str> =
+        providers_with_keys.iter().map(String::as_str).collect();
+    let mut known_models_by_provider: HashMap<&str, std::collections::HashSet<String>> =
+        HashMap::new();
     let mut accounts: Vec<serde_json::Value> = Vec::new();
     let mut totals = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    // One combo-definition index for both account loops below;
+    // asking per account rescanned every combo definition per row.
+    let combo_usage = combo_usage_index(state);
     for connection in &connections {
-        let Some(p) = live.iter().find(|p| p.id == connection.provider) else {
+        let Some(p) = runtime_by_id.get(connection.provider.as_str()).copied() else {
             continue;
         };
         let circuit_key = format!("{}#{}", connection.provider, connection.id);
-        let circuit = circuits.iter().find(|(key, _, _)| key == &circuit_key);
+        let concurrent = circuit_by_key
+            .get(circuit_key.as_str())
+            .copied()
+            .unwrap_or(0);
         // Learned gates cool one model on this account (scope
         // "account-model"); only the circuit cools the account.
         // cooldownMs is the earliest reset for the stated scope and
@@ -4852,10 +5334,20 @@ pub async fn provider_quotas(
         // Blocked = cooldown OR breaker: the snapshot's cooldown
         // column alone read a breaker-open account as available.
         let circuit_cooldown = state.circuits.blocked_remaining_ms(&circuit_key).max(0);
-        let known_models: std::collections::HashSet<String> = state
-            .models_for_provider(&connection.provider)
-            .into_iter()
-            .collect();
+        // Judged once per provider against its grouped slice of
+        // the one connection snapshot, then shared by siblings.
+        let known_models = known_models_by_provider
+            .entry(connection.provider.as_str())
+            .or_insert_with(|| {
+                let candidates: Vec<_> = by_provider
+                    .get(connection.provider.as_str())
+                    .map(|group| group.iter().map(|(_, c)| *c).collect())
+                    .unwrap_or_default();
+                state
+                    .models_for_provider_from(&connection.provider, &candidates)
+                    .into_iter()
+                    .collect()
+            });
         // Stale gate rows for delisted ids must not inflate the
         // count: only known models, distinct.
         let gated_known: std::collections::HashSet<&str> = gate_rows
@@ -4916,7 +5408,6 @@ pub async fn provider_quotas(
         } else {
             (0, None, None, None)
         };
-        let concurrent = circuit.map(|(_, concurrent, _)| *concurrent).unwrap_or(0);
         let oauth = crate::oauth::is_subscription_provider(&connection.provider);
         let has_credential = connection
             .api_key
@@ -4937,7 +5428,7 @@ pub async fn provider_quotas(
                 .registry
                 .get(&connection.provider)
                 .is_some_and(|entry| entry.is_local);
-        let ov = overrides.iter().find(|o| o.provider == p.id);
+        let ov = override_by_provider.get(p.id.as_str()).copied();
         // Server availability verdict: the same gates admission applies
         // (enabled, credential, circuit cooldown, quota tracker — whose
         // rpm limiter carries the operator cutoff), so the page renders
@@ -5032,7 +5523,7 @@ pub async fn provider_quotas(
                 "model": row.model, "waitMs": row.wait_ms,
                 "reason": row.reason, "scope": row.scope,
             })).collect::<Vec<_>>(),
-            "comboUsage": combo_usage_json(&state, &connection.provider, Some(&connection.id)),
+            "comboUsage": combo_usage(state, &connection.provider, Some(&connection.id)),
             "severity": severity,
             "tier": ov.and_then(|o| o.tier.clone()).unwrap_or_else(|| "unknown".into()),
             "authKind": if oauth { "oauth".to_string() } else {
@@ -5040,7 +5531,7 @@ pub async fn provider_quotas(
             },
             "balance": ov.and_then(|o| o.balance),
             "balanceScope": "provider",
-            "sharedAccountCount": connections.iter().filter(|c| c.provider == connection.provider).count(),
+            "sharedAccountCount": by_provider.get(connection.provider.as_str()).map_or(0, Vec::len),
             "currency": ov.and_then(|o| o.currency.clone()),
             "cutoff": ov.and_then(|o| o.cutoff),
             "cutoffScope": "account",
@@ -5048,16 +5539,11 @@ pub async fn provider_quotas(
             "updatedAtMs": ov.map(|o| o.updated_at_ms).unwrap_or(0),
         }));
     }
-    let runtimes: std::collections::HashMap<String, crate::state::ProviderRuntime> = state
-        .provider_runtime_snapshot()
-        .into_iter()
-        .map(|runtime| (runtime.id.clone(), runtime))
-        .collect();
-    for provider in state.providers_with_keys() {
-        if connected.contains(&provider) {
+    for provider in &providers_with_keys {
+        if connected.contains(provider.as_str()) {
             continue;
         }
-        let runtime = runtimes.get(&provider);
+        let runtime = runtime_by_id.get(provider.as_str()).copied();
         let cooldown = runtime.map(|r| r.cooldown_ms).unwrap_or(0);
         let verdict = if cooldown > 0 {
             "cooldown"
@@ -5079,7 +5565,7 @@ pub async fn provider_quotas(
             &provider,
             crate::router::quota::now_ms(),
         );
-        let ov = overrides.iter().find(|o| o.provider == provider);
+        let ov = override_by_provider.get(provider.as_str()).copied();
         accounts.push(serde_json::json!({
             "provider": provider,
             "connectionId": serde_json::Value::Null,
@@ -5101,7 +5587,7 @@ pub async fn provider_quotas(
             "cooldownScope": runtime.and_then(|r| r.cooldown_scope.clone()),
             "cooldownModel": runtime.and_then(|r| r.cooldown_model.clone()),
             "coolingModels": [],
-            "comboUsage": combo_usage_json(&state, &provider, None),
+            "comboUsage": combo_usage(state, provider, None),
             "severity": severity,
             "tier": ov.and_then(|o| o.tier.clone()).unwrap_or_else(|| "unknown".into()),
             "authKind": ov.and_then(|o| o.auth_kind.clone()).unwrap_or_else(|| "apikey".into()),
@@ -5117,9 +5603,9 @@ pub async fn provider_quotas(
     }
     // overrides for providers with no live registration still render an account
     for ov in &overrides {
-        if !live.iter().any(|p| p.id == ov.provider)
-            && !connected.contains(&ov.provider)
-            && !state.providers_with_keys().contains(&ov.provider)
+        if !live_ids.contains(ov.provider.as_str())
+            && !connected.contains(ov.provider.as_str())
+            && !with_keys.contains(ov.provider.as_str())
         {
             totals.0 += 1;
             totals.6 += 1;
@@ -5147,19 +5633,15 @@ pub async fn provider_quotas(
             }));
         }
     }
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "accounts": accounts,
-            "summary": {
-                "total": totals.0, "critical": totals.1,
-                "warning": totals.2, "healthy": totals.3,
-                "disabled": totals.4, "unavailable": totals.5,
-                "unknown": totals.6,
-            },
-        })),
-    )
-        .into_response()
+    serde_json::json!({
+        "accounts": accounts,
+        "summary": {
+            "total": totals.0, "critical": totals.1,
+            "warning": totals.2, "healthy": totals.3,
+            "disabled": totals.4, "unavailable": totals.5,
+            "unknown": totals.6,
+        },
+    })
 }
 
 /// `POST /v1/provider-quotas/{provider}` — set an account's cutoff/balance/note.
@@ -5339,6 +5821,33 @@ pub async fn provider_quotas_upsert(
         .into_response()
 }
 
+/// Resolve each distinct name once, however often it occurs.
+///
+/// Combo studio lists config combos then managed ones without
+/// deduping, so a name defined in both (or twice in either)
+/// occurs per definition and each occurrence repaid a full
+/// preview expansion of the identical chain. Preview resolution
+/// is pure (no cursor advance, no shuffle — see routing trace),
+/// so every occurrence of a name sees the chain the first
+/// resolution produced; callers still judge live state per
+/// occurrence from that shared chain.
+fn resolve_once_per_name<T, F>(
+    names: &[String],
+    mut resolve: F,
+) -> std::collections::HashMap<&str, std::rc::Rc<T>>
+where
+    F: FnMut(&str) -> T,
+{
+    let mut resolved: std::collections::HashMap<&str, std::rc::Rc<T>> =
+        std::collections::HashMap::new();
+    for name in names {
+        resolved
+            .entry(name.as_str())
+            .or_insert_with(|| std::rc::Rc::new(resolve(name)));
+    }
+    resolved
+}
+
 /// `GET /v1/combo-studio` — every combo with its resolved candidate chain and
 /// live state (parity: the Combos Studio page's live routing view).
 pub async fn combo_studio(
@@ -5359,22 +5868,43 @@ pub async fn combo_studio(
             .map(|c| c.name),
     );
     let live = state.provider_runtime_snapshot();
+    // Index the runtime snapshot by provider id once (first row wins,
+    // as the per-candidate linear find returned) and snapshot the
+    // keyed-provider set once: per candidate / per combo scans made
+    // one studio poll candidates x providers plus a whole-store
+    // keyed scan inside every combo's second resolution below.
+    let mut live_by_id: std::collections::HashMap<&str, &crate::state::ProviderRuntime> =
+        std::collections::HashMap::new();
+    for provider in &live {
+        live_by_id.entry(provider.id.as_str()).or_insert(provider);
+    }
+    let connected = crate::server::models::connected_provider_ids(&state);
+    // One roster snapshot for every candidate in the poll (see
+    // combo health): shared providers judge lanes from the one
+    // pool clone; live gates stay fresh per candidate.
+    let truth_snapshot = crate::router::combo::CandidateTruthSnapshot::new();
+    // One preview expansion per distinct name: duplicate
+    // definitions (config + managed, or repeated in either) keep
+    // their own row below, judged live per occurrence, but share
+    // the identical resolved chain instead of re-expanding it.
+    let resolved_by_name = resolve_once_per_name(&names, |name| {
+        let _preview = crate::router::combo::PreviewGuard::enter();
+        crate::router::combo::resolve_candidates(&state, name)
+    });
     let combos: Vec<serde_json::Value> = names
         .iter()
         .map(|name| {
-            let candidates = {
-                let _preview = crate::router::combo::PreviewGuard::enter();
-                crate::router::combo::resolve_candidates(&state, name)
-            };
+            let candidates = &resolved_by_name[name.as_str()];
             let chain: Vec<serde_json::Value> = candidates
                 .iter()
                 .map(|c| {
-                    let rt = live.iter().find(|p| p.id == c.provider);
+                    let rt = live_by_id.get(c.provider.as_str()).copied();
                     // Candidate truth, not provider truth: a fresh
                     // pinned account is available while a sibling
                     // cools, and a cooling pin is down while the
                     // provider serves. Same verdict as dispatch.
-                    let truth = crate::router::combo::candidate_truth(&state, c);
+                    let truth =
+                        crate::router::combo::candidate_truth_in(&state, c, &truth_snapshot);
                     let skip_reason = truth.skip_reason();
                     serde_json::json!({
                         "provider": c.provider, "model": c.model, "position": c.position,
@@ -5403,7 +5933,9 @@ pub async fn combo_studio(
                 "candidates": chain,
                 "supportsVision": chain.iter().any(|c| c["supportsVision"] == serde_json::json!(true)),
                 "modalities": if chain.iter().any(|c| c["supportsVision"] == serde_json::json!(true)) { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
-                "contextLength": crate::server::models::combo_context_length(&state, name),
+                // From the chain resolved above, not a second fresh
+                // expansion of the same combo for one number.
+                "contextLength": crate::server::models::combo_context_length_for(&state, candidates.as_slice(), &connected),
                 "selected": selected.map(|c| c["provider"].clone()),
                 "healthy": selected.is_some(),
             })
@@ -5430,12 +5962,31 @@ pub async fn routing_trace(
     let q = Query::from_uri(&uri);
     let limit = q.parse("limit").unwrap_or(50).min(500);
     let live = state.provider_runtime_snapshot();
+    let mut live_by_id: std::collections::HashMap<&str, &crate::state::ProviderRuntime> =
+        std::collections::HashMap::new();
+    for provider in &live {
+        live_by_id.entry(provider.id.as_str()).or_insert(provider);
+    }
+    // Resolve once per distinct model in the page, not once per ring
+    // entry: up to 500 entries naming the same combo each paid a
+    // fresh expansion (whole managed-store clone, keyed scans) for
+    // the identical preview chain. Preview resolution is pure (no
+    // cursor advance, no shuffle), so every entry naming one model
+    // sees the chain the first resolution produced — one snapshot
+    // per model per call; distinct models still resolve fresh.
+    let mut resolved_by_model: std::collections::HashMap<
+        String,
+        std::rc::Rc<Vec<crate::router::combo::Candidate>>,
+    > = std::collections::HashMap::new();
     let mut traces = Vec::new();
     for e in state.request_log_snapshot(limit) {
-        let candidates = {
-            let _preview = crate::router::combo::PreviewGuard::enter();
-            crate::router::combo::resolve_candidates(&state, &e.model)
-        };
+        let candidates = resolved_by_model
+            .entry(e.model.clone())
+            .or_insert_with(|| {
+                let _preview = crate::router::combo::PreviewGuard::enter();
+                std::rc::Rc::new(crate::router::combo::resolve_candidates(&state, &e.model))
+            })
+            .clone();
         let chain: Vec<serde_json::Value> = candidates
             .iter()
             .take(6)
@@ -5458,7 +6009,7 @@ pub async fn routing_trace(
             "served_position": e.provider.as_ref().and_then(|p| {
                 candidates.iter().position(|c| &c.provider == p).map(|i| i + 1)
             }),
-            "provider_healthy": live.iter().find(|p| Some(&p.id) == e.provider.as_ref()).map(|p| p.cooldown_ms == 0),
+            "provider_healthy": e.provider.as_deref().and_then(|id| live_by_id.get(id)).map(|p| p.cooldown_ms == 0),
         }));
     }
     (
@@ -5534,15 +6085,25 @@ pub async fn quota_share(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    (StatusCode::OK, axum::Json(quota_share_body(&state))).into_response()
+}
+
+fn quota_share_body(state: &AppState) -> serde_json::Value {
     let overrides = state.quota_overrides.list();
     let live = state.provider_runtime_snapshot();
+    // First runtime per provider id, indexed once: the per-override
+    // linear find this replaces also took the earliest match.
+    let mut live_by_provider: HashMap<&str, &crate::state::ProviderRuntime> = HashMap::new();
+    for runtime in &live {
+        live_by_provider.entry(runtime.id.as_str()).or_insert(runtime);
+    }
     let keys = state.api_keys.list();
     let now_ms = crate::server::security::now_ms();
     let enabled_keys = keys.iter().filter(|k| k.is_active_at(now_ms)).count();
     let shares: Vec<serde_json::Value> = overrides
         .iter()
         .map(|o| {
-            let rt = live.iter().find(|p| p.id == o.provider);
+            let rt = live_by_provider.get(o.provider.as_str()).copied();
             let rpm = o.rpm.unwrap_or(crate::router::circuit::DEFAULT_RPM);
             let hits = state.rate.hit_count(&o.provider) as u64;
             serde_json::json!({
@@ -5559,16 +6120,12 @@ pub async fn quota_share(
             })
         })
         .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "shares": shares,
-            "enabledKeys": enabled_keys,
-            "totalKeys": keys.len(),
-            "note": "the Rust gateway applies one shared budget per provider (rpm + concurrency); per-key split is advisory",
-        })),
-    )
-        .into_response()
+    serde_json::json!({
+        "shares": shares,
+        "enabledKeys": enabled_keys,
+        "totalKeys": keys.len(),
+        "note": "the Rust gateway applies one shared budget per provider (rpm + concurrency); per-key split is advisory",
+    })
 }
 
 /// `GET /v1/cache/health` — cache/dedup effectiveness (parity: Usage → Cache
@@ -5723,151 +6280,6 @@ pub async fn endpoints_overview(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let connected: Vec<String> = state
-        .provider_runtime_snapshot()
-        .into_iter()
-        .filter(|p| p.has_key)
-        .map(|p| p.id)
-        .collect();
-    // models exposed by connected providers (the gateway's own catalogue size)
-    let models_total = state
-        .registry
-        .ids()
-        .iter()
-        .filter(|id| connected.contains(id))
-        .flat_map(|id| state.models_for_provider(id))
-        .count();
-    // Measured per-endpoint model counts: resolved kind/output of
-    // each connected model, never provider counts or one total
-    // stamped on every scheme. Unknown kind counts as chat only
-    // when no non-text output is stated.
-    let caps: Vec<crate::registry::ModelCapabilities> = connected
-        .iter()
-        .flat_map(|id| {
-            state
-                .models_for_provider(id)
-                .into_iter()
-                .map(|m| state.capabilities_for_model(id, &m))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let kind_count = |kind: &str| {
-        caps.iter()
-            .filter(|c| c.kind.as_deref() == Some(kind))
-            .count()
-    };
-    let output_count = |out: &str| {
-        caps.iter()
-            .filter(|c| c.output.iter().any(|o| o == out) || c.kind.as_deref() == Some(out))
-            .count()
-    };
-    let input_count = |inp: &str| {
-        caps.iter()
-            .filter(|c| c.input.iter().any(|i| i == inp))
-            .count()
-    };
-    let edit_count = caps
-        .iter()
-        .filter(|c| c.input.iter().any(|i| i == "image") && c.output.iter().any(|o| o == "image"))
-        .count();
-    let chat_models = caps
-        .iter()
-        .filter(|c| match c.kind.as_deref() {
-            Some("chat") => true,
-            Some(_) => false,
-            None => c.output.is_empty() || c.output.iter().any(|o| o == "text"),
-        })
-        .count();
-    let schemes = [
-        ("chat", "/v1/chat/completions", "chat", chat_models),
-        ("responses", "/v1/responses", "chat", chat_models),
-        ("completions", "/v1/completions", "chat", chat_models),
-        ("messages", "/v1/messages", "chat", chat_models),
-        (
-            "embeddings",
-            "/v1/embeddings",
-            "embedding",
-            kind_count("embedding"),
-        ),
-        (
-            "images-generations",
-            "/v1/images/generations",
-            "image",
-            output_count("image"),
-        ),
-        ("images-edits", "/v1/images/edits", "image", edit_count),
-        (
-            "audio-transcriptions",
-            "/v1/audio/transcriptions",
-            "audio",
-            input_count("audio"),
-        ),
-        (
-            "audio-speech",
-            "/v1/audio/speech",
-            "audio",
-            output_count("audio"),
-        ),
-        (
-            "music-generations",
-            "/v1/music/generations",
-            "music",
-            kind_count("music"),
-        ),
-        ("videos", "/v1/videos", "video", output_count("video")),
-        (
-            "videos-generations",
-            "/v1/videos/generations",
-            "video",
-            output_count("video"),
-        ),
-        ("search", "/v1/search", "search", kind_count("search")),
-        // Real routes the catalogue used to omit, forcing the dashboard to
-        // patch the list client-side (and hide music/videos/search as
-        // "phantom" long after those routes landed).
-        (
-            "count-tokens",
-            "/v1/messages/count_tokens",
-            "chat",
-            chat_models,
-        ),
-        ("images-upscale", "/v1/images/upscale", "image", edit_count),
-        (
-            "audio-translations",
-            "/v1/audio/translations",
-            "audio",
-            input_count("audio"),
-        ),
-        (
-            "speech-to-text",
-            "/v1/speech-to-text",
-            "audio",
-            input_count("audio"),
-        ),
-        (
-            "text-to-speech",
-            "/v1/text-to-speech",
-            "audio",
-            output_count("audio"),
-        ),
-        ("ocr", "/v1/ocr", "ocr", kind_count("ocr")),
-        ("rerank", "/v1/rerank", "rerank", kind_count("rerank")),
-        (
-            "moderations",
-            "/v1/moderations",
-            "moderation",
-            kind_count("moderation"),
-        ),
-        ("batches", "/v1/batches", "batch", 0),
-        ("files", "/v1/files", "file", 0),
-        ("models-list", "/v1/models", "models", models_total),
-    ];
-    let endpoints: Vec<serde_json::Value> = schemes
-        .iter()
-        .map(|(id, path, kind, models)| {
-            serde_json::json!({"id": id, "path": path, "kind": kind, "models": models})
-        })
-        .collect();
     let port = state.config.port;
     let host = state.config.host.clone();
     // Forwarded proto/host are honoured only from a trusted proxy
@@ -5899,40 +6311,207 @@ pub async fn endpoints_overview(
     let public_base = request_host
         .map(|value| format!("{forwarded_scheme}://{value}/v1"))
         .unwrap_or_else(|| format!("{forwarded_scheme}://{}:{}/v1", host, port));
+    (
+        StatusCode::OK,
+        axum::Json(endpoints_overview_body(&state, public_base, port)),
+    )
+        .into_response()
+}
+
+fn endpoints_overview_body(state: &AppState, public_base: String, port: u16) -> serde_json::Value {
+    let connected: Vec<String> = state
+        .provider_runtime_snapshot()
+        .into_iter()
+        .filter(|p| p.has_key)
+        .map(|p| p.id)
+        .collect();
+    // One index/snapshot set for the whole listing: per registry
+    // id this used to linear-scan `connected`, then judge every
+    // connected provider's models twice (once for the total, once
+    // for capabilities), each judgment rescanning every
+    // connection, and rescan every connection again inside
+    // capabilities_for_model for every single model. Models are
+    // judged once per connected provider against its grouped
+    // slice of the one connection snapshot and capabilities
+    // against the snapshot index (connection order and
+    // exact-over-wildcard override, as the per-model scan did),
+    // so counts and row order are identical. The total still
+    // walks the registry ids and the capability rows still walk
+    // `connected`, exactly as before.
+    let connected_set: std::collections::HashSet<&str> =
+        connected.iter().map(String::as_str).collect();
+    let connections = state.provider_connections.all_unmasked();
+    let by_provider = connections_by_provider(&connections);
+    let tag_index = crate::server::capability_tags::CapabilityTagsIndex::new(state, &connections);
+    let mut models_by_provider: HashMap<&str, Vec<String>> = HashMap::new();
+    for id in &connected {
+        models_by_provider.entry(id.as_str()).or_insert_with(|| {
+            let candidates: Vec<_> = by_provider
+                .get(id.as_str())
+                .map(|group| group.iter().map(|(_, c)| *c).collect())
+                .unwrap_or_default();
+            state.models_for_provider_from(id, &candidates)
+        });
+    }
+    // models exposed by connected providers (the gateway's own catalogue size)
+    let models_total: usize = state
+        .registry
+        .ids()
+        .iter()
+        .filter(|id| connected_set.contains(id.as_str()))
+        .map(|id| models_by_provider.get(id.as_str()).map_or(0, Vec::len))
+        .sum();
+    // Measured per-endpoint model counts: resolved kind/output of
+    // each connected model, never provider counts or one total
+    // stamped on every scheme. Unknown kind counts as chat only
+    // when no non-text output is stated. One pass over the
+    // capability rows; the per-kind/output/input closures this
+    // replaces rescanned the whole row set for every scheme.
+    let mut caps: Vec<crate::registry::ModelCapabilities> = Vec::new();
+    for id in &connected {
+        for model in &models_by_provider[id.as_str()] {
+            caps.push(tag_index.capabilities_for_model(id, model));
+        }
+    }
+    let (mut embedding, mut music, mut search, mut ocr, mut rerank, mut moderation) =
+        (0, 0, 0, 0, 0, 0);
+    let (mut image_out, mut audio_out, mut video_out, mut audio_in, mut edit_count) =
+        (0, 0, 0, 0, 0);
+    let mut chat_models = 0;
+    for c in &caps {
+        match c.kind.as_deref() {
+            Some("chat") => chat_models += 1,
+            Some("embedding") => embedding += 1,
+            Some("music") => music += 1,
+            Some("search") => search += 1,
+            Some("ocr") => ocr += 1,
+            Some("rerank") => rerank += 1,
+            Some("moderation") => moderation += 1,
+            Some(_) => {}
+            None => {
+                if c.output.is_empty() || c.output.iter().any(|o| o == "text") {
+                    chat_models += 1;
+                }
+            }
+        }
+        // Output counts name a model whose output list states the
+        // modality or whose kind is that modality, once either way.
+        if c.output.iter().any(|o| o == "image") || c.kind.as_deref() == Some("image") {
+            image_out += 1;
+        }
+        if c.output.iter().any(|o| o == "audio") || c.kind.as_deref() == Some("audio") {
+            audio_out += 1;
+        }
+        if c.output.iter().any(|o| o == "video") || c.kind.as_deref() == Some("video") {
+            video_out += 1;
+        }
+        if c.input.iter().any(|i| i == "audio") {
+            audio_in += 1;
+        }
+        if c.input.iter().any(|i| i == "image") && c.output.iter().any(|o| o == "image") {
+            edit_count += 1;
+        }
+    }
+    let schemes = [
+        ("chat", "/v1/chat/completions", "chat", chat_models),
+        ("responses", "/v1/responses", "chat", chat_models),
+        ("completions", "/v1/completions", "chat", chat_models),
+        ("messages", "/v1/messages", "chat", chat_models),
+        ("embeddings", "/v1/embeddings", "embedding", embedding),
+        (
+            "images-generations",
+            "/v1/images/generations",
+            "image",
+            image_out,
+        ),
+        ("images-edits", "/v1/images/edits", "image", edit_count),
+        (
+            "audio-transcriptions",
+            "/v1/audio/transcriptions",
+            "audio",
+            audio_in,
+        ),
+        ("audio-speech", "/v1/audio/speech", "audio", audio_out),
+        ("music-generations", "/v1/music/generations", "music", music),
+        ("videos", "/v1/videos", "video", video_out),
+        (
+            "videos-generations",
+            "/v1/videos/generations",
+            "video",
+            video_out,
+        ),
+        ("search", "/v1/search", "search", search),
+        // Real routes the catalogue used to omit, forcing the dashboard to
+        // patch the list client-side (and hide music/videos/search as
+        // "phantom" long after those routes landed).
+        (
+            "count-tokens",
+            "/v1/messages/count_tokens",
+            "chat",
+            chat_models,
+        ),
+        ("images-upscale", "/v1/images/upscale", "image", edit_count),
+        (
+            "audio-translations",
+            "/v1/audio/translations",
+            "audio",
+            audio_in,
+        ),
+        (
+            "speech-to-text",
+            "/v1/speech-to-text",
+            "audio",
+            audio_in,
+        ),
+        (
+            "text-to-speech",
+            "/v1/text-to-speech",
+            "audio",
+            audio_out,
+        ),
+        ("ocr", "/v1/ocr", "ocr", ocr),
+        ("rerank", "/v1/rerank", "rerank", rerank),
+        ("moderations", "/v1/moderations", "moderation", moderation),
+        ("batches", "/v1/batches", "batch", 0),
+        ("files", "/v1/files", "file", 0),
+        ("models-list", "/v1/models", "models", models_total),
+    ];
+    let endpoints: Vec<serde_json::Value> = schemes
+        .iter()
+        .map(|(id, path, kind, models)| {
+            serde_json::json!({"id": id, "path": path, "kind": kind, "models": models})
+        })
+        .collect();
     let server_id = format!(
         "{:08x}",
         std::process::id() as u64 ^ (crate::server::security::now_ms() as u64)
     );
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "active": {
-                "public": public_base,
-                "local": format!("http://localhost:{}/v1", port),
-            },
-            "localServer": {
-                "id": server_id,
-                "url": format!("http://localhost:{}/v1", port),
-                "running": true,
-            },
-            "endpoints": endpoints,
-            "modelsTotal": models_total,
-            "customSystemPrompt": state.custom_system_prompt(),
-            "tunnels": [
-                {"id": "cloud-router", "label": "Cloud router", "state": "disabled",
-                 "reason": "the Rust build does not proxy through a cloud control plane"},
-                {"id": "cloudflare", "label": "Cloudflare quick tunnel", "state": "not-installed",
-                 "reason": "tunnel clients are not bundled"},
-                {"id": "tailscale", "label": "Tailscale tunnel", "state": "not-installed",
-                 "reason": "tunnel clients are not bundled"},
-                {"id": "ngrok", "label": "ngrok tunnel", "state": "needs-auth",
-                 "reason": "tunnel clients are not bundled"},
-            ],
-            "vscodeAlias": {"implemented": false,
-                            "reason": "the /api/v1/vscode/<token>/ compatibility alias is not part of the Rust build"},
-        })),
-    )
-        .into_response()
+    serde_json::json!({
+        "active": {
+            "public": public_base,
+            "local": format!("http://localhost:{}/v1", port),
+        },
+        "localServer": {
+            "id": server_id,
+            "url": format!("http://localhost:{}/v1", port),
+            "running": true,
+        },
+        "endpoints": endpoints,
+        "modelsTotal": models_total,
+        "customSystemPrompt": state.custom_system_prompt(),
+        "tunnels": [
+            {"id": "cloud-router", "label": "Cloud router", "state": "disabled",
+             "reason": "the Rust build does not proxy through a cloud control plane"},
+            {"id": "cloudflare", "label": "Cloudflare quick tunnel", "state": "not-installed",
+             "reason": "tunnel clients are not bundled"},
+            {"id": "tailscale", "label": "Tailscale tunnel", "state": "not-installed",
+             "reason": "tunnel clients are not bundled"},
+            {"id": "ngrok", "label": "ngrok tunnel", "state": "needs-auth",
+             "reason": "tunnel clients are not bundled"},
+        ],
+        "vscodeAlias": {"implemented": false,
+                        "reason": "the /api/v1/vscode/<token>/ compatibility alias is not part of the Rust build"},
+    })
 }
 
 /// `POST /v1/settings/custom-system-prompt` — set (or clear) the gateway-wide
@@ -6354,6 +6933,53 @@ mod observability_tests {
             routes[1]["route"], "(unknown)",
             "pre-endpoint rows stay visible"
         );
+        // Resource-id endpoints collapse to one templated route, however
+        // many distinct ids the sample carries.
+        let mut resource_rows: Vec<_> = (0..50u128)
+            .map(|i| {
+                let mut r = row(i, "alpha", 200, 5);
+                r.endpoint = format!("/v1/files/file-{i}/content");
+                r
+            })
+            .collect();
+        let mut batch = row(99, "alpha", 200, 5);
+        batch.endpoint = "/v1/batches/batch-xyz/cancel".into();
+        resource_rows.push(batch);
+        let routes = route_latency(&resource_rows);
+        assert_eq!(routes.len(), 2, "ids must not mint routes: {routes:?}");
+        assert_eq!(routes[0]["route"], "/v1/files/{id}/content");
+        assert_eq!(routes[0]["requests"], 50);
+        assert_eq!(routes[1]["route"], "/v1/batches/{id}/cancel");
+        assert_eq!(
+            crate::state::route_label("uploads/up-1/parts"),
+            "uploads/{id}/parts"
+        );
+        assert_eq!(
+            crate::state::route_label("/v1/videos/generations"),
+            "/v1/videos/generations"
+        );
+        assert_eq!(
+            crate::state::route_label("/v1/videos/vid-1"),
+            "/v1/videos/{id}"
+        );
+        assert_eq!(
+            crate::state::route_label("/v1/chat/completions"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(crate::state::route_label("/v1/files"), "/v1/files");
+        assert_eq!(
+            crate::state::model_label("openai/files/file-1/content"),
+            "openai/files/{id}/content"
+        );
+        assert_eq!(
+            crate::state::model_label("openai/videos/generations"),
+            "openai/videos/generations"
+        );
+        assert_eq!(crate::state::model_label("openai/gpt-5"), "openai/gpt-5");
+        assert_eq!(
+            crate::state::model_label("openrouter/meta-llama/llama-3"),
+            "openrouter/meta-llama/llama-3"
+        );
         assert_eq!(percentile_ms(&[], 95), 0);
         assert_eq!(latency_summary(vec![])["sampled"], 0);
         assert_eq!(latency_summary(vec![10, 20, 30])["avg_ms"], 20);
@@ -6477,7 +7103,7 @@ mod combo_log_filter_tests {
 
 #[cfg(test)]
 mod combo_attribution_tests {
-    use super::combo_hit;
+    use super::{combo_hit, legacy_entries_by_combo, resolve_once_per_name};
     use crate::state::RequestLogEntry;
 
     fn entry(model: &str, combo: Option<&str>, combo_known: bool) -> RequestLogEntry {
@@ -6569,6 +7195,93 @@ mod combo_attribution_tests {
             !combo_hit(&qualified, "unrelated", &[], &["other".into()]),
             "spurious legacy hit"
         );
+    }
+
+    /// The once-per-call legacy index must credit exactly the rows
+    /// the old per-combo `combo_hit` scan did, in the same ring
+    /// order, once per combo — across overlapping combos, repeated
+    /// providers/models, slash-bearing and empty providers, and
+    /// exact name/model/provider matches. Known rows are carried
+    /// by the cumulative counters and never grouped.
+    #[test]
+    fn legacy_index_matches_per_combo_scan() {
+        // (name, providers, models)
+        let definitions: Vec<(String, Vec<String>, Vec<String>)> = vec![
+            (
+                "alpha".into(),
+                vec!["prov".into(), "prov".into(), "a/b".into()],
+                vec!["model".into(), "model".into()],
+            ),
+            ("beta".into(), vec!["prov".into()], vec!["alpha".into()]),
+            ("gamma".into(), vec![String::new()], vec![]),
+            ("prov/model".into(), vec![], vec![]),
+            ("delta".into(), vec!["a".into()], vec!["prov".into()]),
+        ];
+        let combos: Vec<(&str, &[String], &[String])> = definitions
+            .iter()
+            .map(|(name, providers, models)| {
+                (name.as_str(), providers.as_slice(), models.as_slice())
+            })
+            .collect();
+        let models = [
+            "prov/model", // provider prefix, name, and declared-provider exacts
+            "model",      // declared model
+            "alpha",      // combo name + another combo's declared model
+            "a/b/c",      // slash-bearing provider prefix + plain provider prefix
+            "a/x",        // plain provider prefix only
+            "prov",       // exact provider + declared model
+            "/x",         // empty provider prefix
+            "",           // exact empty provider
+            "unrelated",
+            "provx/model", // provider name is not a slash-prefix
+        ];
+        let mut rows: Vec<RequestLogEntry> = models
+            .iter()
+            .enumerate()
+            .map(|(i, model)| {
+                let mut e = entry(model, None, false);
+                e.ts_ms = i as u128;
+                e
+            })
+            .collect();
+        // A known row naming a combo must not be grouped as legacy.
+        let mut known = entry("prov/model", Some("alpha"), true);
+        known.ts_ms = 99;
+        rows.push(known);
+        let legacy: Vec<&RequestLogEntry> = rows.iter().collect();
+
+        let grouped = legacy_entries_by_combo(&legacy, &combos);
+        assert_eq!(grouped.len(), combos.len());
+        for (idx, (name, providers, declared)) in definitions.iter().enumerate() {
+            let expected: Vec<u128> = rows
+                .iter()
+                .filter(|e| !e.combo_known && combo_hit(e, name, providers, declared))
+                .map(|e| e.ts_ms)
+                .collect();
+            let actual: Vec<u128> = grouped[idx].iter().map(|e| e.ts_ms).collect();
+            assert_eq!(actual, expected, "combo {name}");
+        }
+    }
+
+    /// Duplicate combo names in studio resolve once per distinct
+    /// name; every occurrence still maps to that one chain.
+    #[test]
+    fn duplicate_names_resolve_once() {
+        let names: Vec<String> = ["alpha", "beta", "alpha", "alpha", "gamma", "beta"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let calls = std::cell::Cell::new(0usize);
+        let resolved = resolve_once_per_name(&names, |name| {
+            calls.set(calls.get() + 1);
+            format!("chain-{name}")
+        });
+        assert_eq!(calls.get(), 3, "one resolution per distinct name");
+        assert_eq!(resolved.len(), 3);
+        for name in &names {
+            assert_eq!(resolved[name.as_str()].as_str(), format!("chain-{name}"));
+        }
+        assert!(resolve_once_per_name(&[], |name: &str| name.to_string()).is_empty());
     }
 }
 
@@ -6880,6 +7593,89 @@ mod asset_response_tests {
             );
         }
         assert!(!is_dashboard_route("no-such-section"));
+    }
+
+    #[test]
+    fn legacy_preset_migration_drops_control_and_bidi_names() {
+        // cleanPresets must mirror the gateway's validate_stored_name
+        // rejection (control + bidi-override characters) like it
+        // already mirrors the built-in-name block: a legacy local
+        // preset carrying one otherwise fails the one migration
+        // PATCH forever instead of dropping with the local copy kept.
+        let from = APP_JS
+            .find("const cleanPresets")
+            .expect("app.js cleanPresets marker moved; update this test");
+        let block = &APP_JS[from..];
+        let block = &block[..block
+            .find("const patchRaw")
+            .expect("app.js patchRaw marker moved; update this test")];
+        for range in [
+            "\\u0000-\\u001f",
+            "\\u007f-\\u009f",
+            "\\u202a-\\u202e",
+            "\\u2066-\\u2069",
+        ] {
+            assert!(
+                block.contains(range),
+                "cleanPresets must drop preset names matching {range}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_migration_drops_lone_surrogate_strings() {
+        // JSON.parse of a legacy localStorage copy preserves lone
+        // surrogates and JSON.stringify re-emits the \udXXX escape,
+        // but serde_json rejects it in the PATCH body parse, so one
+        // such string deep in preset settings (or a preset name, nav
+        // id, or default combo) failed the whole migration PATCH on
+        // every load. The cleaners must drop the entry instead,
+        // keeping the local copy for recovery.
+        let from = APP_JS
+            .find("const hasLoneSurrogate")
+            .expect("app.js hasLoneSurrogate marker moved; update this test");
+        let block = &APP_JS[from..];
+        let block = &block[..block
+            .find("const patch = (partial)")
+            .expect("app.js patch marker moved; update this test")];
+        for marker in [
+            "0xd800",
+            "0xdbff",
+            "0xdc00",
+            "0xdfff",
+            "hasLoneSurrogate(id)",
+            "hasLoneSurrogate(name)",
+            "hasLoneSurrogate(settings)",
+            "hasLoneSurrogate(prefs.default_combo)",
+        ] {
+            assert!(
+                block.contains(marker),
+                "legacy migration must drop lone-surrogate strings: missing {marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_migration_drops_overdeep_preset_settings() {
+        // Preset settings nested past serde_json's 128-container
+        // recursion limit (whole PATCH body, wrapper included) pass
+        // cleanPresets' size check at a few hundred bytes, then the
+        // gateway body parse rejects the one migration PATCH on
+        // every load. cleanPresets must drop the entry instead,
+        // keeping the local copy for recovery.
+        let from = APP_JS
+            .find("const settingsTooDeep")
+            .expect("app.js settingsTooDeep marker moved; update this test");
+        let block = &APP_JS[from..];
+        let block = &block[..block
+            .find("const patch = (partial)")
+            .expect("app.js patch marker moved; update this test")];
+        for marker in ["depth > 120", "settingsTooDeep(settings)"] {
+            assert!(
+                block.contains(marker),
+                "legacy migration must drop over-deep preset settings: missing {marker}"
+            );
+        }
     }
 
     #[test]
@@ -7203,8 +7999,60 @@ mod asset_response_tests {
 
 #[cfg(test)]
 mod free_tier_models_tests {
-    use super::free_tier_models;
+    use super::{free_tier_models, provider_catalog_body};
+    use crate::state::AppState;
     use std::collections::HashSet;
+
+    #[test]
+    fn catalog_alias_spelled_hide_unlists_plain_search_row() {
+        // Only the alias spelling is connected and hides `search`:
+        // the plain `tavily` catalog row matches no connection and
+        // falls back to registry seeds, which must not re-advertise
+        // the refused surface. An unhidden search provider keeps it.
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (id, provider, hidden) in [
+            ("conn-t", "tavily-search", vec!["search".to_string()]),
+            ("conn-e", "exa", Vec::new()),
+        ] {
+            state
+                .provider_connections
+                .upsert(crate::server::providers_admin::ProviderConnection {
+                    id: id.into(),
+                    provider: provider.into(),
+                    enabled: true,
+                    hidden_models: hidden,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let body = provider_catalog_body(&state);
+        let models_of = |want: &str| -> Vec<String> {
+            body["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == want)
+                .unwrap_or_else(|| panic!("missing {want} catalog row"))["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_string))
+                .collect()
+        };
+        assert!(
+            !models_of("tavily")
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("search")),
+            "plain row must not advertise alias-hidden search"
+        );
+        assert!(
+            !models_of("tavily-search")
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("search"))
+        );
+        assert!(models_of("exa").iter().any(|m| m == "search"));
+    }
 
     #[test]
     fn only_free_models_survive() {
@@ -7235,7 +8083,7 @@ mod free_tier_models_tests {
 
 #[cfg(test)]
 mod combo_usage_tests {
-    use super::combo_usage_json;
+    use super::{combo_usage_index, combo_usage_json};
     use crate::server::combos_admin::{ComboTarget, ManagedCombo};
     use crate::state::AppState;
 
@@ -7291,6 +8139,104 @@ mod combo_usage_tests {
             .iter()
             .map(|value| value.as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn combo_usage_index_matches_single_calls_and_snapshots_definitions() {
+        // Batch regression: one index judging many providers must
+        // return exactly what per-provider `combo_usage_json`
+        // calls returned — same pin/subset verdicts, same sorted
+        // combo order — and must judge from the definitions as
+        // they stood when the index was built, not rescan the
+        // store per query.
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (id, provider) in [("conn-b", "openai"), ("conn-c", "groq")] {
+            state
+                .provider_connections
+                .upsert(crate::server::providers_admin::ProviderConnection {
+                    id: id.into(),
+                    provider: provider.into(),
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        // Nested: outer pin conn-c over an inner subset naming
+        // conn-c — only conn-c of groq can serve alpha/inner.
+        store(
+            &state,
+            "inner",
+            vec![target("groq/llama", None, &["conn-c", "conn-d"])],
+        );
+        store(
+            &state,
+            "alpha",
+            vec![target("inner", Some("conn-c"), &[])],
+        );
+        // Direct pin and direct subset on openai.
+        store(
+            &state,
+            "zeta",
+            vec![target("openai/gpt-4o", Some("conn-b"), &[])],
+        );
+        store(
+            &state,
+            "beta",
+            vec![target("openai/gpt-4o-mini", None, &["conn-b", "conn-x"])],
+        );
+
+        let combo_usage = combo_usage_index(&state);
+        // Exact verdicts and order, not just batch/single parity.
+        assert_eq!(
+            combo_usage(&state, "openai", None),
+            serde_json::json!({ "count": 2, "combos": ["beta", "zeta"] })
+        );
+        assert_eq!(
+            combo_usage(&state, "groq", None),
+            serde_json::json!({ "count": 2, "combos": ["alpha", "inner"] })
+        );
+        for (provider, connection) in [
+            ("openai", None),
+            ("openai", Some("conn-b")),
+            ("openai", Some("conn-a")),
+            ("groq", None),
+            ("groq", Some("conn-c")),
+            ("groq", Some("conn-d")),
+            ("groq", Some("conn-b")),
+            ("anthropic", None),
+        ] {
+            assert_eq!(
+                combo_usage(&state, provider, connection),
+                combo_usage_json(&state, provider, connection),
+                "batch verdict diverged for {provider}/{connection:?}"
+            );
+            // A repeated query on the same index is stable: no
+            // visit budget or auto memo leaks between queries.
+            assert_eq!(
+                combo_usage(&state, provider, connection),
+                combo_usage(&state, provider, connection),
+                "batch verdict unstable for {provider}/{connection:?}"
+            );
+        }
+
+        // Snapshot: a combo stored after the index was built is
+        // invisible to it (definitions were derived once), while
+        // a fresh single call sees it.
+        store(
+            &state,
+            "late",
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        assert_eq!(
+            combo_usage(&state, "openai", None),
+            serde_json::json!({ "count": 2, "combos": ["beta", "zeta"] }),
+            "index rescanned definitions instead of using its snapshot"
+        );
+        assert!(
+            combos_for(&state, "openai", None).contains(&"late".into()),
+            "fresh single call must see the newly stored combo"
+        );
     }
 
     #[test]
@@ -7776,6 +8722,895 @@ mod combo_usage_tests {
         assert!(
             combos_for(&state, "groq", None).contains(&"outer-disabled".into()),
             "second nested disabled mirror must count"
+        );
+    }
+
+    #[test]
+    fn combo_usage_diamond_exhaustion_counts_as_used_never_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Diamond: each level repeats the level below 8 times, the
+        // leaf serves groq only. Unbounded, the top root alone is
+        // ~19M step visits for an openai query that never hits;
+        // depth/cycle rules do not bound it.
+        store(
+            &state,
+            "usage-diamond-0",
+            vec![target("groq/llama", None, &[])],
+        );
+        for level in 1..=8 {
+            store(
+                &state,
+                &format!("usage-diamond-{level}"),
+                (0..8)
+                    .map(|_| target(&format!("usage-diamond-{}", level - 1), None, &[]))
+                    .collect(),
+            );
+        }
+        let openai = combos_for(&state, "openai", None);
+        // Small roots are fully examined within the budget and
+        // accurately unused; roots the budget cannot finish count
+        // as used, so the delete warning fails safe instead of
+        // clearing an account an unexamined step may serve.
+        assert!(!openai.contains(&"usage-diamond-0".into()), "{openai:?}");
+        assert!(!openai.contains(&"usage-diamond-4".into()), "{openai:?}");
+        assert!(openai.contains(&"usage-diamond-8".into()), "{openai:?}");
+        // The groq verdict is a proven hit, found on the first
+        // descent, not budget exhaustion.
+        let groq = combos_for(&state, "groq", None);
+        assert!(groq.contains(&"usage-diamond-8".into()), "{groq:?}");
+        assert!(groq.contains(&"usage-diamond-0".into()), "{groq:?}");
+    }
+
+    #[test]
+    fn combo_usage_exact_fit_budget_still_proves_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Exactly MAX_EXPANSION_VISITS groq steps: the walk
+        // consumes the budget on its last step and still proves
+        // openai unused. One step more is unprovable and must
+        // count as used. Seeded unchecked: write-time validation
+        // caps targets well below this legacy/hand-edited shape.
+        let budget = crate::router::combo::MAX_EXPANSION_VISITS;
+        store_id(
+            &state,
+            "exact-fit",
+            "usage-exact-fit",
+            true,
+            (0..budget)
+                .map(|_| target("groq/llama", None, &[]))
+                .collect(),
+        );
+        assert!(
+            !combos_for(&state, "openai", None).contains(&"usage-exact-fit".into()),
+            "exact-fit walk must prove unused"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        store_id(
+            &state,
+            "over-budget",
+            "usage-over-budget",
+            true,
+            (0..=budget)
+                .map(|_| target("groq/llama", None, &[]))
+                .collect(),
+        );
+        assert!(
+            combos_for(&state, "openai", None).contains(&"usage-over-budget".into()),
+            "unprovable walk must count as used"
+        );
+    }
+}
+
+#[cfg(test)]
+mod provider_catalog_index_tests {
+    use super::{
+        connections_by_provider, endpoints_overview_body, free_tiers_body,
+        matching_connections, model_cooling_kind_counts, provider_catalog_body,
+        provider_quotas_body, quota_share_body, runtime_by_catalog_id,
+    };
+    use crate::server::capability_tags::{capability_tags_visible, CapabilityTagsIndex};
+    use crate::server::providers_admin::ProviderConnection;
+    use crate::state::AppState;
+
+    fn conn(id: &str, provider: &str, enabled: bool) -> ProviderConnection {
+        ProviderConnection {
+            id: id.into(),
+            provider: provider.into(),
+            enabled,
+            ..Default::default()
+        }
+    }
+
+    fn runtime(id: &str, account_count: usize) -> crate::state::ProviderRuntime {
+        crate::state::ProviderRuntime {
+            id: id.into(),
+            format: "openai".into(),
+            has_key: false,
+            in_flight: 0,
+            cooldown_ms: 0,
+            cooldown_reason: None,
+            cooldown_scope: None,
+            cooldown_model: None,
+            cooling_accounts: 0,
+            account_count,
+        }
+    }
+
+    #[test]
+    fn catalog_indexes_match_per_row_scans_and_snapshot_once() {
+        // Matching: id + canonical groups merge back into store
+        // order, exactly as the old per-row filter emitted them.
+        let connections = vec![
+            conn("a1", "anthropic", true),
+            conn("c1", "claude", false),
+            conn("a2", "anthropic", true),
+            conn("o1", "openai", true),
+        ];
+        let by_provider = connections_by_provider(&connections);
+        let ids = |rows: Vec<&ProviderConnection>| {
+            rows.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(matching_connections(&by_provider, "claude", "anthropic")),
+            ["a1", "c1", "a2"]
+        );
+        assert_eq!(
+            ids(matching_connections(&by_provider, "anthropic", "anthropic")),
+            ["a1", "a2"]
+        );
+        assert!(matching_connections(&by_provider, "nope", "nope").is_empty());
+
+        // Runtime: earliest snapshot entry wins, even when it only
+        // suffix-matches and a later entry matches exactly.
+        let runtimes = vec![
+            runtime("x-openai", 1),
+            runtime("openai", 2),
+            runtime("a-b-c", 3),
+            runtime("trail-", 4),
+        ];
+        let by_id = runtime_by_catalog_id(&runtimes);
+        for query in ["openai", "x-openai", "b-c", "c", "", "nope"] {
+            let scanned = runtimes
+                .iter()
+                .find(|r| r.id == query || r.id.ends_with(&format!("-{query}")));
+            assert_eq!(
+                by_id.get(query).copied().map(|r| r.id.as_str()),
+                scanned.map(|r| r.id.as_str()),
+                "runtime index diverged for {query:?}"
+            );
+        }
+        assert_eq!(by_id["openai"].account_count, 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+
+        // Prefixes: ambiguous legacy slugs, a custom override and
+        // a provider outside the known set all judge identically
+        // through the index and the per-query store methods.
+        let known: Vec<String> = [
+            "openai-compatible-ew",
+            "anthropic-compatible-ew",
+            "cloudflare-ai",
+            "openai",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        state
+            .provider_prefixes
+            .apply(
+                &[("cloudflare-ai".into(), Some("cfx".into()))],
+                &known,
+            )
+            .unwrap();
+        let prefixes = state.provider_prefixes.prefix_index(&known);
+        for provider in known
+            .iter()
+            .map(String::as_str)
+            .chain(["openai-compatible-zz", "anthropic", ""])
+        {
+            assert_eq!(
+                prefixes.prefix_for(provider),
+                state.provider_prefixes.prefix_for_known(provider, &known),
+                "prefix diverged for {provider:?}"
+            );
+            assert_eq!(
+                prefixes.default_prefix(provider),
+                state.provider_prefixes.default_prefix_known(provider, &known),
+                "default prefix diverged for {provider:?}"
+            );
+            assert_eq!(
+                prefixes.is_custom(provider),
+                state.provider_prefixes.is_custom(provider),
+                "custom flag diverged for {provider:?}"
+            );
+        }
+        assert_eq!(prefixes.default_prefix("openai-compatible-ew"), "openai-compatible-ew");
+        // Snapshot: a later override edit is invisible to the index.
+        state
+            .provider_prefixes
+            .apply(
+                &[("cloudflare-ai".into(), Some("cfy".into()))],
+                &known,
+            )
+            .unwrap();
+        assert_eq!(prefixes.prefix_for("cloudflare-ai"), "cfx");
+        assert_eq!(state.provider_prefixes.prefix_for("cloudflare-ai"), "cfy");
+
+        // Capability tags: discovered metadata applies in
+        // connection order (later enabled connection wins, disabled
+        // ignored), exact override beats wildcard.
+        let meta = |vision: Option<bool>, pdf: Option<bool>, tools: Option<bool>| {
+            crate::registry::ModelMetadata {
+                supports_vision: vision,
+                supports_pdf: pdf,
+                supports_tools: tools,
+                ..Default::default()
+            }
+        };
+        let mut first = conn("cap-1", "openai", true);
+        first
+            .model_metadata
+            .insert("zz-test-model-1".into(), meta(Some(true), None, Some(false)));
+        let mut second = conn("cap-2", "openai", true);
+        second
+            .model_metadata
+            .insert("zz-test-model-1".into(), meta(Some(false), Some(true), None));
+        let mut disabled = conn("cap-3", "openai", false);
+        disabled.model_metadata.insert(
+            "zz-test-model-1".into(),
+            crate::registry::ModelMetadata {
+                supports_reasoning: Some(true),
+                ..Default::default()
+            },
+        );
+        for connection in [first, second, disabled] {
+            state.provider_connections.upsert(connection).unwrap();
+        }
+        let override_row = |provider: &str, capabilities| {
+            crate::server::capability_overrides::CapabilityOverride {
+                provider: provider.into(),
+                model: "zz-test-model-1".into(),
+                capabilities,
+                updated_at_ms: 0,
+            }
+        };
+        state
+            .capability_overrides
+            .upsert(override_row(
+                "*",
+                crate::registry::ModelMetadata {
+                    supports_vision: Some(true),
+                    supports_reasoning: Some(true),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        state
+            .capability_overrides
+            .upsert(override_row(
+                "openai",
+                crate::registry::ModelMetadata {
+                    supports_tools: Some(true),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        let snapshot = state.provider_connections.all_unmasked();
+        let tag_index = CapabilityTagsIndex::new(&state, &snapshot);
+        let row = serde_json::json!({"id":"openai","serviceKinds":["llm"]});
+        let models = vec!["zz-test-model-1".to_string()];
+        assert_eq!(
+            tag_index.tags_visible("openai", Some(&row), &models, None, true),
+            ["llm", "vision", "image", "voice", "embedding", "tools", "pdf"]
+        );
+        for (provider, visible_only) in [
+            ("openai", true),
+            ("openai", false),
+            ("openai-compatible-groq", false),
+            ("groq", false),
+            ("cloudflare-ai", false),
+            ("nope", false),
+        ] {
+            assert_eq!(
+                tag_index.tags_visible(provider, Some(&row), &models, None, visible_only),
+                capability_tags_visible(&state, provider, Some(&row), &models, None, visible_only),
+                "tags diverged for {provider} visible_only={visible_only}"
+            );
+        }
+        // Snapshot: a later override edit is invisible to the index.
+        state
+            .capability_overrides
+            .upsert(override_row(
+                "openai",
+                crate::registry::ModelMetadata {
+                    supports_reasoning: Some(true),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            tag_index.tags_visible("openai", Some(&row), &models, None, true),
+            ["llm", "vision", "image", "voice", "embedding", "tools", "pdf"]
+        );
+        assert!(
+            capability_tags_visible(&state, "openai", Some(&row), &models, None, true)
+                .contains(&"reasoning".to_string()),
+            "fresh tag call must see the new override"
+        );
+
+        // Models: grouped candidates judge exactly like the store
+        // scan (synced list authoritative, hidden removed, disabled
+        // and other providers excluded).
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let mut synced = conn("synced", "openai", true);
+        synced.synced_at_ms = 1;
+        synced.synced_models = vec!["b-model".into(), "a-model".into()];
+        synced.model_list = vec!["c-model".into()];
+        synced.hidden_models = vec!["a-model".into()];
+        let mut off = conn("off", "openai", false);
+        off.model_list = vec!["disabled-model".into()];
+        let mut other = conn("other", "groq", true);
+        other.model_list = vec!["groq-model".into()];
+        for connection in [synced, off, other] {
+            state.provider_connections.upsert(connection).unwrap();
+        }
+        let snapshot = state.provider_connections.all_unmasked();
+        let by_provider = connections_by_provider(&snapshot);
+        let candidates: Vec<_> = by_provider["openai"]
+            .iter()
+            .map(|(_, c)| *c)
+            .collect();
+        assert_eq!(
+            state.models_for_provider_from("openai", &candidates),
+            ["b-model", "c-model"]
+        );
+        assert_eq!(
+            state.models_for_provider_from("openai", &candidates),
+            state.models_for_provider("openai")
+        );
+    }
+
+    #[test]
+    fn provider_catalog_body_rows_keep_order_counts_and_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let mut a1 = conn("a1", "anthropic", true);
+        a1.api_key = Some("test-key".into());
+        let c1 = conn("c1", "claude", false);
+        let a2 = conn("a2", "anthropic", true);
+        let g1 = conn("g1", "groq", false);
+        let mut ew = conn("ew1", "openai-compatible-ew", true);
+        ew.custom_kind = Some("openai".into());
+        ew.api_type = Some("embeddings".into());
+        ew.model_list = vec!["ew-model".into()];
+        for connection in [a1, c1, a2, g1, ew] {
+            state.provider_connections.upsert(connection).unwrap();
+        }
+
+        let body = provider_catalog_body(&state);
+        assert_eq!(body, provider_catalog_body(&state), "catalog body unstable");
+        let providers = body["providers"].as_array().unwrap();
+        assert_eq!(body["total"], serde_json::json!(providers.len()));
+        assert!(providers.len() > 300, "catalog rows: {}", providers.len());
+        let row = |id: &str| {
+            providers
+                .iter()
+                .find(|p| p["id"] == id)
+                .unwrap_or_else(|| panic!("no catalog row for {id}"))
+        };
+
+        // Canonical matching keeps store order across both ids.
+        let claude = row("claude");
+        assert_eq!(claude["canonicalId"], "anthropic");
+        assert_eq!(claude["connectionIds"], serde_json::json!(["a1", "c1", "a2"]));
+        assert_eq!(claude["connectionId"], "a1");
+        assert_eq!(claude["stats"]["total"], serde_json::json!(3));
+        assert_eq!(claude["stats"]["connected"], serde_json::json!(2));
+        assert_eq!(claude["hasKey"], true);
+        assert_eq!(
+            claude["models"],
+            serde_json::json!(state.models_for_provider("claude"))
+        );
+        assert_eq!(
+            row("anthropic")["connectionIds"],
+            serde_json::json!(["a1", "a2"])
+        );
+
+        // All-disabled provider: no models advertised.
+        let groq = row("groq");
+        assert_eq!(groq["models"], serde_json::json!([]));
+        assert_eq!(groq["connected"], false);
+        assert_eq!(groq["stats"]["allDisabled"], true);
+
+        // Compatible node rides the same prefix/tag indexes.
+        let nodes = body["compatibleNodes"].as_array().unwrap();
+        let node = nodes
+            .iter()
+            .find(|n| n["connectionId"] == "ew1")
+            .expect("compatible node for ew1");
+        assert_eq!(node["models"], serde_json::json!(["ew-model"]));
+        assert_eq!(node["prefix"], "ew");
+        assert_eq!(node["defaultPrefix"], "ew");
+        assert_eq!(node["customPrefix"], false);
+        assert!(
+            node["capabilityTags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "embedding"),
+            "node tags: {}",
+            node["capabilityTags"]
+        );
+    }
+
+    #[test]
+    fn free_tiers_body_rows_keep_counts_models_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let mut groq = conn("g1", "groq", true);
+        groq.synced_at_ms = 1;
+        groq.synced_models = vec!["zz:free".into(), "paid-zz".into()];
+        let cerebras = conn("c1", "cerebras", false);
+        for connection in [groq, cerebras] {
+            state.provider_connections.upsert(connection).unwrap();
+        }
+
+        let body = free_tiers_body(&state);
+        assert_eq!(body, free_tiers_body(&state), "free-tiers body unstable");
+        let tiers = body["tiers"].as_array().unwrap();
+        assert_eq!(
+            body["summary"]["freeProviders"],
+            serde_json::json!(tiers.len())
+        );
+        assert!(tiers.len() > 100, "free-tier rows: {}", tiers.len());
+        assert_eq!(body["summary"]["connected"], serde_json::json!(1));
+        assert_eq!(body["headlineTokensPerMonth"], serde_json::Value::Null);
+        let row = |id: &str| {
+            tiers
+                .iter()
+                .find(|t| t["provider"] == id)
+                .unwrap_or_else(|| panic!("no free-tier row for {id}"))
+        };
+
+        // Connected rows sort first; synced list judged through the
+        // grouped snapshot, only the free model shown.
+        assert_eq!(tiers[0]["provider"], "groq");
+        let groq = row("groq");
+        assert_eq!(groq["connected"], true);
+        assert_eq!(groq["enabledConnections"], serde_json::json!(1));
+        assert_eq!(groq["totalConnections"], serde_json::json!(1));
+        assert_eq!(groq["models"], serde_json::json!(["zz:free"]));
+        assert!(
+            groq["capabilityTags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "llm"),
+            "groq tags: {}",
+            groq["capabilityTags"]
+        );
+
+        // All-disabled: counted, not connected, no models advertised.
+        let cerebras = row("cerebras");
+        assert_eq!(cerebras["connected"], false);
+        assert_eq!(cerebras["enabledConnections"], serde_json::json!(0));
+        assert_eq!(cerebras["totalConnections"], serde_json::json!(1));
+        assert_eq!(cerebras["models"], serde_json::json!([]));
+
+        // Unconnected row still listed from the catalog/free index.
+        let openrouter = row("openrouter");
+        assert_eq!(openrouter["connected"], false);
+        assert_eq!(openrouter["totalConnections"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn provider_quotas_body_rows_keep_order_verdicts_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let mut a1 = conn("a1", "anthropic", true);
+        a1.api_key = Some("test-key-a1".into());
+        a1.synced_at_ms = 1;
+        a1.synced_models = vec!["m1".into()];
+        let mut a2 = conn("a2", "anthropic", true);
+        a2.api_key = Some("test-key-a2".into());
+        let g1 = conn("g1", "groq", false);
+        let o1 = conn("o1", "openai", true);
+        for connection in [a1, a2, g1, o1] {
+            state.provider_connections.upsert(connection).unwrap();
+        }
+        for ov in [
+            crate::server::combos_admin::QuotaOverride {
+                provider: "anthropic".into(),
+                tier: Some("paid".into()),
+                balance: Some(12.5),
+                currency: Some("USD".into()),
+                cutoff: Some(100.0),
+                ..Default::default()
+            },
+            crate::server::combos_admin::QuotaOverride {
+                provider: "zz-no-such-provider".into(),
+                cutoff: Some(5.0),
+                ..Default::default()
+            },
+        ] {
+            state.quota_overrides.try_upsert(ov).unwrap();
+        }
+
+        let body = provider_quotas_body(&state);
+        assert_eq!(body, provider_quotas_body(&state), "quotas body unstable");
+        let accounts = body["accounts"].as_array().unwrap();
+        assert_eq!(
+            body["summary"]["total"],
+            serde_json::json!(accounts.len())
+        );
+        assert_eq!(body["summary"]["disabled"], serde_json::json!(1));
+        assert_eq!(body["summary"]["unavailable"], serde_json::json!(1));
+        assert_eq!(body["summary"]["unknown"], serde_json::json!(1));
+        assert!(
+            body["summary"]["healthy"].as_u64().unwrap() >= 2,
+            "summary: {}",
+            body["summary"]
+        );
+        // Connection rows keep store order; the override-only row
+        // renders last, after any key-only rows.
+        let ids: Vec<_> = accounts
+            .iter()
+            .filter_map(|a| a["connectionId"].as_str())
+            .collect();
+        assert_eq!(ids, ["a1", "a2", "g1", "o1"]);
+        assert_eq!(
+            accounts.last().unwrap()["provider"],
+            "zz-no-such-provider"
+        );
+        let row = |id: &str| {
+            accounts
+                .iter()
+                .find(|a| a["connectionId"] == id)
+                .unwrap_or_else(|| panic!("no quota row for {id}"))
+        };
+
+        // Siblings share the grouped count and the override row.
+        for id in ["a1", "a2"] {
+            let account = row(id);
+            assert_eq!(account["verdict"], "available", "{id}: {account}");
+            assert_eq!(account["severity"], "healthy");
+            assert_eq!(account["sharedAccountCount"], serde_json::json!(2));
+            assert_eq!(account["cutoff"], serde_json::json!(100.0));
+            assert_eq!(account["tier"], "paid");
+            assert_eq!(account["balance"], serde_json::json!(12.5));
+            assert_eq!(account["concurrent"], serde_json::json!(0));
+            assert_eq!(account["cooldownMs"], serde_json::json!(0));
+        }
+        let groq = row("g1");
+        assert_eq!(groq["verdict"], "disabled");
+        assert_eq!(groq["severity"], "disabled");
+        assert_eq!(groq["sharedAccountCount"], serde_json::json!(1));
+        assert_eq!(groq["cutoff"], serde_json::Value::Null);
+        assert_eq!(groq["tier"], "unknown");
+        let openai = row("o1");
+        assert_eq!(openai["verdict"], "no-credential");
+        assert_eq!(openai["severity"], "unavailable");
+        assert_eq!(openai["sharedAccountCount"], serde_json::json!(1));
+
+        let orphan = accounts.last().unwrap();
+        assert_eq!(orphan["verdict"], "not-connected");
+        assert_eq!(orphan["severity"], "unknown");
+        assert_eq!(orphan["cutoff"], serde_json::json!(5.0));
+    }
+    #[test]
+    fn endpoints_overview_body_counts_match_per_row_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let meta = |kind: &str, input: &[&str], output: &[&str]| crate::registry::ModelMetadata {
+            kind: Some(kind.into()),
+            input: Some(input.iter().map(|v| v.to_string()).collect()),
+            output: Some(output.iter().map(|v| v.to_string()).collect()),
+            supports_vision: Some(input.contains(&"image")),
+            ..Default::default()
+        };
+        let mut a1 = conn("a1", "openai", true);
+        a1.api_key = Some("test-key-a1".into());
+        a1.synced_at_ms = 1;
+        a1.synced_models = ["m1", "m2", "m3", "m4", "m5"]
+            .iter()
+            .map(|m| m.to_string())
+            .collect();
+        a1.model_metadata
+            .insert("m1".into(), meta("chat", &["text"], &["text"]));
+        a1.model_metadata
+            .insert("m2".into(), meta("embedding", &["text"], &["embedding"]));
+        a1.model_metadata
+            .insert("m3".into(), meta("image", &["text", "image"], &["image"]));
+        a1.model_metadata
+            .insert("m4".into(), meta("transcription", &["audio"], &["text"]));
+        a1.model_metadata
+            .insert("m5".into(), meta("video", &["text"], &["video"]));
+        // Sibling judged later in connection order: its metadata
+        // re-kinds m2, so the indexed capabilities must apply it
+        // after a1's, exactly as the per-model scan did.
+        let mut a2 = conn("a2", "openai", true);
+        a2.api_key = Some("test-key-a2".into());
+        a2.synced_at_ms = 1;
+        a2.model_metadata
+            .insert("m2".into(), meta("rerank", &["text"], &["rerank"]));
+        // Disabled: neither connected nor a metadata source.
+        let mut g1 = conn("g1", "groq", false);
+        g1.api_key = Some("test-key-g1".into());
+        g1.synced_at_ms = 1;
+        g1.synced_models = vec!["m6".into()];
+        g1.model_metadata
+            .insert("m6".into(), meta("embedding", &["text"], &["embedding"]));
+        for connection in [a1, a2, g1] {
+            state.provider_connections.upsert(connection).unwrap();
+        }
+        crate::server::admin::refresh_account_pool(&state, "openai");
+        crate::server::admin::refresh_account_pool(&state, "groq");
+        assert_eq!(state.models_for_provider("openai").len(), 5);
+        assert_eq!(
+            state.capabilities_for_model("openai", "m2").kind.as_deref(),
+            Some("rerank")
+        );
+
+        let body = endpoints_overview_body(&state, "http://example.test/v1".into(), 20129);
+        // localServer.id is time-derived; every other field is stable.
+        let again = endpoints_overview_body(&state, "http://example.test/v1".into(), 20129);
+        assert_eq!(body["endpoints"], again["endpoints"]);
+        assert_eq!(body["modelsTotal"], again["modelsTotal"]);
+        assert_eq!(body["active"]["public"], "http://example.test/v1");
+        assert_eq!(body["active"]["local"], "http://localhost:20129/v1");
+
+        // Expected counts by the old per-row scans, recomputed
+        // here: registry walk with a linear connected scan,
+        // models judged per provider, capabilities per model,
+        // then a fresh filter pass per scheme.
+        let connected: Vec<String> = state
+            .provider_runtime_snapshot()
+            .into_iter()
+            .filter(|p| p.has_key)
+            .map(|p| p.id)
+            .collect();
+        assert!(connected.contains(&"openai".to_string()), "{connected:?}");
+        assert!(!connected.contains(&"groq".to_string()), "{connected:?}");
+        let models_total = state
+            .registry
+            .ids()
+            .iter()
+            .filter(|id| connected.contains(id))
+            .flat_map(|id| state.models_for_provider(id))
+            .count();
+        assert_eq!(body["modelsTotal"], serde_json::json!(models_total));
+        assert!(models_total >= 5);
+        let caps: Vec<_> = connected
+            .iter()
+            .flat_map(|id| {
+                state
+                    .models_for_provider(id)
+                    .into_iter()
+                    .map(|m| state.capabilities_for_model(id, &m))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let kind_count = |kind: &str| {
+            caps.iter()
+                .filter(|c| c.kind.as_deref() == Some(kind))
+                .count()
+        };
+        let output_count = |out: &str| {
+            caps.iter()
+                .filter(|c| c.output.iter().any(|o| o == out) || c.kind.as_deref() == Some(out))
+                .count()
+        };
+        let input_count = |inp: &str| {
+            caps.iter()
+                .filter(|c| c.input.iter().any(|i| i == inp))
+                .count()
+        };
+        let chat_models = caps
+            .iter()
+            .filter(|c| match c.kind.as_deref() {
+                Some("chat") => true,
+                Some(_) => false,
+                None => c.output.is_empty() || c.output.iter().any(|o| o == "text"),
+            })
+            .count();
+        let edit_count = caps
+            .iter()
+            .filter(|c| {
+                c.input.iter().any(|i| i == "image") && c.output.iter().any(|o| o == "image")
+            })
+            .count();
+        let expected: std::collections::HashMap<&str, usize> = [
+            ("chat", chat_models),
+            ("responses", chat_models),
+            ("completions", chat_models),
+            ("messages", chat_models),
+            ("embeddings", kind_count("embedding")),
+            ("images-generations", output_count("image")),
+            ("images-edits", edit_count),
+            ("audio-transcriptions", input_count("audio")),
+            ("audio-speech", output_count("audio")),
+            ("music-generations", kind_count("music")),
+            ("videos", output_count("video")),
+            ("videos-generations", output_count("video")),
+            ("search", kind_count("search")),
+            ("count-tokens", chat_models),
+            ("images-upscale", edit_count),
+            ("audio-translations", input_count("audio")),
+            ("speech-to-text", input_count("audio")),
+            ("text-to-speech", output_count("audio")),
+            ("ocr", kind_count("ocr")),
+            ("rerank", kind_count("rerank")),
+            ("moderations", kind_count("moderation")),
+            ("batches", 0),
+            ("files", 0),
+            ("models-list", models_total),
+        ]
+        .into_iter()
+        .collect();
+        let endpoints = body["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), expected.len());
+        for row in endpoints {
+            let id = row["id"].as_str().unwrap();
+            assert_eq!(
+                row["models"],
+                serde_json::json!(expected[id]),
+                "endpoint {id} count diverged: {row}"
+            );
+        }
+        // The fixture's own contribution is in there: rerank from
+        // the sibling re-kind, one image edit, one audio input,
+        // one video; the disabled groq embedding is not.
+        assert!(expected["rerank"] >= 1);
+        assert!(expected["images-edits"] >= 1);
+        assert!(expected["audio-transcriptions"] >= 1);
+        assert!(expected["videos"] >= 1);
+    }
+
+    #[test]
+    fn stats_and_quota_share_counts_match_old_per_row_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Synced sibling pair: authoritative list, a model hidden
+        // by each sibling, duplicates across siblings.
+        let mut a1 = conn("a1", "openai", true);
+        a1.api_key = Some("test-key-a1".into());
+        a1.synced_at_ms = 1;
+        a1.synced_models = vec!["b-model".into(), "a-model".into()];
+        a1.model_list = vec!["c-model".into()];
+        a1.hidden_models = vec!["a-model".into()];
+        let mut a2 = conn("a2", "openai", true);
+        a2.api_key = Some("test-key-a2".into());
+        a2.model_list = vec!["d-model".into(), "b-model".into()];
+        a2.hidden_models = vec!["d-model".into()];
+        // Unsynced provider keeps registry seeds plus its declared
+        // model; the disabled synced sibling (which would make
+        // the list authoritative and hide the declared model)
+        // must stay ignored.
+        let mut g1 = conn("g1", "groq", true);
+        g1.api_key = Some("test-key-g1".into());
+        g1.model_list = vec!["zz-groq-model".into()];
+        let mut g2 = conn("g2", "groq", false);
+        g2.synced_at_ms = 1;
+        g2.synced_models = vec!["disabled-only".into()];
+        g2.hidden_models = vec!["zz-groq-model".into()];
+        for connection in [a1, a2, g1, g2] {
+            state.provider_connections.upsert(connection).unwrap();
+        }
+
+        // Stats model total: grouped counts, in list order with
+        // the repeat counted again, against the old per-provider
+        // models_for_provider scan (connectionless and unknown
+        // providers included).
+        let providers: Vec<String> = ["openai", "groq", "claude", "zz-nope", "openai"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let expected: Vec<usize> = providers
+            .iter()
+            .map(|id| state.models_for_provider(id).len())
+            .collect();
+        assert_eq!(expected[0], 2, "synced/hidden fixture: {expected:?}");
+        assert!(expected[1] > 1, "registry seeds kept: {expected:?}");
+        assert_eq!(state.model_counts_for_providers(&providers), expected);
+        assert_eq!(
+            state.model_counts_for_providers(&providers).iter().sum::<usize>(),
+            expected.iter().sum::<usize>()
+        );
+        assert!(state.model_counts_for_providers(&[]).is_empty());
+
+        // Stats circuit kinds: one pass against the three old
+        // count_kind filter passes, unknown kind counted nowhere.
+        let cooling_row = |kind: &'static str| crate::router::circuit::ModelCooldownRow {
+            provider: "openai".into(),
+            model: "b-model".into(),
+            kind,
+            connection_id: None,
+            cooldown_remaining_ms: 1,
+        };
+        let rows = vec![
+            cooling_row("model-cooldown"),
+            cooling_row("model-ban"),
+            cooling_row("account-model-cooldown"),
+            cooling_row("model-cooldown"),
+            cooling_row("model-ban"),
+            cooling_row("model-ban"),
+            cooling_row("zz-unknown-kind"),
+        ];
+        let count_kind = |kind: &str| rows.iter().filter(|r| r.kind == kind).count();
+        assert_eq!(
+            model_cooling_kind_counts(&rows),
+            (
+                count_kind("model-cooldown"),
+                count_kind("account-model-cooldown"),
+                count_kind("model-ban"),
+            )
+        );
+        assert_eq!(model_cooling_kind_counts(&rows), (2, 1, 3));
+        assert_eq!(model_cooling_kind_counts(&[]), (0, 0, 0));
+
+        // Quota share: indexed live lookup against the old
+        // per-override linear find, unknown provider included;
+        // whole body recomputed the old way.
+        for ov in [
+            crate::server::combos_admin::QuotaOverride {
+                provider: "openai".into(),
+                rpm: Some(120),
+                concurrent: Some(3),
+                tier: Some("paid".into()),
+                ..Default::default()
+            },
+            crate::server::combos_admin::QuotaOverride {
+                provider: "groq".into(),
+                ..Default::default()
+            },
+            crate::server::combos_admin::QuotaOverride {
+                provider: "zz-nope".into(),
+                rpm: Some(60),
+                ..Default::default()
+            },
+        ] {
+            state.quota_overrides.try_upsert(ov).unwrap();
+        }
+        let overrides = state.quota_overrides.list();
+        let live = state.provider_runtime_snapshot();
+        let keys = state.api_keys.list();
+        let now_ms = crate::server::security::now_ms();
+        let enabled_keys = keys.iter().filter(|k| k.is_active_at(now_ms)).count();
+        let shares: Vec<serde_json::Value> = overrides
+            .iter()
+            .map(|o| {
+                let rt = live.iter().find(|p| p.id == o.provider);
+                let rpm = o.rpm.unwrap_or(crate::router::circuit::DEFAULT_RPM);
+                serde_json::json!({
+                    "provider": o.provider,
+                    "sharedRpm": rpm,
+                    "windowHits": state.rate.hit_count(&o.provider) as u64,
+                    "keysInPool": enabled_keys,
+                    "perKeyRpm": rpm.checked_div(enabled_keys as u64).unwrap_or(rpm),
+                    "concurrent": o.concurrent.unwrap_or(6),
+                    "inFlight": rt.map(|p| p.in_flight).unwrap_or(0),
+                    "cooldownMs": rt.map(|p| p.cooldown_ms).unwrap_or(0),
+                    "cooldownReason": rt.and_then(|p| p.cooldown_reason.clone()),
+                    "tier": o.tier.clone().unwrap_or_else(|| "unknown".into()),
+                })
+            })
+            .collect();
+        assert_eq!(shares.len(), 3);
+        assert_eq!(
+            quota_share_body(&state),
+            serde_json::json!({
+                "shares": shares,
+                "enabledKeys": enabled_keys,
+                "totalKeys": keys.len(),
+                "note": "the Rust gateway applies one shared budget per provider (rpm + concurrency); per-key split is advisory",
+            })
         );
     }
 }

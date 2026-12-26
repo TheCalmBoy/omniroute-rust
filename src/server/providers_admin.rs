@@ -421,6 +421,13 @@ impl<'de> Deserialize<'de> for ConnectionExtras {
     }
 }
 
+/// Ceiling for a per-connection request timeout: the same 1h bound
+/// settings validation puts on the global `request_timeout_ms`. The
+/// override had a floor but no ceiling, so a stored/imported
+/// `u64::MAX` became a reqwest timeout that effectively never fires
+/// and pinned the account/concurrency slot on a hung upstream.
+pub const MAX_CONNECTION_TIMEOUT_MS: u64 = 3_600_000;
+
 impl ConnectionExtras {
     pub fn is_empty(&self) -> bool {
         self.headers.is_empty() && self.timeout_ms.is_none() && self.probe_model.is_none()
@@ -446,7 +453,10 @@ impl ConnectionExtras {
                 })
             })
             .collect();
-        self.timeout_ms = self.timeout_ms.filter(|t| *t > 0);
+        self.timeout_ms = self
+            .timeout_ms
+            .filter(|t| *t > 0)
+            .map(|t| t.min(MAX_CONNECTION_TIMEOUT_MS));
         self.probe_model = self
             .probe_model
             .map(|m| m.trim().to_string())
@@ -485,12 +495,13 @@ pub fn effective_headers(extras: &ConnectionExtras) -> Vec<(String, String)> {
 
 /// `None`/0 means "inherit the global ceiling". Anything else is clamped to a
 /// 1s floor so a typo like `1` cannot turn every upstream call into an instant
-/// failure.
+/// failure, and to `MAX_CONNECTION_TIMEOUT_MS` so a legacy/imported value
+/// that never passed `normalized` cannot disable the timeout entirely.
 pub fn effective_timeout_ms(extras: &ConnectionExtras, global_timeout_ms: u64) -> u64 {
     extras
         .timeout_ms
         .filter(|t| *t > 0)
-        .map(|t| t.max(1_000))
+        .map(|t| t.clamp(1_000, MAX_CONNECTION_TIMEOUT_MS))
         .unwrap_or(global_timeout_ms)
 }
 
@@ -542,21 +553,9 @@ pub(crate) fn classify_host(host: &str) -> bool {
         .trim_matches(|c| c == '[' || c == ']')
         .trim_end_matches('.');
     let lower = h.to_ascii_lowercase();
-    // Internal name classes: single-label names resolve through search
-    // domains / mDNS / hosts files, never public DNS; the suffix list is
-    // the LAN/corporate/metadata spellings resolvers treat as internal.
-    if !lower.contains('.')
-        || lower == "metadata.google"
-        || lower == "metadata.google.internal"
-        || [
-            ".localhost", ".local", ".localdomain", ".home.arpa", ".lan",
-            ".home", ".corp", ".internal", ".intranet", ".private",
-        ]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-    {
-        return false;
-    }
+    // IP literals are judged before the name gate below: a public IPv6
+    // literal (2606:4700:4700::1111) contains no dot, so the single-label
+    // name rule would reject it as an internal name before parsing.
     if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
         return is_publicly_routable_ipv4(ip.octets());
     }
@@ -602,6 +601,21 @@ pub(crate) fn classify_host(host: &str) -> bool {
         // Only global unicast 2000::/3 is public; everything else
         // (site-local fec0::/10, benchmarking, discard, ...) is not.
         return (segs[0] & 0xe000) == 0x2000;
+    }
+    // Internal name classes: single-label names resolve through search
+    // domains / mDNS / hosts files, never public DNS; the suffix list is
+    // the LAN/corporate/metadata spellings resolvers treat as internal.
+    if !lower.contains('.')
+        || lower == "metadata.google"
+        || lower == "metadata.google.internal"
+        || [
+            ".localhost", ".local", ".localdomain", ".home.arpa", ".lan",
+            ".home", ".corp", ".internal", ".intranet", ".private",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        return false;
     }
     // Numeric host spellings are classic SSRF bypasses: a bare integer
     // ("2130706433" == 127.0.0.1), hex ("0x7f000001", "0x7f.1"), and
@@ -694,15 +708,20 @@ pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String
 }
 
 /// Validate an OAuth token endpoint. Same rules as a base URL, but
-/// the internal-address refusal names `allowInternalTokenUrl` — the
-/// separate opt-in that actually governs token URLs — instead of
-/// `allow_internal`, which the operator may already have set.
+/// errors name `tokenUrl`, and the internal-address refusal names
+/// `allowInternalTokenUrl` — the separate opt-in that actually governs
+/// token URLs — instead of `allow_internal`, which the operator may
+/// already have set.
 pub fn validate_token_url(url: &str, policy: SsrfPolicy) -> Result<String, String> {
     validate_base_url(url, policy).map_err(|e| {
-        e.replace(
+        let e = e.replace(
             "set allow_internal to reach it deliberately",
             "set allowInternalTokenUrl to reach it deliberately (allowInternal covers the base URL only, never the token endpoint)",
-        )
+        );
+        match e.strip_prefix("base_url") {
+            Some(rest) => format!("tokenUrl{rest}"),
+            None => e,
+        }
     })
 }
 
@@ -1015,6 +1034,111 @@ pub struct ProviderConnectionStore {
 }
 
 
+fn clear_blank(field: &mut Option<String>) {
+    if field.as_deref().is_some_and(|v| v.trim().is_empty()) {
+        *field = None;
+    }
+}
+
+/// Blank OAuth token/project fields clear to `None`, matching
+/// `apply_connection`: a `Some("")`/whitespace token otherwise reads
+/// as a credential to `is_some()` consumers, and a blank project id
+/// shadows the metadata fallback. Shared by load/reload and by
+/// `update_oauth` as the storage choke point; the token-response
+/// layer (`apply_token_response`) preserves a stored refresh token
+/// when a rotation returns it blank/absent, so a blank reaching
+/// `update_oauth` is an explicit clear, not a rotation. Non-blank
+/// values are kept verbatim, never trimmed.
+fn normalize_blank_oauth(oauth: &mut crate::oauth::OAuthCredentials) {
+    oauth.clear_blank_fields();
+}
+
+/// Blank sibling fields loaded from disk clear to `None`, matching
+/// `apply_connection` (and its proxy/search normalization): a stored
+/// blank api key reads as a credential, a blank base URL / api type /
+/// chat path shadows the registry defaults, a blank account id
+/// shadows the base-URL account parse, blank proxy/search values
+/// are neither direct egress nor a search tag, and a blank
+/// `custom_kind` declares no protocol yet persists and re-diffs as
+/// if it did. In-memory only at load: rewriting the file here would
+/// bypass `persist`'s unknown-field guard and could drop future
+/// fields, so the normalized rows reach disk on the next guarded
+/// persist (and re-normalize on every load until then).
+fn normalize_blank_connection_fields(connections: &mut [ProviderConnection]) {
+    for conn in connections.iter_mut() {
+        for field in [
+            &mut conn.custom_kind,
+            &mut conn.api_key,
+            &mut conn.base_url,
+            &mut conn.api_type,
+            &mut conn.chat_path,
+            &mut conn.account_id,
+            &mut conn.proxy_url,
+            &mut conn.search_provider,
+        ] {
+            clear_blank(field);
+        }
+        normalize_blank_oauth(&mut conn.oauth);
+    }
+}
+
+/// On-disk connection fields this build knows (both spellings).
+/// Shared by `persist` and the boot rewrites so the unknown-field
+/// guard cannot drift between them.
+const CONNECTION_KNOWN_FIELDS: &[&str] = &[
+    "oauth", "id", "provider", "custom_kind", "customKind", "name",
+    "api_key", "apiKey", "base_url", "baseUrl", "allow_internal",
+    "allowInternal", "allow_internal_inferred", "allowInternalInferred",
+    "allow_internal_token_url", "allowInternalTokenUrl", "api_type",
+    "apiType", "force_responses_upstream",
+    "_omnirouteForceResponsesUpstream", "chat_path", "chatPath",
+    "search_provider", "searchProvider", "account_id", "accountId",
+    "proxy_url", "proxyUrl", "requires_plain_string_content",
+    "requiresPlainStringContent", "model_list", "models",
+    "synced_models", "model_metadata", "synced_at_ms",
+    "hidden_models", "enabled", "priority", "created_at_ms",
+    "free_lane_account", "freeLaneAccount",
+];
+const OAUTH_KNOWN_FIELDS: &[&str] = &[
+    "access_token", "accessToken", "refresh_token", "refreshToken",
+    "id_token", "idToken", "expires_at", "expiresAt", "project_id",
+    "projectId", "provider_specific_data", "providerSpecificData",
+];
+/// On-disk extras fields this build knows (both spellings), plus the
+/// `headers[]` entry fields.
+const EXTRAS_KNOWN_FIELDS: &[&str] = &[
+    "headers", "timeout_ms", "timeoutMs", "probe_model", "probeModel",
+];
+const HEADER_KNOWN_FIELDS: &[&str] = &["name", "value"];
+
+/// Boot-time rewrite (stray cleanup, inferred-opt-in revocation)
+/// through the same unknown-field guard as `persist`: serializing
+/// the typed rows would silently drop unknown/future fields (incl.
+/// `oauth.*`), so refuse and leave the file byte-identical. The
+/// in-memory removal/revocation still applies (fail closed) and
+/// repeats next boot until the operator removes the fields or
+/// upgrades.
+fn guarded_boot_rewrite(
+    path: &std::path::Path,
+    connections: &[ProviderConnection],
+) -> Result<(), String> {
+    let unknown = crate::unknown_array_record_fields(
+        path,
+        CONNECTION_KNOWN_FIELDS,
+        Some(("oauth", OAUTH_KNOWN_FIELDS)),
+    );
+    if !unknown.is_empty() {
+        return Err(crate::unknown_fields_persist_error(
+            "provider-connections.json",
+            &unknown,
+        ));
+    }
+    let payload = serde_json::to_string_pretty(connections)
+        .map_err(|e| format!("could not serialise provider connections: {e}"))?;
+    write_private_json(path, &payload)
+        .map_err(|e| format!("could not persist provider connections: {e}"))
+}
+
 /// Legacy internal records never self-authorize: a missing opt-in, or
 /// one stamped `allow_internal_inferred` by an older build, is revoked
 /// and the connection disabled until the operator explicitly opts in.
@@ -1061,15 +1185,27 @@ impl ProviderConnectionStore {
             return Ok(false);
         };
         let mut oauth = oauth;
-        // Refresh changes tokens, not project assignment: discovery can finish
-        // while the token endpoint is in flight.
+        // Refresh/exchange change tokens, not project assignment or
+        // operator configuration: discovery or a metadata edit (a
+        // rotated clientSecret, a retargeted tokenUrl) can land while
+        // the token endpoint is in flight, and the caller's snapshot
+        // must not resurrect the stale values over it.
         oauth.project_id = conn.oauth.project_id.clone();
+        oauth.provider_specific_data = conn.oauth.provider_specific_data.clone();
+        // A blank rotated token is no credential, not a stored one:
+        // clear it like load/apply instead of persisting Some("").
+        // Normalize after preserving so a blank preserved project_id
+        // clears too instead of being re-persisted.
+        normalize_blank_oauth(&mut oauth);
         conn.oauth = oauth;
         self.persist(&connections)?;
         Ok(true)
     }
 
     /// Point a connection at a different upstream project, keeping its tokens.
+    /// A blank project clears the binding to `None`, matching
+    /// load/apply blank-clearing: `Some("")` would shadow the
+    /// metadata project fallback. Non-blank values are verbatim.
     pub fn update_project(
         &self,
         id: &str,
@@ -1082,6 +1218,7 @@ impl ProviderConnectionStore {
             return Ok(None);
         };
         conn.oauth.project_id = Some(project);
+        clear_blank(&mut conn.oauth.project_id);
         let oauth = conn.oauth.clone();
         self.persist(&connections)?;
         Ok(Some(oauth))
@@ -1105,13 +1242,14 @@ impl ProviderConnectionStore {
                 removed = before - connections.len(),
                 "removed stray inert demo connection(s) from provider-connections.json"
             );
-            if let Ok(payload) = serde_json::to_string_pretty(&connections) {
-                if let Err(e) = write_private_json(&path, &payload) {
-                    tracing::warn!(path = %path.display(), error = %e,
-                        "failed to persist stray-connection cleanup; it will repeat next boot");
-                }
+            if let Err(e) = guarded_boot_rewrite(&path, &connections) {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "failed to persist stray-connection cleanup; it will repeat next boot");
             }
         }
+        // After the stray-demo retain, so blank-field rows keep their
+        // existing fingerprint outcome; only blank -> None changes.
+        normalize_blank_connection_fields(&mut connections);
         let inferred = revoke_inferred_internal_opt_ins(&mut connections);
         if inferred > 0 {
             tracing::warn!(
@@ -1124,11 +1262,9 @@ impl ProviderConnectionStore {
                 );
             }
             if !crate::read_only_mode() && !write_blocked {
-                if let Ok(payload) = serde_json::to_string_pretty(&connections) {
-                    if let Err(e) = write_private_json(&path, &payload) {
-                        tracing::warn!(path = %path.display(), error = %e,
-                            "failed to persist allow_internal revocation; it will repeat next boot");
-                    }
+                if let Err(e) = guarded_boot_rewrite(&path, &connections) {
+                    tracing::warn!(path = %path.display(), error = %e,
+                        "failed to persist allow_internal revocation; it will repeat next boot");
                 }
             }
         }
@@ -1163,13 +1299,14 @@ impl ProviderConnectionStore {
         // (or legitimately absent); either still corrupt keeps
         // writes blocked with the fresh reason.
         let mut reload_error: Option<String> = None;
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => {
                 match serde_json::from_str::<Vec<ProviderConnection>>(&text) {
                     Ok(mut connections) => {
                         // Same revocation as first load: a restore/import
                         // landing legacy internal records must not re-arm
                         // them through the reload path.
+                        normalize_blank_connection_fields(&mut connections);
                         revoke_inferred_internal_opt_ins(&mut connections);
                         *self.connections.write().unwrap_or_else(|e| e.into_inner()) =
                             connections;
@@ -1195,7 +1332,7 @@ impl ProviderConnectionStore {
                 ));
             }
         }
-        match std::fs::read_to_string(&self.extras_path) {
+        match crate::read_regular_file_to_string(&self.extras_path) {
             Ok(text) => {
                 match serde_json::from_str::<
                     std::collections::HashMap<String, ConnectionExtras>,
@@ -1238,27 +1375,11 @@ impl ProviderConnectionStore {
     fn persist(&self, connections: &[ProviderConnection]) -> Result<(), String> {
         // Unknown/future connection fields (incl. oauth.*) on disk
         // would be dropped by this rewrite; refuse (GAP6 G2).
-        const KNOWN: &[&str] = &[
-            "oauth", "id", "provider", "custom_kind", "customKind", "name",
-            "api_key", "apiKey", "base_url", "baseUrl", "allow_internal",
-            "allowInternal", "allow_internal_inferred", "allowInternalInferred",
-            "allow_internal_token_url", "allowInternalTokenUrl", "api_type",
-            "apiType", "force_responses_upstream",
-            "_omnirouteForceResponsesUpstream", "chat_path", "chatPath",
-            "search_provider", "searchProvider", "account_id", "accountId",
-            "proxy_url", "proxyUrl", "requires_plain_string_content",
-            "requiresPlainStringContent", "model_list", "models",
-            "synced_models", "model_metadata", "synced_at_ms",
-            "hidden_models", "enabled", "priority", "created_at_ms",
-            "free_lane_account", "freeLaneAccount",
-        ];
-        const OAUTH_KNOWN: &[&str] = &[
-            "access_token", "accessToken", "refresh_token", "refreshToken",
-            "id_token", "idToken", "expires_at", "expiresAt", "project_id",
-            "projectId", "provider_specific_data", "providerSpecificData",
-        ];
-        let unknown =
-            crate::unknown_array_record_fields(&self.path, KNOWN, Some(("oauth", OAUTH_KNOWN)));
+        let unknown = crate::unknown_array_record_fields(
+            &self.path,
+            CONNECTION_KNOWN_FIELDS,
+            Some(("oauth", OAUTH_KNOWN_FIELDS)),
+        );
         if !unknown.is_empty() {
             return Err(crate::unknown_fields_persist_error(
                 "provider-connections.json",
@@ -1280,10 +1401,50 @@ impl ProviderConnectionStore {
             .map_err(|e| format!("could not persist provider connections: {e}"))
     }
 
+    /// Unknown/future extras fields (incl. `headers.*`) on disk would
+    /// be dropped by a typed rewrite; refuse (GAP6 G2), like
+    /// `persist` for the connections document.
+    fn check_extras_persistable(&self) -> Result<(), String> {
+        let unknown = crate::unknown_map_record_fields(
+            &self.extras_path,
+            EXTRAS_KNOWN_FIELDS,
+            Some(("headers", HEADER_KNOWN_FIELDS)),
+        );
+        if unknown.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::unknown_fields_persist_error(
+                "provider-connection-extras.json",
+                &unknown,
+            ))
+        }
+    }
+
+    /// Preflight for connection removal: extras are dropped after the
+    /// connections persist, so a refused extras rewrite would leave
+    /// the connection already gone. Check first — but only when this
+    /// connection has an extras entry to rewrite; removing an
+    /// extras-less connection never touches the sidecar, so unknown
+    /// fields elsewhere must not block it. Callers hold `mutate`, so
+    /// no other writer can add the entry between check and removal.
+    fn check_extras_removal_persistable(&self, id: &str) -> Result<(), String> {
+        let has_entry = self
+            .extras
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id);
+        if has_entry {
+            self.check_extras_persistable()
+        } else {
+            Ok(())
+        }
+    }
+
     fn persist_extras(
         &self,
         extras: &std::collections::HashMap<String, ConnectionExtras>,
     ) -> Result<(), String> {
+        self.check_extras_persistable()?;
         self.health
             .check_persist("provider connection store is read-only")
             .map_err(|e| format!("persist blocked: {e}"))?;
@@ -1620,6 +1781,7 @@ impl ProviderConnectionStore {
         if !unchanged {
             return Ok(false);
         }
+        self.check_extras_removal_persistable(&expected.id)?;
         let mut snapshot = connections.clone();
         snapshot.retain(|x| x.id != expected.id);
         self.persist(&snapshot)?;
@@ -1667,6 +1829,7 @@ impl ProviderConnectionStore {
         if snapshot.len() == before {
             return Ok(false);
         }
+        self.check_extras_removal_persistable(id)?;
         self.persist(&snapshot)?;
         *connections = snapshot;
         drop(connections);
@@ -2360,6 +2523,96 @@ mod header_guard_tests {
     }
 
     #[test]
+    fn extras_persist_preserves_unknown_fields_and_remove_is_not_partial() {
+        // Unknown/future fields in the extras map (record level and
+        // inside headers[]): a mutation must refuse and leave both
+        // files byte-identical, like the sibling stores. Removal is
+        // the partial-order hazard: connections persist before extras
+        // are dropped, so the refusal must land before the connection
+        // is gone. Alias spellings are known, not unknown.
+        let dir = tempfile::tempdir().unwrap();
+        let connections_path = dir.path().join("provider-connections.json");
+        let stored_connections = r#"[{"id":"conn-1","provider":"openai","enabled":true},{"id":"conn-2","provider":"openai","enabled":true},{"id":"conn-3","provider":"openai","enabled":true}]"#;
+        std::fs::write(&connections_path, stored_connections).unwrap();
+        let extras_path = dir.path().join("provider-connection-extras.json");
+        let stored_extras = r#"{"conn-1":{"headers":[{"name":"X-A","value":"v","future_header_field":1}],"timeoutMs":5000,"future_extras_field":2},"conn-2":{"probeModel":"m","another_future_field":3}}"#;
+        std::fs::write(&extras_path, stored_extras).unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        assert_eq!(store.extras("conn-1").timeout_ms, Some(5_000));
+        assert_eq!(store.extras("conn-2").probe_model.as_deref(), Some("m"));
+
+        let err = store
+            .set_extras(
+                "conn-2",
+                ConnectionExtras {
+                    headers: Vec::new(),
+                    timeout_ms: Some(9_000),
+                    probe_model: None,
+                },
+            )
+            .unwrap_err();
+        for label in [
+            "future_extras_field",
+            "another_future_field",
+            "headers.future_header_field",
+        ] {
+            assert!(err.contains(label), "{label} missing from {err}");
+        }
+        for alias in ["timeoutMs", "probeModel"] {
+            assert!(!err.contains(alias), "alias named unknown: {err}");
+        }
+        assert_eq!(std::fs::read_to_string(&extras_path).unwrap(), stored_extras);
+        assert_eq!(
+            store.extras("conn-2").probe_model.as_deref(),
+            Some("m"),
+            "memory unchanged"
+        );
+
+        // Neither remove path may persist the connection removal and
+        // only then discover the extras rewrite is refused.
+        assert!(store.remove("conn-1").is_err());
+        let expected = store.get("conn-1").unwrap();
+        assert!(store.remove_if_unchanged(&expected).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&connections_path).unwrap(),
+            stored_connections
+        );
+        assert_eq!(std::fs::read_to_string(&extras_path).unwrap(), stored_extras);
+        assert!(store.get("conn-1").is_some(), "connection survives refusal");
+        assert_eq!(store.extras("conn-1").timeout_ms, Some(5_000));
+
+        // Removing a connection with no extras entry never rewrites
+        // the sidecar, so unknown fields elsewhere do not block it.
+        assert!(store.remove("conn-3").unwrap());
+        assert!(store.get("conn-3").is_none());
+        assert_eq!(std::fs::read_to_string(&extras_path).unwrap(), stored_extras);
+
+        // An alias-only document is known throughout: it persists.
+        let dir = tempfile::tempdir().unwrap();
+        let extras_path = dir.path().join("provider-connection-extras.json");
+        std::fs::write(
+            &extras_path,
+            r#"{"conn-1":{"headers":[{"name":"X-A","value":"v"}],"timeoutMs":5000,"probeModel":"m"}}"#,
+        )
+        .unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        store
+            .set_extras(
+                "conn-1",
+                ConnectionExtras {
+                    headers: Vec::new(),
+                    timeout_ms: Some(6_000),
+                    probe_model: Some("m".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.extras("conn-1").timeout_ms, Some(6_000));
+        assert!(std::fs::read_to_string(&extras_path)
+            .unwrap()
+            .contains("\"timeout_ms\": 6000"));
+    }
+
+    #[test]
     fn masked_header_values_are_refused_before_they_can_overwrite_a_secret() {
         // Both mask shapes a read can produce: short and first/last-4.
         for masked in ["••••", "acme••••oken"] {
@@ -2449,6 +2702,16 @@ mod timeout_tests {
             effective_timeout_ms(&extras_with(Some(1)), 30_000),
             1_000,
             "a sub-second typo is clamped to a 1s floor"
+        );
+        assert_eq!(
+            effective_timeout_ms(&extras_with(Some(u64::MAX)), 30_000),
+            MAX_CONNECTION_TIMEOUT_MS,
+            "an unbounded override must not disable the timeout"
+        );
+        assert_eq!(
+            extras_with(Some(u64::MAX)).normalized().timeout_ms,
+            Some(MAX_CONNECTION_TIMEOUT_MS),
+            "the stored/emitted timeoutMs matches the enforced ceiling"
         );
     }
 }
@@ -2556,6 +2819,25 @@ mod base_url_validation_tests {
     use super::*;
 
     #[test]
+    fn token_url_errors_name_token_url_not_base_url() {
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "https://user:pass@api.example.com/token",
+        ] {
+            let e = validate_token_url(bad, SsrfPolicy::PublicOnly).unwrap_err();
+            assert!(
+                e.starts_with("tokenUrl"),
+                "{bad:?} error must name tokenUrl: {e}"
+            );
+        }
+        let e =
+            validate_token_url("http://127.0.0.1:8080/token", SsrfPolicy::PublicOnly).unwrap_err();
+        assert!(e.starts_with("tokenUrl host"), "{e}");
+        assert!(e.contains("allowInternalTokenUrl"), "{e}");
+    }
+
+    #[test]
     fn base_url_must_be_http_or_https_with_no_cr_lf() {
         for bad in [
             "",
@@ -2605,6 +2887,9 @@ mod base_url_validation_tests {
             "http://[2001:0:7f00:1::]/v1",
             "http://[2001:db8::1]/v1",
             "http://[fec0::1]/v1",
+            "http://[fd00::1]/v1",
+            "http://[ff02::1]/v1",
+            "http://[::]/v1",
         ] {
             let r = validate_base_url(bad, SsrfPolicy::PublicOnly);
             assert!(
@@ -2622,6 +2907,10 @@ mod base_url_validation_tests {
             "http://192.169.0.1/v1",
             "http://8.8.8.8/v1",
             "http://gateway.example.com/v1",
+            // Dotless public IPv6 literals: judged as addresses, not
+            // rejected as single-label internal names.
+            "https://[2606:4700:4700::1111]/v1",
+            "https://[2001:4860:4860::8888]/v1",
         ] {
             let r = validate_base_url(ok, SsrfPolicy::PublicOnly);
             assert!(r.is_ok(), "{ok:?} must be accepted (got {r:?})");
@@ -2881,6 +3170,102 @@ mod allow_internal_tests {
     }
 
     #[test]
+    fn boot_rewrites_preserve_unknown_fields_instead_of_dropping_them() {
+        // Inferred-opt-in revocation: in-memory fail-closed, but the
+        // boot rewrite must not drop unknown/future fields (top-level
+        // or oauth.*) the way an unguarded serialize would.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider-connections.json");
+        let stored = r#"[{"id":"legacy","provider":"ollama","base_url":"http://127.0.0.1:11434/v1","enabled":true,"future_field":123,"oauth":{"future_oauth_field":"keep-me"}}]"#;
+        std::fs::write(&path, stored).unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        let conn = store.get("legacy").unwrap();
+        assert!(!conn.allow_internal_effective());
+        assert!(!conn.enabled);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        drop(store);
+
+        // Stray-demo cleanup sibling: same guard, same preservation.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider-connections.json");
+        let stored = r#"[{"id":"stray","provider":"openai-compatible-ew","name":"EW","base_url":"https://api.fortytwo.network/v1","enabled":true},{"id":"real","provider":"openai","enabled":true,"future_field":123}]"#;
+        std::fs::write(&path, stored).unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        assert!(store.get("stray").is_none());
+        assert!(store.get("real").is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+    }
+
+    #[test]
+    fn blank_connection_fields_normalize_on_load_and_reload_without_rewriting_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider-connections.json");
+        let stored = r#"[{"id":"blank","provider":"openai","enabled":true,"future_field":123,"custom_kind":" ","api_key":" ","base_url":"","api_type":"\t","chat_path":"  ","account_id":"","proxy_url":" ","search_provider":"\t","oauth":{"access_token":"  ","refresh_token":"","id_token":"\t","project_id":" ","expires_at":42,"provider_specific_data":{"projectId":"proj-meta"}}},{"id":"real","provider":"ew","enabled":true,"custom_kind":"openai","api_key":" sk-real ","base_url":"https://upstream.test/v1","api_type":"responses","chat_path":"/chat","account_id":"acct-1","proxy_url":" http://127.0.0.1:7890 ","search_provider":" tavily ","oauth":{"access_token":" tok-real ","refresh_token":"tok-refresh","id_token":"tok-id","project_id":"proj-1"}}]"#;
+        std::fs::write(&path, stored).unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        let blank = store.get("blank").unwrap();
+        // Sibling blanks clear like apply_connection, so none of them
+        // reads as a credential or shadows a registry/fallback value.
+        assert!(blank.custom_kind.is_none());
+        assert!(blank.api_key.is_none());
+        assert!(blank.base_url.is_none());
+        assert!(blank.api_type.is_none());
+        assert!(blank.chat_path.is_none());
+        assert!(blank.account_id.is_none());
+        assert!(blank.proxy_url.is_none());
+        assert!(blank.search_provider.is_none());
+        assert!(blank.oauth.access_token.is_none());
+        assert!(blank.oauth.refresh_token.is_none());
+        assert!(blank.oauth.id_token.is_none());
+        assert!(blank.oauth.project_id.is_none());
+        // Only blanks clear: expiry/metadata survive, so the metadata
+        // project fallback the blank project_id shadowed is reachable.
+        assert_eq!(blank.oauth.expires_at, Some(42));
+        assert_eq!(
+            blank.oauth.metadata_str("projectId"),
+            Some("proj-meta")
+        );
+        // Non-blank values are preserved verbatim, never trimmed.
+        let real = store.get("real").unwrap();
+        assert_eq!(real.custom_kind.as_deref(), Some("openai"));
+        assert_eq!(real.api_key.as_deref(), Some(" sk-real "));
+        assert_eq!(real.base_url.as_deref(), Some("https://upstream.test/v1"));
+        assert_eq!(real.api_type.as_deref(), Some("responses"));
+        assert_eq!(real.chat_path.as_deref(), Some("/chat"));
+        assert_eq!(real.account_id.as_deref(), Some("acct-1"));
+        assert_eq!(real.proxy_url.as_deref(), Some(" http://127.0.0.1:7890 "));
+        assert_eq!(real.search_provider.as_deref(), Some(" tavily "));
+        assert_eq!(real.oauth.access_token.as_deref(), Some(" tok-real "));
+        assert_eq!(real.oauth.refresh_token.as_deref(), Some("tok-refresh"));
+        assert_eq!(real.oauth.id_token.as_deref(), Some("tok-id"));
+        assert_eq!(real.oauth.project_id.as_deref(), Some("proj-1"));
+        // Load normalization is in-memory only: the file (including
+        // the unknown future field a boot rewrite would drop) is
+        // byte-identical until a guarded persist.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+
+        // Restore/import reload normalizes the same way.
+        std::fs::write(
+            &path,
+            r#"[{"id":"restored","provider":"openai","enabled":true,"custom_kind":"","api_key":"","base_url":" ","api_type":"","chat_path":" ","account_id":"\t","proxy_url":"","search_provider":" ","oauth":{"access_token":"","refresh_token":" ","project_id":""}}]"#,
+        )
+        .unwrap();
+        store.reload();
+        let restored = store.get("restored").unwrap();
+        assert!(restored.custom_kind.is_none());
+        assert!(restored.api_key.is_none());
+        assert!(restored.base_url.is_none());
+        assert!(restored.api_type.is_none());
+        assert!(restored.chat_path.is_none());
+        assert!(restored.account_id.is_none());
+        assert!(restored.proxy_url.is_none());
+        assert!(restored.search_provider.is_none());
+        assert!(restored.oauth.access_token.is_none());
+        assert!(restored.oauth.refresh_token.is_none());
+        assert!(restored.oauth.project_id.is_none());
+    }
+
+    #[test]
     fn dial_resolution_must_be_all_public() {
         let public: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
         let private: std::net::SocketAddr = "192.168.1.10:443".parse().unwrap();
@@ -3050,6 +3435,115 @@ mod connection_serialization_tests {
         );
         assert!(store.update_project("conn-1", "proj".into()).is_err());
         assert!(store.remove("conn-1").is_err());
+    }
+
+    #[test]
+    fn oauth_rotation_clears_blank_tokens_and_keeps_project_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::ProviderConnectionStore::new(dir.path());
+        let mut conn = sample(None);
+        conn.oauth.project_id = Some("proj-1".into());
+        store.upsert(conn).unwrap();
+        // A blank reaching update_oauth is an explicit clear (the
+        // token-response layer preserves stored refresh on a blank
+        // rotation before this point); none may persist as a stored
+        // credential.
+        let blank = crate::oauth::OAuthCredentials {
+            access_token: Some("  ".into()),
+            refresh_token: Some("".into()),
+            id_token: Some("\t".into()),
+            ..Default::default()
+        };
+        assert!(store.update_oauth("conn-1", blank).unwrap());
+        let stored = store.get("conn-1").unwrap();
+        assert!(stored.oauth.access_token.is_none());
+        assert!(stored.oauth.refresh_token.is_none());
+        assert!(stored.oauth.id_token.is_none());
+        assert_eq!(stored.oauth.project_id.as_deref(), Some("proj-1"));
+        // The cleared shape is what reached disk, not just memory.
+        let reloaded = super::ProviderConnectionStore::new(dir.path());
+        let restored = reloaded.get("conn-1").unwrap();
+        assert!(restored.oauth.access_token.is_none());
+        assert!(restored.oauth.refresh_token.is_none());
+        assert_eq!(restored.oauth.project_id.as_deref(), Some("proj-1"));
+        // Non-blank rotated values are preserved verbatim.
+        let real = crate::oauth::OAuthCredentials {
+            access_token: Some(" tok-real ".into()),
+            refresh_token: Some("tok-refresh".into()),
+            ..Default::default()
+        };
+        assert!(store.update_oauth("conn-1", real).unwrap());
+        let stored = store.get("conn-1").unwrap();
+        assert_eq!(stored.oauth.access_token.as_deref(), Some(" tok-real "));
+        assert_eq!(stored.oauth.refresh_token.as_deref(), Some("tok-refresh"));
+    }
+
+    #[test]
+    fn update_project_clears_blank_and_keeps_non_blank_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::ProviderConnectionStore::new(dir.path());
+        let mut conn = sample(None);
+        conn.oauth.project_id = Some("proj-1".into());
+        store.upsert(conn).unwrap();
+        // Blank clears like load/apply, in the returned clone, in
+        // memory, and on disk; it never stores Some("").
+        for blank in ["", "  ", "\t"] {
+            let returned = store
+                .update_project("conn-1", blank.into())
+                .unwrap()
+                .unwrap();
+            assert!(returned.project_id.is_none(), "blank {blank:?}");
+            assert!(store.get("conn-1").unwrap().oauth.project_id.is_none());
+            let reloaded = super::ProviderConnectionStore::new(dir.path());
+            assert!(reloaded.get("conn-1").unwrap().oauth.project_id.is_none());
+            // Restore a binding so the next blank has something to clear.
+            store.update_project("conn-1", "proj-1".into()).unwrap();
+        }
+        // Non-blank is preserved verbatim, never trimmed.
+        let returned = store
+            .update_project("conn-1", " proj-2 ".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(returned.project_id.as_deref(), Some(" proj-2 "));
+        assert_eq!(
+            store.get("conn-1").unwrap().oauth.project_id.as_deref(),
+            Some(" proj-2 ")
+        );
+        // Unknown connection is still Ok(None), blank or not.
+        assert!(store.update_project("nope", "".into()).unwrap().is_none());
+    }
+
+    #[test]
+    fn oauth_rotation_preserves_current_provider_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::ProviderConnectionStore::new(dir.path());
+        let mut conn = sample(None);
+        conn.oauth.provider_specific_data = Some(serde_json::json!({
+            "tokenUrl": "https://new.example/token",
+            "clientSecret": "rotated-secret",
+        }));
+        store.upsert(conn).unwrap();
+        // A refresh that started before the operator rotated the
+        // client secret writes back its stale snapshot metadata.
+        let oauth = crate::oauth::OAuthCredentials {
+            access_token: Some("rotated".into()),
+            provider_specific_data: Some(serde_json::json!({
+                "tokenUrl": "https://old.example/token",
+                "clientSecret": "stale-secret",
+            })),
+            ..Default::default()
+        };
+        assert!(store.update_oauth("conn-1", oauth).unwrap());
+        let stored = store.get("conn-1").unwrap();
+        assert_eq!(stored.oauth.access_token.as_deref(), Some("rotated"));
+        assert_eq!(
+            stored.oauth.provider_specific_data,
+            Some(serde_json::json!({
+                "tokenUrl": "https://new.example/token",
+                "clientSecret": "rotated-secret",
+            })),
+            "token rotation must not resurrect stale client configuration"
+        );
     }
 }
 

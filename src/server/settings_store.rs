@@ -19,7 +19,10 @@
 //! it over the target, so a crash mid-write can never leave a truncated
 //! `settings.json` behind. That is what makes settings survive a restart.
 
-use super::settings::Settings;
+use super::settings::{
+    normalize_nav_ids, normalize_preset_names, normalize_stored_cache_groups,
+    rename_stored_builtin_presets, Settings,
+};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -70,7 +73,7 @@ impl SettingsStore {
     /// successful write would otherwise overwrite the only copy of whatever
     /// the operator had configured, with no trace of why it vanished.
     pub fn load(&self) -> Settings {
-        let mut settings: Settings = match std::fs::read_to_string(&self.path) {
+        let mut settings: Settings = match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(value) if value.is_object() => match serde_json::from_value(value) {
                     Ok(settings) => settings,
@@ -130,6 +133,41 @@ impl SettingsStore {
             tracing::warn!(locale = %settings.ui.locale, "stored ui.locale is unsupported; falling back to en");
             settings.ui.locale = "en".into();
         }
+        // Stored blank clearable optionals (hand edit / older build
+        // persisting Some("")) read as cleared, values trimmed;
+        // the next write persists the normalized form.
+        for field in [
+            &mut settings.proxy_defaults.egress_proxy_url,
+            &mut settings.ui.default_combo,
+        ] {
+            *field = field
+                .take()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+        }
+        settings.ui.hidden_nav = normalize_nav_ids(&settings.ui.hidden_nav);
+        settings.ui.shell_pins = normalize_nav_ids(&settings.ui.shell_pins);
+        normalize_preset_names(&mut settings.ui.compression_presets);
+        // A custom preset named like a built-in predates the
+        // validation block (API-created; the dashboard always
+        // refused): rename in memory, settings preserved, so it
+        // cannot poison every later save. The next write persists
+        // the renamed form, like the locale/strategy migrations.
+        let mut preset_names: Vec<&mut String> = settings
+            .ui
+            .compression_presets
+            .iter_mut()
+            .map(|preset| &mut preset.name)
+            .collect();
+        for (old, new) in rename_stored_builtin_presets(&mut preset_names) {
+            tracing::warn!(
+                old = %old,
+                new = %new,
+                "stored custom compression preset reuses a built-in preset name; renaming it"
+            );
+        }
+        settings.selection.cache_groups =
+            normalize_stored_cache_groups(&settings.selection.cache_groups);
         // Hand-edited invalid values: surface them at load instead of
         // applying raw and then failing every later save.
         let errors = Settings::validate(&settings);
@@ -215,7 +253,7 @@ impl SettingsStore {
                 settings.schema_version
             ));
         }
-        let existing: Option<serde_json::Value> = std::fs::read_to_string(&self.path)
+        let existing: Option<serde_json::Value> = crate::read_regular_file_to_string(&self.path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok());
         if let Some(existing) = &existing {
@@ -390,6 +428,13 @@ pub fn resolve_masked_proxy_url(
     let Some(value) = incoming else {
         return Ok(None);
     };
+    // Blank clears like explicit null (api-type-clear family);
+    // a padded value stores trimmed, the canonical form
+    // validate_proxy_url_of already judges.
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        return Ok(None);
+    }
     if !value.contains("****") {
         return Ok(Some(value));
     }
@@ -424,6 +469,60 @@ mod store_tests {
                 .contains(".corrupt-")));
         }
     }
+    #[test]
+    fn stored_blank_clearable_optionals_load_as_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"proxy_defaults":{"egress_proxy_url":"  "},"ui":{"default_combo":" fast ","hidden_nav":[" "," docs "],"shell_pins":["providers "],"compression_presets":[{"name":" Mine ","settings":{}}]},"selection":{"cache_groups":{" conn-0 ":" org-a ","conn-0":"org-b"," ":"org-x","conn-1":"  "}}}"#,
+        )
+        .unwrap();
+        let loaded = SettingsStore::new(dir.path()).load();
+        assert_eq!(loaded.proxy_defaults.egress_proxy_url, None);
+        assert_eq!(loaded.ui.default_combo.as_deref(), Some("fast"));
+        assert_eq!(loaded.ui.hidden_nav, vec!["docs".to_string()]);
+        assert_eq!(loaded.ui.shell_pins, vec!["providers".to_string()]);
+        assert_eq!(loaded.ui.compression_presets[0].name, "Mine");
+        // Exact unpadded id wins the trim collision (it was the
+        // effective entry); blank id/label entries drop.
+        assert_eq!(loaded.selection.cache_groups.len(), 1);
+        assert_eq!(loaded.selection.cache_groups["conn-0"], "org-b");
+    }
+
+    #[test]
+    fn stored_builtin_named_presets_rename_on_load() {
+        // Created via the API before validation rejected built-in
+        // names: load renames (numbered on collision), settings
+        // preserved, so unrelated saves are not poisoned.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"ui":{"compression_presets":[{"name":"Safe","settings":{"mode":"lrc"}},{"name":" safe ","settings":{}},{"name":"Safe (custom)","settings":{}},{"name":"Mine","settings":{}}]}}"#,
+        )
+        .unwrap();
+        let store = SettingsStore::new(dir.path());
+        let loaded = store.load();
+        let names: Vec<&str> = loaded
+            .ui
+            .compression_presets
+            .iter()
+            .map(|preset| preset.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Safe (custom 2)", "safe (custom 3)", "Safe (custom)", "Mine"]
+        );
+        assert_eq!(
+            loaded.ui.compression_presets[0].settings,
+            serde_json::json!({"mode": "lrc"})
+        );
+        assert!(settings::validate(&loaded).is_empty());
+        // An unrelated save succeeds and persists the renamed form.
+        store.update(|s| s.ui.log_page_size = 42).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(text.contains("Safe (custom 2)"), "{text}");
+    }
+
     #[test]
     fn future_schema_refuses_save_and_unknown_fields_survive() {
         let dir = tempfile::tempdir().unwrap();

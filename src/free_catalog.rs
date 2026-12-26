@@ -608,7 +608,7 @@ pub fn baseline_discontinued(provider: &str, model: &str) -> bool {
 /// (`Ok(None)`); a present-but-invalid file is an error the caller turns
 /// into a warning — fail-soft, keep the last good layers.
 pub fn load_layer(path: &Path) -> Result<Option<CatalogFile>, String> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::read_regular_file_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -747,6 +747,41 @@ fn derive_provider(p: &mut CatalogProvider) {
         .sort_by(|a, b| (a.status != "active", a.id.to_lowercase()).cmp(&(b.status != "active", b.id.to_lowercase())));
 }
 
+/// Merge first/last seen monotonically: a stale overlay must not move
+/// `lastSeen` backwards (it would fake staleness) nor `firstSeen`
+/// forwards. ISO dates compare lexicographically; unparseable values
+/// keep the earlier layer's.
+fn merge_seen(
+    base_first: &mut Option<String>,
+    base_last: &mut Option<String>,
+    over: &CatalogModel,
+) {
+    merge_seen_dates(
+        base_first,
+        base_last,
+        over.first_seen.as_deref(),
+        over.last_seen.as_deref(),
+    );
+}
+
+fn merge_seen_dates(
+    base_first: &mut Option<String>,
+    base_last: &mut Option<String>,
+    over_first: Option<&str>,
+    over_last: Option<&str>,
+) {
+    if let Some(first) = over_first.filter(|d| iso_date_to_days(d).is_some()) {
+        if base_first.as_deref().is_none_or(|b| first < b) {
+            *base_first = Some(first.to_string());
+        }
+    }
+    if let Some(last) = over_last.filter(|d| iso_date_to_days(d).is_some()) {
+        if base_last.as_deref().is_none_or(|b| last > b) {
+            *base_last = Some(last.to_string());
+        }
+    }
+}
+
 fn merge_model(base: &mut CatalogModel, over: &CatalogModel) {
     // A later layer restating a field wins; omitting it (null/empty)
     // keeps the earlier value, so partial overlays enrich instead of
@@ -817,12 +852,7 @@ fn merge_model(base: &mut CatalogModel, over: &CatalogModel) {
             base.sources.push(s.clone());
         }
     }
-    if base.first_seen.is_none() {
-        base.first_seen = over.first_seen.clone();
-    }
-    if over.last_seen.is_some() {
-        base.last_seen = over.last_seen.clone();
-    }
+    merge_seen(&mut base.first_seen, &mut base.last_seen, over);
     if over.disabled_by.is_some() {
         base.disabled_by = over.disabled_by.clone();
     } else if base.status == "active" && over.status == "active" {
@@ -883,14 +913,19 @@ fn merge_provider(base: &mut CatalogProvider, over: &CatalogProvider, provenance
             base.sources.push(s.clone());
         }
     }
-    if base.first_seen.is_none() {
-        base.first_seen = over.first_seen.clone();
-    }
-    if over.last_seen.is_some() {
-        base.last_seen = over.last_seen.clone();
-    }
+    merge_seen_dates(
+        &mut base.first_seen,
+        &mut base.last_seen,
+        over.first_seen.as_deref(),
+        over.last_seen.as_deref(),
+    );
     if over.disabled_by.is_some() {
         base.disabled_by = over.disabled_by.clone();
+    } else if over.models.iter().any(|m| m.status == "active") {
+        // A later layer restating an active model restores the provider:
+        // a stale retirement badge must not survive on an active entry
+        // (derive_provider only clears its own synthesized reason).
+        base.disabled_by = None;
     }
     for over_model in &over.models {
         match base.models.iter_mut().find(|m| m.id == over_model.id) {
@@ -905,9 +940,9 @@ fn merge_provider(base: &mut CatalogProvider, over: &CatalogProvider, provenance
 /// Read-time merge: baseline <- overlay (`synced`) <- local (`local`).
 /// Tombstones from overlay/local remove entries outright and are counted,
 /// not listed — hiding is the point — but a *local provider entry* for a
-/// tombstoned id restores it (the operator changed their mind in the same
-/// file that hid it; explicit entry beats tombstone within the local
-/// layer, while an overlay can never resurrect a local tombstone).
+/// tombstoned id restores it (explicit local entry beats any tombstone,
+/// its own layer's or an overlay's, while an overlay can never resurrect
+/// a local tombstone).
 pub fn merge(
     baseline: &CatalogFile,
     overlay: Option<&CatalogFile>,
@@ -925,49 +960,65 @@ pub fn merge(
     let local_provider_ids: Vec<String> = local
         .map(|l| l.providers.iter().map(|p| p.id.clone()).collect())
         .unwrap_or_default();
+    let local_model_keys: Vec<String> = local
+        .map(|l| {
+            l.providers
+                .iter()
+                .flat_map(|p| p.models.iter().map(move |m| format!("{}/{}", p.id, m.id)))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut tombstoned_providers = 0usize;
     let mut tombstoned_models = 0usize;
 
-    let mut apply_layer = |layer: &CatalogFile,
-                           provenance: &str,
-                           providers: &mut BTreeMap<String, CatalogProvider>| {
-        for over in &layer.providers {
-            // An overlay must never resurrect what the operator hid.
-            if provenance == "synced" && local_tombstones.contains(&over.id) {
-                continue;
-            }
-            match providers.get_mut(&over.id) {
-                Some(existing) => merge_provider(existing, over, provenance),
-                None => {
-                    let mut p = over.clone();
-                    p.provenance = provenance.to_string();
-                    derive_provider(&mut p);
-                    providers.insert(p.id.clone(), p);
+    let mut apply_layer =
+        |layer: &CatalogFile,
+         provenance: &str,
+         providers: &mut BTreeMap<String, CatalogProvider>| {
+            for over in &layer.providers {
+                // An overlay must never resurrect what the operator hid.
+                if provenance == "synced" && local_tombstones.contains(&over.id) {
+                    continue;
                 }
-            }
-        }
-        for id in &layer.tombstones {
-            if provenance == "local" && local_provider_ids.contains(id) {
-                continue; // explicit local entry restores its own tombstone
-            }
-            if providers.remove(id).is_some() {
-                tombstoned_providers += 1;
-            }
-        }
-        for entry in &layer.model_tombstones {
-            if let Some((provider_id, model_id)) = entry.split_once('/') {
-                if let Some(p) = providers.get_mut(provider_id) {
-                    let before = p.models.len();
-                    p.models.retain(|m| m.id != model_id);
-                    if p.models.len() != before {
-                        tombstoned_models += 1;
-                        derive_provider(p);
+                match providers.get_mut(&over.id) {
+                    Some(existing) => merge_provider(existing, over, provenance),
+                    None => {
+                        let mut p = over.clone();
+                        p.provenance = provenance.to_string();
+                        derive_provider(&mut p);
+                        providers.insert(p.id.clone(), p);
                     }
                 }
             }
-        }
-    };
+            for id in &layer.tombstones {
+                if local_provider_ids.contains(id) {
+                    // Explicit local entry beats any tombstone (its own
+                    // layer's or an overlay's): otherwise an overlay
+                    // tombstone deletes the baseline row and the local
+                    // entry re-adds as a bare partial, losing its models.
+                    continue;
+                }
+                if providers.remove(id).is_some() {
+                    tombstoned_providers += 1;
+                }
+            }
+            for entry in &layer.model_tombstones {
+                if provenance == "synced" && local_model_keys.contains(entry) {
+                    continue; // local entry restores this model (see above)
+                }
+                if let Some((provider_id, model_id)) = entry.split_once('/') {
+                    if let Some(p) = providers.get_mut(provider_id) {
+                        let before = p.models.len();
+                        p.models.retain(|m| m.id != model_id);
+                        if p.models.len() != before {
+                            tombstoned_models += 1;
+                            derive_provider(p);
+                        }
+                    }
+                }
+            }
+        };
 
     if let Some(overlay) = overlay {
         apply_layer(overlay, "synced", &mut providers);
@@ -1754,14 +1805,76 @@ mod tests {
 
     #[test]
     fn local_entry_restores_its_own_tombstone() {
-        let base = file(r#"{"providers":[{"id":"acme","models":[
-            {"id":"m1","category":"permanent","status":"active"}]}]}"#);
-        let local = file(r#"{"tombstones":["acme"],"providers":[
-            {"id":"acme","description":"back again"}]}"#);
+        let base = file(
+            r#"{"providers":[{"id":"acme","models":[
+            {"id":"m1","category":"permanent","status":"active"}]}]}"#,
+        );
+        let local = file(
+            r#"{"tombstones":["acme"],"providers":[
+            {"id":"acme","description":"back again"}]}"#,
+        );
         let merged = merge(&base, None, Some(&local));
         assert_eq!(merged.providers.len(), 1);
-        assert_eq!(merged.providers[0].description.as_deref(), Some("back again"));
+        assert_eq!(
+            merged.providers[0].description.as_deref(),
+            Some("back again")
+        );
         assert_eq!(merged.tombstoned_providers, 0);
+    }
+
+    #[test]
+    fn overlay_tombstone_cannot_delete_a_locally_restored_provider() {
+        let base = file(
+            r#"{"providers":[{"id":"acme","name":"Acme","models":[
+            {"id":"m1","category":"permanent","status":"active"},
+            {"id":"m2","category":"permanent","status":"active"}]}]}"#,
+        );
+        let overlay = file(r#"{"tombstones":["acme"],"modelTombstones":["acme/m2"]}"#);
+        let local = file(
+            r#"{"providers":[{"id":"acme","description":"keep it","models":[
+            {"id":"m2","category":"permanent","status":"active"}]}]}"#,
+        );
+        let merged = merge(&base, Some(&overlay), Some(&local));
+        let acme = merged
+            .providers
+            .iter()
+            .find(|p| p.id == "acme")
+            .expect("local restore beats overlay tombstone");
+        assert_eq!(acme.models.len(), 2, "baseline models survive the restore");
+        assert_eq!(merged.tombstoned_providers, 0);
+        assert_eq!(merged.tombstoned_models, 0);
+    }
+
+    #[test]
+    fn stale_overlay_does_not_regress_seen_dates_or_keep_retirement_badge() {
+        let base = file(
+            r#"{"providers":[{"id":"acme","firstSeen":"2026-01-01",
+            "lastSeen":"2026-12-01",
+            "disabledBy":{"source":"mnfst","reason":"retired","at":"2026-11-01"},
+            "models":[{"id":"m1","category":"permanent","status":"discontinued",
+            "firstSeen":"2026-01-01","lastSeen":"2026-12-01",
+            "disabledBy":{"source":"mnfst","reason":"retired"}}]}]}"#,
+        );
+        let local = file(
+            r#"{"providers":[{"id":"acme","firstSeen":"2026-06-01",
+            "lastSeen":"2026-06-01","models":[
+            {"id":"m1","category":"permanent","status":"active",
+             "firstSeen":"2026-06-01","lastSeen":"2026-06-01"}]}]}"#,
+        );
+        let merged = merge(&base, None, Some(&local));
+        let acme = &merged.providers[0];
+        assert_eq!(acme.status, "active");
+        assert!(
+            acme.disabled_by.is_none(),
+            "restored provider keeps no retirement badge"
+        );
+        assert_eq!(acme.first_seen.as_deref(), Some("2026-01-01"));
+        assert_eq!(
+            acme.last_seen.as_deref(),
+            Some("2026-12-01"),
+            "lastSeen never regresses"
+        );
+        assert_eq!(acme.models[0].last_seen.as_deref(), Some("2026-12-01"));
     }
 
     #[test]

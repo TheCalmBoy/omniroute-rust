@@ -634,57 +634,136 @@ fn is_malformed_regex(pattern: &Value) -> bool {
     Regex::new(pattern).is_err()
 }
 
+/// Strip malformed patterns from each schema in a name-to-schema map
+/// (`properties` and friends). The map's keys are names, not keywords: a
+/// property literally named `pattern` keeps its schema untouched unless that
+/// schema itself carries a malformed `pattern` constraint. Same
+/// `None`-when-unchanged contract as [`strip_invalid_regex_patterns`].
+fn strip_invalid_regex_patterns_in_map(map: &Value, removed: &mut usize) -> Option<Value> {
+    let entries = map.as_object()?;
+    let mut result: Option<serde_json::Map<String, Value>> = None;
+    for (index, (name, schema)) in entries.iter().enumerate() {
+        if let Some(stripped) = strip_invalid_regex_patterns(schema, removed) {
+            result
+                .get_or_insert_with(|| {
+                    entries
+                        .iter()
+                        .take(index)
+                        .map(|(name, schema)| (name.clone(), schema.clone()))
+                        .collect()
+                })
+                .insert(name.clone(), stripped);
+            continue;
+        }
+        if let Some(result) = result.as_mut() {
+            result.insert(name.clone(), schema.clone());
+        }
+    }
+    result.map(Value::Object)
+}
+
 /// Strip malformed `pattern` constraints from one JSON Schema node, recursing
-/// through the same applicator shape the upstream helper walks: arrays, and
-/// the `properties` / `patternProperties` / `definitions` / `$defs` object maps,
-/// the `prefixItems` / `anyOf` / `oneOf` / `allOf` schema lists, plus `items`,
-/// object `additionalProperties`, and `not`.
+/// only through applicator positions — the shape the upstream helper walks,
+/// matching the sibling schema walks in `translate::schema_guard` /
+/// `translate::helpers`: the `properties` / `patternProperties` /
+/// `definitions` / `$defs` / `dependentSchemas` name-to-schema maps, the
+/// `prefixItems` / `anyOf` / `oneOf` / `allOf` schema lists, and the
+/// single-schema keywords (`items`, `additionalProperties`, `not`, `contains`,
+/// `propertyNames`, `if` / `then` / `else`, `additionalItems`,
+/// `contentSchema`, `unevaluatedProperties`, `unevaluatedItems`).
+///
+/// Data payloads are never walked: a `pattern` key inside an `enum` / `const`
+/// / `default` / `examples` value is instance data, not a constraint, and
+/// dropping it would silently change the allowed or default value. Unknown
+/// keywords are annotations and likewise left alone.
 ///
 /// Returns `None` when nothing changed (so callers can avoid a needless copy);
 /// every removal increments `removed`.
 fn strip_invalid_regex_patterns(schema: &Value, removed: &mut usize) -> Option<Value> {
     if let Some(entries) = schema.as_array() {
-        let mut changed = false;
-        let mut next = Vec::with_capacity(entries.len());
-        for entry in entries {
+        // Materialize the replacement only on the first change, backfilling
+        // the unchanged prefix once; an unchanged array clones nothing.
+        let mut next: Option<Vec<Value>> = None;
+        for (index, entry) in entries.iter().enumerate() {
             match strip_invalid_regex_patterns(entry, removed) {
                 Some(stripped) => {
-                    changed = true;
-                    next.push(stripped);
+                    next.get_or_insert_with(|| entries[..index].to_vec())
+                        .push(stripped);
                 }
-                None => next.push(entry.clone()),
+                None => {
+                    if let Some(next) = next.as_mut() {
+                        next.push(entry.clone());
+                    }
+                }
             }
         }
-        return changed.then_some(Value::Array(next));
+        return next.map(Value::Array);
     }
     let Some(map) = schema.as_object() else {
         return None;
     };
 
-    let mut changed = false;
-    let mut result = serde_json::Map::new();
-    for (key, value) in map {
+    // Same lazy materialization for objects: `result` stays `None` (the
+    // unchanged signal) until a pattern is dropped or a nested value
+    // changes, at which point the unchanged prefix is backfilled once.
+    // Before that first change every prior entry is unchanged by
+    // definition, so backfilling all of them is exact.
+    let mut result: Option<serde_json::Map<String, Value>> = None;
+    for (index, (key, value)) in map.iter().enumerate() {
         if key == "pattern" && is_malformed_regex(value) {
             // Drop the constraint entirely: the upstream rejects the whole
             // request when it cannot compile, so forwarding it as-is is never
             // an option. Removing the key is what the upstream helper does.
             *removed += 1;
-            changed = true;
+            result.get_or_insert_with(|| {
+                map.iter()
+                    .take(index)
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            });
             continue;
         }
-        match value {
-            Value::Object(_) | Value::Array(_) => {
-                if let Some(stripped) = strip_invalid_regex_patterns(value, removed) {
-                    result.insert(key.clone(), stripped);
-                    changed = true;
-                    continue;
+        // Recurse only where the value is a subschema (or a map/list of
+        // subschemas). Every other object/array value — `enum`, `const`,
+        // `default`, `examples`, unknown annotations — is data and is
+        // carried over untouched.
+        let stripped = match key.as_str() {
+            "properties" | "patternProperties" | "definitions" | "$defs"
+            | "dependentSchemas" => strip_invalid_regex_patterns_in_map(value, removed),
+            "prefixItems" | "anyOf" | "oneOf" | "allOf" => {
+                if value.is_array() {
+                    strip_invalid_regex_patterns(value, removed)
+                } else {
+                    None
                 }
             }
-            _ => {}
+            "items" | "additionalProperties" | "not" | "contains" | "propertyNames"
+            | "if" | "then" | "else" | "additionalItems" | "contentSchema"
+            | "unevaluatedProperties" | "unevaluatedItems" => {
+                if value.is_object() || value.is_array() {
+                    strip_invalid_regex_patterns(value, removed)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(stripped) = stripped {
+            result
+                .get_or_insert_with(|| {
+                    map.iter()
+                        .take(index)
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .insert(key.clone(), stripped);
+            continue;
         }
-        result.insert(key.clone(), value.clone());
+        if let Some(result) = result.as_mut() {
+            result.insert(key.clone(), value.clone());
+        }
     }
-    changed.then_some(Value::Object(result))
+    result.map(Value::Object)
 }
 
 /// Remove malformed `pattern` constraints from a single tool's parameter
@@ -915,6 +994,104 @@ pub(crate) fn scope_target(state: &AppState, model_str: &str) -> (String, bool) 
         }
     };
     (target, is_combo)
+}
+
+/// Deny-whole verdict for nested routing targets inside a chat-shaped
+/// body. The top-level `model` is not the only target a scoped key
+/// can name: OpenRouter honours `models[]` as a fallback model list
+/// and `provider.order`/`only`/`ignore` as upstream-provider routing,
+/// forwarded verbatim on the OpenRouter lane. Judging only the
+/// top-level model let a restricted key name a cheap allowed model
+/// while nesting an expensive one. Every `models[]` entry is judged
+/// as an OpenRouter candidate against the same allow lists; a
+/// provider-routing list names upstream slugs the allow lists cannot
+/// prove in scope, so a model-restricted key without provider-wide
+/// OpenRouter access is refused whole rather than narrowed. The
+/// same refusal covers `route`/`transforms`/`plugins`: forwarded
+/// verbatim on the OpenRouter lane, they steer fallback routing,
+/// prompt transforms and paid plugins (e.g. web search) that the
+/// allow lists cannot prove in scope for a single-model key.
+/// Returns the label to blame on denial.
+pub(crate) fn nested_model_scope_denied(
+    state: &AppState,
+    entry: &crate::server::security::ApiKeyEntry,
+    dispatch_provider: &str,
+    body: &Value,
+) -> Option<String> {
+    if let Some(models) = body.get("models") {
+        if !models.is_null() {
+            let Some(models) = models.as_array() else {
+                return Some("models".to_string());
+            };
+            for model in models {
+                let Some(model) = model.as_str().map(str::trim).filter(|m| !m.is_empty())
+                else {
+                    return Some("models".to_string());
+                };
+                if !state.api_keys.admits_candidate(entry, dispatch_provider, model) {
+                    return Some(model.to_string());
+                }
+            }
+        }
+    }
+    if let Some(provider) = body.get("provider") {
+        // Empty spellings are no-ops, as in `unsupported_param_for_wire`.
+        let empty_spelling = provider.is_null()
+            || provider.as_str().is_some_and(|s| s.trim().is_empty())
+            || provider.as_array().is_some_and(|a| a.is_empty());
+        if !empty_spelling {
+            let Some(provider) = provider.as_object() else {
+                return Some("provider".to_string());
+            };
+            for key in ["order", "only", "ignore"] {
+                let Some(list) = provider.get(key) else {
+                    continue;
+                };
+                if list.is_null() {
+                    continue;
+                }
+                let meaningful = match list.as_array() {
+                    Some(rows) => !rows.is_empty(),
+                    None => true,
+                };
+                if !meaningful {
+                    continue;
+                }
+                // Provider-only scope (mode "all" plus a provider
+                // list) is not widened by an upstream slug: dispatch
+                // still leaves through that provider. A model-restricted
+                // key needs provider-wide dispatch-provider access before a
+                // slug list is provably inside its scope.
+                let model_restricted =
+                    entry.model_access_mode == "restricted" && entry.role != "admin";
+                if model_restricted && !state.api_keys.admits_provider(entry, dispatch_provider) {
+                    return Some(format!("provider.{key}"));
+                }
+            }
+        }
+    }
+    // `route`/`transforms`/`plugins` reach OpenRouter verbatim
+    // (see `unsupported_param_for_wire`) and can widen what a
+    // request executes beyond the judged top-level model:
+    // fallback routing, prompt transforms, paid plugins. Empty
+    // spellings are no-ops; anything meaningful needs the same
+    // provider-wide dispatch-provider scope as a provider slug list.
+    let model_restricted = entry.model_access_mode == "restricted" && entry.role != "admin";
+    if model_restricted && !state.api_keys.admits_provider(entry, dispatch_provider) {
+        for key in ["route", "transforms", "plugins"] {
+            let meaningful = match body.get(key) {
+                None | Some(Value::Null) => false,
+                Some(Value::Array(a)) => !a.is_empty(),
+                Some(Value::Object(o)) => !o.is_empty(),
+                Some(Value::String(t)) => !t.trim().is_empty(),
+                Some(_) => true,
+            };
+            if meaningful {
+                return Some(key.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Inject the gateway-wide custom system prompt (Endpoints page) in
@@ -1577,6 +1754,91 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
             ));
         }
     }
+    // Allowlisted fields the gateway never reads (`suffix`, `echo`,
+    // `best_of`, `modalities`, `web_search_options`, `mcp_servers`,
+    // `container`, `context_management`, `client_metadata`) plus
+    // `stop_sequences`, whose only reader clones it verbatim into
+    // `stop` (Claude -> OpenAI) or ignores it (OpenAI -> Claude,
+    // which reads `stop`): a malformed shape used to pass here,
+    // then drop silently on translated lanes or 400 opaquely on a
+    // passthrough upstream — the same honour-or-400 gap as a
+    // malformed `functions[]` entry. Shape only: values and enum
+    // spellings stay the provider's to judge, and null/empty
+    // spellings are no-ops, not requests.
+    if let Some(v) = obj.get("suffix") {
+        if !v.is_null() && !v.is_string() {
+            return Err(bad("suffix", "suffix must be a string".into()));
+        }
+    }
+    if let Some(v) = obj.get("echo") {
+        if !v.is_null() && !v.is_boolean() {
+            return Err(bad("echo", "echo must be a boolean".into()));
+        }
+    }
+    // Like `n`: no local cap, only non-positive/non-integer is a 400.
+    if let Some(v) = obj.get("best_of") {
+        let positive = v.as_u64().is_some_and(|n| n >= 1)
+            || v.as_i64().is_some_and(|n| n >= 1);
+        if !v.is_null() && !positive {
+            return Err(bad("best_of", "best_of must be a positive integer".into()));
+        }
+    }
+    // A blank modality names no modality: it passed as a string,
+    // then dropped on translated lanes or 400ed opaquely on a
+    // passthrough. `stop_sequences` keeps plain strings — its
+    // readers filter empty entries as no-ops.
+    if let Some(v) = obj.get("modalities") {
+        let ok = v.is_null()
+            || v.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|m| m.as_str().is_some_and(|m| !m.trim().is_empty()))
+            });
+        if !ok {
+            return Err(bad(
+                "modalities",
+                "modalities must be an array of non-empty strings".into(),
+            ));
+        }
+    }
+    if let Some(v) = obj.get("stop_sequences") {
+        let ok = v.is_null()
+            || v.as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string));
+        if !ok {
+            return Err(bad(
+                "stop_sequences",
+                "stop_sequences must be an array of strings".into(),
+            ));
+        }
+    }
+    for key in ["web_search_options", "context_management", "client_metadata"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() && !v.is_object() {
+                return Err(bad(key, format!("{key} must be an object")));
+            }
+        }
+    }
+    if let Some(v) = obj.get("mcp_servers") {
+        let ok = v.is_null()
+            || v.as_array()
+                .is_some_and(|a| a.iter().all(Value::is_object));
+        if !ok {
+            return Err(bad(
+                "mcp_servers",
+                "mcp_servers must be an array of objects".into(),
+            ));
+        }
+    }
+    // Anthropic spells `container` as an id string or an object
+    // (`{id, skills}`); anything else names no container.
+    if let Some(v) = obj.get("container") {
+        if !v.is_null() && !v.is_string() && !v.is_object() {
+            return Err(bad(
+                "container",
+                "container must be a string or an object".into(),
+            ));
+        }
+    }
     let has_tools = obj
         .get("tools")
         .and_then(Value::as_array)
@@ -1586,7 +1848,197 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
             return Err(bad("tools", "tools must be an array".into()));
         }
     }
+    // Every tool entry must name a tool (flat, nested, or a
+    // built-in/server type identifier, as in the allowed_tools
+    // subset rule below). A nameless entry — e.g. a Gemini-shaped
+    // `{"functionDeclarations": [...]}` sent without contents/
+    // toolConfig — used to pass here, then silently vanish in the
+    // Gemini/Claude translators (both key off the top-level name)
+    // or reach a passthrough upstream as an opaque 400. Gemini
+    // inbound keeps its native shape; there is no Gemini route
+    // today, but its spelling is not malformed there.
+    if format != Format::Gemini {
+        if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+            // Group children (`tools[].tools` /
+            // `tools[].function.tools`, recursively) are lifted to
+            // the top level by normalize_openai_tools, so they are
+            // tool entries too: a malformed child used to lift,
+            // then vanish in the translators exactly like a
+            // malformed top-level entry, and a non-array child
+            // container was ignored outright. Validate the whole
+            // tree, counting every entry against the same cap.
+            let mut stack: Vec<(String, &Value)> = tools
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, tool)| (format!("tools[{i}]"), tool))
+                .collect();
+            let mut total = 0usize;
+            while let Some((path, tool)) = stack.pop() {
+                total += 1;
+                if total > 1024 {
+                    return Err(bad(
+                        "tools",
+                        "tools must contain at most 1024 entries including nested group children"
+                            .into(),
+                    ));
+                }
+                // A blank/non-string flat name must not shadow a
+                // real nested one (either spelling is accepted).
+                let named = [tool.get("name"), tool.pointer("/function/name")]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|n| !n.trim().is_empty())
+                    || tool.get("type").and_then(Value::as_str).is_some_and(|ty| {
+                        ty != "function" && ty != "custom" && !ty.trim().is_empty()
+                    });
+                let gemini_shaped = tool.get("functionDeclarations").is_some()
+                    || tool.get("function_declarations").is_some();
+                if !named || gemini_shaped {
+                    return Err(bad(
+                        "tools",
+                        format!(
+                            "{path} must name a tool (name or function.name) or carry a built-in/server tool type; Gemini-shaped functionDeclarations entries are not accepted on this endpoint"
+                        ),
+                    ));
+                }
+                // A present `function` container shadows the flat
+                // name and the server type in every reader:
+                // normalize_openai_tools skips wrapping an entry
+                // that has the key, and the Claude/Gemini/prune
+                // readers take `function.name` (a server tool only
+                // counts when `function` is absent). So
+                // `{"name": "f", "function": {}}` — or a null /
+                // non-object / blank-named container, at the top
+                // level or lifted from a group — passed on its
+                // flat name, then vanished downstream. The
+                // container, when present, must name the tool.
+                if let Some(function) = tool.get("function") {
+                    let function_named = function
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| !n.trim().is_empty());
+                    if !function_named {
+                        return Err(bad(
+                            "tools",
+                            format!(
+                                "{path}.function must be an object naming a tool (function.name)"
+                            ),
+                        ));
+                    }
+                }
+                for (suffix, children) in [
+                    ("tools", tool.get("tools")),
+                    ("function.tools", tool.pointer("/function/tools")),
+                ] {
+                    match children {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Array(children)) => {
+                            // Count before pushing: the pop-side
+                            // cap alone let one huge child array
+                            // allocate a path string per child
+                            // before the cap ever fired.
+                            if total + stack.len() + children.len() > 1024 {
+                                return Err(bad(
+                                    "tools",
+                                    "tools must contain at most 1024 entries including nested group children"
+                                        .into(),
+                                ));
+                            }
+                            for (j, child) in children.iter().enumerate().rev() {
+                                stack.push((format!("{path}.{suffix}[{j}]"), child));
+                            }
+                        }
+                        Some(_) => {
+                            return Err(bad(
+                                "tools",
+                                format!("{path}.{suffix} must be an array"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Legacy `functions[]` is allowlisted but never read by the
+    // gateway: a named entry reaches an OpenAI passthrough
+    // verbatim, so its entries must at least name a function in
+    // the flat legacy spelling. A nameless/non-array entry used
+    // to pass here, then drop silently on translated lanes or
+    // 400 opaquely upstream — the same honour-or-400 gap as a
+    // malformed `tools[]` entry. Unlike `tools`, there is no
+    // Gemini-native spelling to exempt.
+    if let Some(functions) = obj.get("functions") {
+        if !functions.is_null() {
+            let Some(functions) = functions.as_array() else {
+                return Err(bad("functions", "functions must be an array".into()));
+            };
+            if functions.len() > 1024 {
+                return Err(bad(
+                    "functions",
+                    "functions must contain at most 1024 entries".into(),
+                ));
+            }
+            for (i, function) in functions.iter().enumerate() {
+                let named = function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !n.trim().is_empty());
+                let gemini_shaped = function.get("functionDeclarations").is_some()
+                    || function.get("function_declarations").is_some();
+                if !named || gemini_shaped {
+                    return Err(bad(
+                        "functions",
+                        format!(
+                            "functions[{i}] must name a function (name); Gemini-shaped functionDeclarations entries are not accepted on this endpoint"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    // Legacy top-level `function_call` is the `functions[]`
+    // companion choice (`"auto"` / `"none"` / `{"name": ...}`),
+    // allowlisted but never read by the gateway: a well-formed
+    // value reaches an OpenAI passthrough verbatim, so a malformed
+    // one must 400 here naming the field instead of dropping
+    // silently on translated lanes or 400ing opaquely upstream —
+    // the same honour-or-400 gap as a malformed `functions[]`
+    // entry. The nested `function.name` tools spelling is not a
+    // legacy choice shape and names nothing here.
+    if let Some(function_call) = obj.get("function_call") {
+        let valid = match function_call {
+            Value::Null => true,
+            Value::String(s) => matches!(s.as_str(), "auto" | "none"),
+            Value::Object(_) => function_call
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| !n.trim().is_empty()),
+            _ => false,
+        };
+        if !valid {
+            return Err(bad(
+                "function_call",
+                "function_call must be auto|none or an object naming a function (name)".into(),
+            ));
+        }
+    }
     if let Some(tc) = obj.get("tool_choice") {
+        // `disable_parallel_tool_use` is read as `as_bool() == true`
+        // by every translator/prune that honours it, so a non-boolean
+        // spelling ("true", 1) used to pass here, then drop silently
+        // on translated lanes or 400 opaquely on a Claude passthrough
+        // — the same honour-or-400 gap as a malformed
+        // `parallel_tool_calls`, its OpenAI spelling. Null is a no-op.
+        if let Some(v) = tc.get("disable_parallel_tool_use") {
+            if !v.is_null() && !v.is_boolean() {
+                return Err(bad(
+                    "tool_choice",
+                    "tool_choice.disable_parallel_tool_use must be a boolean".into(),
+                ));
+            }
+        }
         let (valid, needs_tools) = match tc {
             // An empty tool_choice is a client spelling of auto, not a
             // malformed request (it is normalized to "auto" below).
@@ -1612,10 +2064,55 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                     // request was malformed, not get auto behaviour
                     // behind a 200.
                     "function" | "tool" => (name.is_some(), true),
+                    // Every subset entry must name a tool (flat,
+                    // nested, or a built-in/server type identifier)
+                    // and mode, when present, must be auto|required.
+                    // A nameless entry used to pass and then widen
+                    // to the full toolset on lanes with no subset
+                    // spelling; an unknown mode was silently read
+                    // as forced. Unoffered names still pass (Pedro:
+                    // the provider judges those). The subset caps
+                    // at 1024 like `tools`/`functions`: uncapped, a
+                    // ~87k-entry subset made every lane match each
+                    // offered tool against the whole subset per
+                    // attempt.
                     "allowed_tools" => (
-                        tc.get("tools")
-                            .and_then(Value::as_array)
-                            .is_some_and(|t| !t.is_empty()),
+                        tc.get("mode")
+                            .is_none_or(|mode| matches!(mode.as_str(), Some("auto" | "required")))
+                            && tc
+                                .get("tools")
+                                .and_then(Value::as_array)
+                                .is_some_and(|tools| {
+                                    !tools.is_empty()
+                                        && tools.len() <= 1024
+                                        && tools.iter().all(|tool| {
+                                            // Any non-blank spelling names
+                                            // the entry (a blank flat name
+                                            // must not shadow a real
+                                            // nested one), and spellings
+                                            // present must agree.
+                                            let spellings: Vec<&str> = [
+                                                tool.get("name"),
+                                                tool.pointer("/function/name"),
+                                                tool.pointer("/custom/name"),
+                                            ]
+                                            .into_iter()
+                                            .flatten()
+                                            .filter_map(Value::as_str)
+                                            .filter(|n| !n.trim().is_empty())
+                                            .collect();
+                                            (!spellings.is_empty()
+                                                && spellings.iter().all(|n| *n == spellings[0]))
+                                                || tool
+                                                    .get("type")
+                                                    .and_then(Value::as_str)
+                                                    .is_some_and(|ty| {
+                                                        ty != "function"
+                                                            && ty != "custom"
+                                                            && !ty.trim().is_empty()
+                                                    })
+                                        })
+                                }),
                         true,
                     ),
                     _ => (false, false),
@@ -1626,7 +2123,7 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
         if !valid {
             return Err(bad(
                 "tool_choice",
-                "tool_choice must be auto|none|required or a named-tool object with a non-empty name".into(),
+                "tool_choice must be auto|none|required, a named-tool object with a non-empty name, or allowed_tools with mode auto|required and a non-empty tools array of at most 1024 entries naming each allowed tool".into(),
             ));
         }
         if needs_tools && !has_tools {
@@ -1640,17 +2137,152 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
         let ty = format_v.get("type").and_then(Value::as_str).unwrap_or("");
         let ok = match ty {
             "text" | "json_object" => true,
-            "json_schema" => format_v
-                .pointer("/json_schema/schema")
-                .is_some_and(Value::is_object),
+            // The `json_schema` subfields are cloned verbatim into
+            // Responses `text.format` and dropped on the Claude/Gemini
+            // lanes (which read only `schema`), so a malformed
+            // name/strict/description used to pass here, then vanish
+            // silently or 400 opaquely upstream. Shape only when
+            // present: a missing name stays the provider's to judge
+            // (translated lanes honour the schema without one), and
+            // null strict/description are no-op spellings.
+            "json_schema" => {
+                let inner = format_v.get("json_schema");
+                let name_ok = inner.is_some_and(|inner| match inner.get("name") {
+                    None => true,
+                    Some(v) => v.as_str().is_some_and(|n| !n.trim().is_empty()),
+                });
+                let strict_ok = inner.is_some_and(|inner| match inner.get("strict") {
+                    None => true,
+                    Some(v) => v.is_null() || v.is_boolean(),
+                });
+                let description_ok =
+                    inner.is_some_and(|inner| match inner.get("description") {
+                        None => true,
+                        Some(v) => v.is_null() || v.is_string(),
+                    });
+                format_v
+                    .pointer("/json_schema/schema")
+                    .is_some_and(Value::is_object)
+                    && name_ok
+                    && strict_ok
+                    && description_ok
+            }
             _ => false,
         };
         if !ok {
             return Err(bad(
                 "response_format",
-                "response_format.type must be text|json_object|json_schema with a schema object"
+                "response_format.type must be text|json_object|json_schema with a schema object and, when present, a non-empty name, boolean strict, and string description"
                     .into(),
             ));
+        }
+    }
+    // The same read-but-shape-unchecked gap in `reasoning` (and its
+    // flat spellings), `audio`, and `stream_options`: every reader
+    // keys off `as_str()` / `as_bool()` / `as_i64()`, so a malformed
+    // subfield dropped silently on translated lanes — worst,
+    // `reasoning.enabled: "false"` read as enabled via
+    // `unwrap_or(true)` in the Claude/Gemini translators — or was
+    // cloned verbatim into a Responses/passthrough body to 400
+    // opaquely upstream. Shape-validate the subfields readers
+    // consume, naming the top-level field; null spellings are
+    // no-ops, unknown subkeys and enum values stay the provider's
+    // to judge.
+    if let Some(v) = obj.get("reasoning") {
+        if !v.is_null() {
+            let Some(reasoning) = v.as_object() else {
+                return Err(bad("reasoning", "reasoning must be an object".into()));
+            };
+            for key in ["effort", "summary", "generate_summary"] {
+                if let Some(v) = reasoning.get(key) {
+                    let ok =
+                        v.is_null() || v.as_str().is_some_and(|s| !s.trim().is_empty());
+                    if !ok {
+                        return Err(bad(
+                            "reasoning",
+                            format!("reasoning.{key} must be a non-empty string"),
+                        ));
+                    }
+                }
+            }
+            for key in ["enabled", "exclude"] {
+                if let Some(v) = reasoning.get(key) {
+                    if !v.is_null() && !v.is_boolean() {
+                        return Err(bad(
+                            "reasoning",
+                            format!("reasoning.{key} must be a boolean"),
+                        ));
+                    }
+                }
+            }
+            if let Some(v) = reasoning.get("max_tokens") {
+                let positive = v.as_u64().is_some_and(|n| n >= 1)
+                    || v.as_i64().is_some_and(|n| n >= 1);
+                if !v.is_null() && !positive {
+                    return Err(bad(
+                        "reasoning",
+                        "reasoning.max_tokens must be a positive integer".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(v) = obj.get("reasoning_effort") {
+        let ok = v.is_null() || v.as_str().is_some_and(|s| !s.trim().is_empty());
+        if !ok {
+            return Err(bad(
+                "reasoning_effort",
+                "reasoning_effort must be a non-empty string".into(),
+            ));
+        }
+    }
+    if let Some(v) = obj.get("reasoning_budget") {
+        let positive =
+            v.as_u64().is_some_and(|n| n >= 1) || v.as_i64().is_some_and(|n| n >= 1);
+        if !v.is_null() && !positive {
+            return Err(bad(
+                "reasoning_budget",
+                "reasoning_budget must be a positive integer".into(),
+            ));
+        }
+    }
+    if let Some(v) = obj.get("audio") {
+        if !v.is_null() {
+            let Some(audio) = v.as_object() else {
+                return Err(bad("audio", "audio must be an object".into()));
+            };
+            for key in ["voice", "format"] {
+                if let Some(v) = audio.get(key) {
+                    let ok =
+                        v.is_null() || v.as_str().is_some_and(|s| !s.trim().is_empty());
+                    if !ok {
+                        return Err(bad(
+                            "audio",
+                            format!("audio.{key} must be a non-empty string"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(v) = obj.get("stream_options") {
+        if !v.is_null() {
+            let Some(options) = v.as_object() else {
+                return Err(bad(
+                    "stream_options",
+                    "stream_options must be an object".into(),
+                ));
+            };
+            for key in ["include_usage", "include_obfuscation"] {
+                if let Some(v) = options.get(key) {
+                    if !v.is_null() && !v.is_boolean() {
+                        return Err(bad(
+                            "stream_options",
+                            format!("stream_options.{key} must be a boolean"),
+                        ));
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -1997,7 +2629,12 @@ fn unsupported_param_for_wire(
     // carrying an Anthropic server-tool type was forwarded verbatim
     // to OpenAI upstreams (which 400 on the type) and silently
     // dropped by the Claude translator. Only Claude-in -> Claude-wire
-    // identity passthrough carries them.
+    // identity passthrough carries them. Group children
+    // (`tools[].tools` / `tools[].function.tools`, recursively) are
+    // lifted to the top level by normalize_openai_tools, so the scan
+    // walks the whole tree: a nested server tool used to bypass the
+    // top-level scan, then forward verbatim to OpenAI upstreams or
+    // degrade into a same-named Gemini function declaration.
     fn is_anthropic_server_tool_type(ty: &str) -> bool {
         // Dated Anthropic server-tool types: web_search_20250305,
         // web_fetch_20250910, code_execution_20250522, bash_20250124,
@@ -2014,18 +2651,34 @@ fn unsupported_param_for_wire(
         .get("tools")
         .and_then(Value::as_array)
         .and_then(|tools| {
-            tools
-                .iter()
-                .filter_map(|t| t.get("type").and_then(Value::as_str))
-                .find(|ty| {
-                    if format == Format::Claude && wire != ProvFormat::Claude {
-                        *ty != "custom" && *ty != "function"
+            // Iterative walk over the same group-child containers
+            // validate_chat_request checks; ingress caps the tree at
+            // 1024 entries, and references keep this allocation-light.
+            let mut stack: Vec<&Value> = tools.iter().collect();
+            let mut found = None;
+            while let Some(tool) = stack.pop() {
+                if let Some(ty) = tool.get("type").and_then(Value::as_str) {
+                    let unsupported = if format == Format::Claude && wire != ProvFormat::Claude {
+                        ty != "custom" && ty != "function"
                     } else if format == Format::Claude && wire == ProvFormat::Claude {
                         false
                     } else {
                         is_anthropic_server_tool_type(ty)
+                    };
+                    if unsupported {
+                        found = Some(ty);
+                        break;
                     }
-                })
+                }
+                for children in [tool.get("tools"), tool.pointer("/function/tools")]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_array)
+                {
+                    stack.extend(children.iter());
+                }
+            }
+            found
         });
     if let Some(ty) = server_tool_type {
         let mut e = ApiError::unsupported_param("tools", lane);
@@ -2311,6 +2964,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 };
                 return e.into_response_for(req.inbound_format);
             }
+        }
+        // Deny-whole on nested routing targets (`models[]`,
+        // `provider.order`/`only`/`ignore`): the top-level model
+        // must not act as a cheap decoy for an expensive nested
+        // target forwarded verbatim to OpenRouter.
+        if let Some(denied) = nested_model_scope_denied(
+            &state,
+            entry,
+            // Bare/combo targets can still resolve to an OpenRouter
+            // candidate, the only chat lane honouring nested fields;
+            // judge that worst case until dispatch names a provider.
+            explicit_provider.as_deref().unwrap_or("openrouter"),
+            &req.body,
+        ) {
+            let e = crate::errors::ApiError::model_not_allowed(&entry.name, &denied);
+            return e.into_response_for(req.inbound_format);
         }
     }
     if let Some(prompt) = state.custom_system_prompt() {
@@ -2757,6 +3426,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Set once any candidate has failed with a quota / rate-limit exhaustion:
     // `fallbackOnlyOnQuotaExhaustion` targets stay parked until then.
     let mut quota_seen = false;
+    // Quota-only-insensitive identities that already produced an
+    // upstream verdict in this request. Expansion dedupe only
+    // collapses single-candidate leaf groups, so a normal leaf and
+    // its reserve twin inside a roster/block (or the reverse) both
+    // reach this loop; without this guard the twin redraws the
+    // exact lanes that just answered — soft cooldowns merely
+    // soft-skip it in the normal pass and the half-open probe then
+    // dispatches it. Dispatch-level only: chain order, weights and
+    // roster slots are untouched, and a twin that was merely gated
+    // or locally refused (no verdict) may still serve.
+    let mut dispatched_identities: Vec<String> = Vec::new();
     let mut last_selection_reason: Option<String> = None;
     // Candidates declined only because of a soft gate (provider cooldown /
     // open breaker / rate queue). They stay eligible for the half-open probe
@@ -2866,10 +3546,38 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         };
                         return e.into_response_for(req.inbound_format);
                     }
+                    // Nested routing targets re-judged under the
+                    // fresh scope for the same reason.
+                    if scoped {
+                        if let Some(denied) =
+                            nested_model_scope_denied(&state, &fresh, &cand.provider, &req.body)
+                        {
+                            let e = crate::errors::ApiError::model_not_allowed(
+                                &fresh.name,
+                                &denied,
+                            );
+                            return e.into_response_for(req.inbound_format);
+                        }
+                    }
                 }
             }
             if attempt_budget.exhausted() || Instant::now() >= deadline {
                 break 'passes;
+            }
+            // A roster/block twin of a candidate that already
+            // dispatched this request is the same lanes under the
+            // other quota-only spelling: never redraw it, in the
+            // normal pass or as the half-open probe. The configured
+            // same-candidate combo retry (`is_retry`) is the one
+            // deliberate redispatch and stays exempt; a reserve
+            // pinned to a sibling connection has a different
+            // identity and still serves.
+            if already_dispatched(&dispatched_identities, cand, is_retry) {
+                skipped.push(format!(
+                    "{}/{} (same target already dispatched this request)",
+                    cand.provider, cand.model
+                ));
+                continue;
             }
             // `fallbackOnlyOnQuotaExhaustion` (steps.ts@v3.8.55): a protected
             // target is a reserve, tried only after a sibling ran the quota
@@ -3545,6 +4253,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                                 )
                             };
                         }
+                        // The config/env lane (`account == None`) is
+                        // never pushed to `tried_keys` at draw time,
+                        // so duplicate lanes counted in
+                        // `accounts_left` (egress variants of one
+                        // credential) could redraw the same config
+                        // credential after a dispatched refusal.
+                        // Record it now — after dispatch, not at
+                        // draw, so the concurrency queue-redraw
+                        // above still re-draws it while it merely
+                        // waits for a slot.
+                        if account.is_none() && !tried_keys.contains(&circuit_key) {
+                            tried_keys.push(circuit_key.clone());
+                        }
                         out
                     };
                     let lane_id = combo::lane_id_for(
@@ -3672,6 +4393,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // mask an earlier quota gate's 429 + Retry-After.
             if !matches!(result, TryResult::Local(_)) {
                 dispatched_any = true;
+            }
+            // Only an upstream verdict marks the identity spent:
+            // a purely local refusal (or a connect/egress failure
+            // the upstream never saw) leaves its twin eligible.
+            if !is_local_result(&result) {
+                let identity = dispatch_identity(cand);
+                if !dispatched_identities.contains(&identity) {
+                    dispatched_identities.push(identity);
+                }
             }
             if selection_reason.is_some() {
                 last_selection_reason = selection_reason.clone();
@@ -5286,6 +6016,50 @@ fn is_quota_verdict(provider: &str, error: &ApiError) -> bool {
     error.status == 429 || terminal_quota_lane_verdict(provider, error)
 }
 
+/// Candidate identity with the quota-only spelling removed:
+/// provider + model + exact account restriction, exactly as
+/// [`combo::Candidate::identity`] spells it minus its trailing
+/// `q`/`-` marker. The same target named normally and as a
+/// quota-only reserve is one set of lanes; a sibling pin or a
+/// different subset stays a different identity.
+///
+/// The free-lane provider spelling is canonicalised too:
+/// `opencode` and `opencode-zen` are one lane (same upstream,
+/// designated accounts unioned across both aliases, same
+/// anonymous credential), and both aliases enter the free
+/// roster, so a roster/block twin under the other alias would
+/// otherwise redraw the exact credential pool that just
+/// answered — its circuit/quota keys are alias-spelled, so no
+/// cooldown gates it either. Paid models keep their provider
+/// spelling: their account pools are per-provider, so an alias
+/// twin there is a genuinely different set of lanes.
+fn dispatch_identity(candidate: &combo::Candidate) -> String {
+    let mut identity = if is_opencode_free_lane(&candidate.provider, &candidate.model) {
+        let mut canonical = candidate.clone();
+        canonical.provider = crate::opencode_free::CANONICAL_LANE_PROVIDER.to_string();
+        canonical.identity()
+    } else {
+        candidate.identity()
+    };
+    let _ = identity.pop();
+    identity
+}
+
+/// Has this candidate's quota-only-insensitive identity already
+/// dispatched in this request? The configured same-candidate
+/// combo retry is a deliberate redispatch of the very candidate
+/// that just answered, never a twin redraw, so it is exempt.
+fn already_dispatched(
+    dispatched_identities: &[String],
+    candidate: &combo::Candidate,
+    is_retry: bool,
+) -> bool {
+    !is_retry
+        && dispatched_identities
+            .iter()
+            .any(|identity| identity == &dispatch_identity(candidate))
+}
+
 /// Whether this attempt produced no upstream verdict: a
 /// pre-dispatch local failure, a pinned-egress transport
 /// failure (the tunnel died before the upstream saw the
@@ -6187,8 +6961,7 @@ async fn try_free_lane_candidate(
                                         // warm reservation is refunded
                                         // — it was never upstream
                                         // consumption (budget leak).
-                                        TryResult::Local(_)
-                                        | TryResult::Next(_)
+                                        TryResult::Local(_) | TryResult::Next(_)
                                             if is_local_result(&retry_result) =>
                                         {
                                             budget::refund(&credential.bucket);
@@ -6198,9 +6971,7 @@ async fn try_free_lane_candidate(
                                                     if e.code
                                                         == crate::upstream::egress::EGRESS_ERROR_CODE
                                             ) {
-                                                if let Some(label) =
-                                                    credential.egress.label()
-                                                {
+                                                if let Some(label) = credential.egress.label() {
                                                     budget::note_egress_failure(
                                                         &label,
                                                         now_ms(),
@@ -6276,10 +7047,14 @@ async fn try_free_lane_candidate(
                             // credential tried; returning this
                             // credential's own (possibly later)
                             // wait skipped it.
-                            let (error, retry_after_ms) = last_free_quota
-                                .take()
-                                .unwrap_or((error, retry_after_ms));
-                            return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket, quota_proven);
+                            let (error, retry_after_ms) =
+                                last_free_quota.take().unwrap_or((error, retry_after_ms));
+                            return (
+                                last_account,
+                                TryResult::FreeQuota(error, retry_after_ms),
+                                last_bucket,
+                                quota_proven,
+                            );
                         }
                         continue;
                     }
@@ -6318,8 +7093,7 @@ async fn try_free_lane_candidate(
                         continue;
                     }
                     TryResult::Next(error)
-                        if error.code
-                            == crate::upstream::executor::CONNECT_PHASE_CODE =>
+                        if error.code == crate::upstream::executor::CONNECT_PHASE_CODE =>
                     {
                         // BLOCK9: direct connect/DNS failure —
                         // upstream never saw it. Refund and
@@ -6481,9 +7255,7 @@ async fn try_free_lane_candidate(
                                 ));
                                 continue;
                             }
-                            Some((account, result))
-                                if is_local_result(&result) =>
-                            {
+                            Some((account, result)) if is_local_result(&result) => {
                                 // Probe failed before dispatch
                                 // (local, or connect/egress
                                 // transport — BLOCK9): the warm
@@ -6895,17 +7667,29 @@ fn opencode_go_normalize_tool_calls(
     }
 }
 
+fn opencode_go_is_allowed_tools_choice(object: &serde_json::Map<String, Value>) -> bool {
+    object
+        .get("tool_choice")
+        .and_then(|choice| choice.get("type"))
+        .and_then(Value::as_str)
+        == Some("allowed_tools")
+}
+
 /// The Go tier accepts only nested `{type:"function", function:{...}}` tools.
 /// Drop custom/vision tool kinds and malformed entries rather than fail the
 /// whole turn; an empty result also invalidates `tool_choice` and
-/// `parallel_tool_calls`.
+/// `parallel_tool_calls`. An `allowed_tools` choice survives that cleanup:
+/// it still has to fail closed as `"none"` below instead of vanishing and
+/// leaving the turn unrestricted.
 fn opencode_go_normalize_tools(object: &mut serde_json::Map<String, Value>) {
     let Some(tools) = object.get_mut("tools") else {
         return;
     };
     let Some(tools) = tools.as_array_mut() else {
         object.remove("tools");
-        object.remove("tool_choice");
+        if !opencode_go_is_allowed_tools_choice(object) {
+            object.remove("tool_choice");
+        }
         object.remove("parallel_tool_calls");
         return;
     };
@@ -6963,17 +7747,326 @@ fn opencode_go_normalize_tools(object: &mut serde_json::Map<String, Value>) {
     });
     if tools.is_empty() {
         object.remove("tools");
-        object.remove("tool_choice");
+        if !opencode_go_is_allowed_tools_choice(object) {
+            object.remove("tool_choice");
+        }
         object.remove("parallel_tool_calls");
     }
 }
 
+/// One entry of an `allowed_tools` subset, kind included: a function
+/// entry never keeps a same-named custom/server tool, or vice versa;
+/// a name-only entry matches function/custom; a server entry matches
+/// by type plus name when given. Entries collect into a hash set
+/// (duplicates collapse) so matching an offered tool is a few
+/// lookups, never a scan of the whole subset per tool.
+#[derive(PartialEq, Eq, Hash)]
+enum AllowedTool {
+    Function(String),
+    Custom(String),
+    Named(String),
+    Server { ty: String, name: Option<String> },
+}
+
+/// Whether an offered tool declaration is named by the subset. Every
+/// name spelling present (flat, `function.name`, `custom.name`) must
+/// agree: a declaration whose spellings differ is ambiguous about
+/// which tool it declares, so no entry keeps it.
+fn allowed_tool_matches(
+    tool: &Value,
+    entries: &std::collections::HashSet<AllowedTool>,
+) -> bool {
+    let ty = tool
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|ty| !ty.trim().is_empty());
+    // Kind is the `type` discriminator alone: a server-typed tool
+    // carrying a `function` container is still a server tool, and a
+    // function/name-only entry must not keep it. The offered name
+    // may sit in any spelling (canonical custom tools nest it under
+    // `custom.name`); agreement is checked below.
+    let is_server = matches!(ty, Some(ty) if ty != "function" && ty != "custom");
+    let offered_name = [
+        tool.get("name"),
+        tool.pointer("/function/name"),
+        tool.pointer("/custom/name"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|name| name.as_str())
+    .find(|name| !name.trim().is_empty());
+    let spellings_agree = [
+        tool.get("name"),
+        tool.pointer("/function/name"),
+        tool.pointer("/custom/name"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .filter(|name| !name.trim().is_empty())
+    .all(|name| Some(name) == offered_name);
+    if !spellings_agree {
+        return false;
+    }
+    // The entries that could keep this tool, by kind: a server tool
+    // is kept by a type-only entry or one naming it; a function/
+    // custom tool by its kind entry or a name-only entry.
+    if is_server {
+        let ty = ty.unwrap_or_default().to_string();
+        entries.contains(&AllowedTool::Server {
+            ty: ty.clone(),
+            name: None,
+        }) || offered_name.is_some_and(|name| {
+            entries.contains(&AllowedTool::Server {
+                ty,
+                name: Some(name.to_string()),
+            })
+        })
+    } else {
+        offered_name.is_some_and(|name| {
+            entries.contains(&AllowedTool::Named(name.to_string()))
+                || entries.contains(&if ty == Some("custom") {
+                    AllowedTool::Custom(name.to_string())
+                } else {
+                    AllowedTool::Function(name.to_string())
+                })
+        })
+    }
+}
+
+/// Prune tool declarations nested inside a kept declaration —
+/// `tools[].tools`, `tools[].function.tools`, and deeper — to the
+/// same subset. Pruning only the top level left an excluded tool
+/// declared (and callable) inside a kept one. A nested `tools`
+/// value that is not an array cannot be pruned entry-wise, so it
+/// goes entirely rather than ride along unexamined; an array left
+/// empty goes too, so no empty declaration list reaches the wire.
+/// Cross-kind containers go per type: a function tool carrying a
+/// `custom` container (name spellings agreeing or not) also
+/// declares a custom tool the subset never allowed, and vice
+/// versa; a server tool declares neither. An untyped declaration
+/// (Anthropic/legacy shape) keeps its containers, pruned below.
+fn prune_nested_tools(tool: &mut Value, keep: &dyn Fn(&Value) -> bool) {
+    let Some(object) = tool.as_object_mut() else {
+        return;
+    };
+    match object
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|ty| !ty.trim().is_empty())
+    {
+        Some("function") => {
+            object.remove("custom");
+        }
+        Some("custom") => {
+            object.remove("function");
+        }
+        Some(_) => {
+            object.remove("function");
+            object.remove("custom");
+        }
+        None => {}
+    }
+    let drop_tools = match object.get_mut("tools") {
+        Some(Value::Array(children)) => {
+            children.retain(|child| keep(child));
+            for child in children.iter_mut() {
+                prune_nested_tools(child, keep);
+            }
+            children.is_empty()
+        }
+        Some(_) => true,
+        None => false,
+    };
+    if drop_tools {
+        object.remove("tools");
+    }
+    for key in ["function", "custom"] {
+        if let Some(nested) = object.get_mut(key) {
+            prune_nested_tools(nested, keep);
+        }
+    }
+}
+
+/// Whether a declaration nested in a legacy `functions[]` entry is
+/// kept by the subset's function/name-only names: legacy children
+/// are function-kind, so a custom/server child of an allowed name
+/// is a kind collision, not a match, and every name spelling
+/// present must be allowed, not just one of them.
+fn legacy_nested_tool_kept(
+    tool: &Value,
+    allowed_function_names: &std::collections::HashSet<String>,
+) -> bool {
+    if !matches!(
+        tool.get("type")
+            .and_then(Value::as_str)
+            .filter(|ty| !ty.trim().is_empty()),
+        None | Some("function")
+    ) {
+        return false;
+    }
+    let mut named = false;
+    for name in [
+        tool.get("name"),
+        tool.pointer("/function/name"),
+        tool.pointer("/custom/name"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .filter(|name| !name.trim().is_empty())
+    {
+        named = true;
+        if !allowed_function_names.contains(name) {
+            return false;
+        }
+    }
+    named
+}
+
+/// Whether a top-level legacy `functions[]` entry is kept by the
+/// subset's function/name-only names. The flat `name` is the legacy
+/// spelling and must be present and allowed, and every other name
+/// spelling present (`function.name`, `custom.name`) must agree
+/// with it: `{"name":"read","function":{"name":"delete"}}` is
+/// ambiguous about which function it declares, so checking the
+/// flat name alone kept an excluded function declared. Agreement
+/// is required even when both spellings are allowed — which one
+/// an upstream honours is not ours to guess.
+fn legacy_top_level_kept(
+    function: &Value,
+    allowed_function_names: &std::collections::HashSet<String>,
+) -> bool {
+    // A typed legacy entry is not a plain function declaration: a
+    // custom/server `type` here is the same kind collision the
+    // nested check already refuses.
+    if !matches!(
+        function
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|ty| !ty.trim().is_empty()),
+        None | Some("function")
+    ) {
+        return false;
+    }
+    let Some(name) = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+    else {
+        return false;
+    };
+    allowed_function_names.contains(name)
+        && [
+            function.pointer("/function/name"),
+            function.pointer("/custom/name"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|spelling| !spelling.trim().is_empty())
+        .all(|spelling| spelling == name)
+}
+
 /// Normalise `tool_choice` to the nested Chat shape and drop values the Go tier
 /// rejects. A Responses-style flat choice is lifted, not forwarded verbatim.
+///
+/// `allowed_tools` has no Chat spelling, so the subset is enforced by
+/// pruning the offered tools to the named function tools and mapping the
+/// mode onto `"required"`/`"auto"` — dropping the choice while the full
+/// toolset stayed (the old behaviour) let the model call exactly the
+/// tools the client had excluded. Only function and name-only subset
+/// entries name a tool on this lane: a custom/server entry naming a
+/// same-named function is a kind collision, not a match. Subset names go
+/// through the same name normalisation as the declarations, so
+/// `read.file` still matches the offered `read file`. An
+/// empty/unnameable subset, or one that prunes to nothing, fails closed
+/// as `"none"` with no tools, matching the other lanes.
 fn opencode_go_normalize_tool_choice(object: &mut serde_json::Map<String, Value>) {
     let Some(choice) = object.get("tool_choice").cloned() else {
         return;
     };
+    if let Value::Object(choice) = &choice {
+        if choice.get("type").and_then(Value::as_str) == Some("allowed_tools") {
+            let mode = if choice.get("mode").and_then(Value::as_str) == Some("required") {
+                "required"
+            } else {
+                "auto"
+            };
+            let names: std::collections::HashSet<String> = choice
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| {
+                            match tool
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .filter(|ty| !ty.trim().is_empty())
+                            {
+                                None | Some("function") => {}
+                                Some(_) => return None,
+                            }
+                            // Blank spellings name nothing and must
+                            // not shadow a real one (validation
+                            // accepts either), but every non-blank
+                            // spelling present must agree: resolving
+                            // a disagreeing entry flat-first named a
+                            // tool the entry was ambiguous about.
+                            let mut spellings = [
+                                tool.get("name"),
+                                tool.pointer("/function/name"),
+                                tool.pointer("/custom/name"),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .filter(|name| !name.trim().is_empty());
+                            let name = spellings.next()?;
+                            if spellings.any(|spelling| spelling != name) {
+                                return None;
+                            }
+                            opencode_go_tool_name(name)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Only `function.name` can name a declaration here:
+            // the sanitizer runs `opencode_go_normalize_tools`
+            // first, which drops non-function kinds and retains
+            // only `type`/`function` on a tool and
+            // `name`/`description`/`parameters`/`strict`
+            // inside it, so a flat name spelling and any nested
+            // `tools` declaration are already stripped before
+            // this prune — neither can reach the wire, and
+            // re-checking them here would be dead code. If that
+            // retain ever loosens, the nested-declaration test
+            // asserting no nested `tools` key on this lane fails
+            // and this prune must grow the extra spellings back.
+            let keep = |tool: &Value| {
+                tool.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .and_then(opencode_go_tool_name)
+                    .is_some_and(|name| names.contains(&name))
+            };
+            if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+                tools.retain(|tool| keep(tool));
+            }
+            let has_tools = object
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty());
+            if names.is_empty() || !has_tools {
+                object.remove("tools");
+                object.remove("parallel_tool_calls");
+                object.insert("tool_choice".into(), json!("none"));
+            } else {
+                object.insert("tool_choice".into(), json!(mode));
+            }
+            return;
+        }
+    }
     let normalized = match choice {
         Value::String(choice) if matches!(choice.as_str(), "none" | "auto" | "required") => {
             Some(Value::String(choice))
@@ -6993,6 +8086,229 @@ fn opencode_go_normalize_tool_choice(object: &mut serde_json::Map<String, Value>
         }
         None => {
             object.remove("tool_choice");
+        }
+    }
+}
+
+/// Prune the legacy `functions[]`/`function_call` pair to an
+/// `allowed_tools` subset. Legacy entries are function-kind
+/// declarations, so only the subset's function/name-only names keep
+/// them: a custom/server entry of the same name is a kind collision,
+/// not a match. `function_call` survives only while a pruned
+/// declaration remains and it is `auto`/`none` or names a surviving
+/// declaration; a choice naming an excluded (or undeclared)
+/// function is dropped, never rewritten to another function. When
+/// the subset fails closed (`fail_closed`, no surviving tools) both
+/// fields go entirely, so no legacy declaration stays callable
+/// under a `none` choice whose grip on the legacy surface varies
+/// by upstream.
+fn prune_legacy_functions(
+    object: &mut serde_json::Map<String, Value>,
+    allowed_function_names: &std::collections::HashSet<String>,
+    fail_closed: bool,
+) {
+    if fail_closed {
+        object.remove("functions");
+        object.remove("function_call");
+        return;
+    }
+    let mut kept_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(functions) = object.get_mut("functions").and_then(Value::as_array_mut) {
+        functions.retain(|function| legacy_top_level_kept(function, allowed_function_names));
+        // Declarations nested inside a kept legacy entry prune to
+        // the same names; the top-level retain alone left an
+        // excluded function declared inside a kept one.
+        for function in functions.iter_mut() {
+            prune_nested_tools(function, &|child| {
+                legacy_nested_tool_kept(child, allowed_function_names)
+            });
+        }
+        kept_names = functions
+            .iter()
+            .filter_map(|function| {
+                function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+    }
+    if kept_names.is_empty() {
+        object.remove("functions");
+        object.remove("function_call");
+        return;
+    }
+    let keep_choice = match object.get("function_call") {
+        Some(Value::String(choice)) => matches!(choice.as_str(), "auto" | "none"),
+        Some(Value::Object(_)) => object.get("function_call").is_some_and(|choice| {
+            // Nested name spellings must agree with the flat name:
+            // `{"name":"read","function":{"name":"delete"}}` forces
+            // whichever spelling the upstream honours.
+            let flat = choice.get("name").and_then(Value::as_str);
+            flat.is_some_and(|name| kept_names.contains(name))
+                && [
+                    choice.pointer("/function/name"),
+                    choice.pointer("/custom/name"),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|spelling| !spelling.trim().is_empty())
+                .all(|spelling| Some(spelling) == flat)
+        }),
+        _ => false,
+    };
+    if !keep_choice {
+        object.remove("function_call");
+    }
+}
+
+/// Enforce an `allowed_tools` subset on wires with no subset spelling.
+///
+/// `allowed_tools` is a Responses spelling; Chat Completions defines
+/// only `auto`/`none`/`required`/named-function and Anthropic only
+/// `auto`/`any`/`tool`/`none`. The Claude, Gemini and Responses
+/// translators honour the subset and the opencode-go / free lanes
+/// prune it in their own shaping, but two lanes received the choice
+/// verbatim beside the full toolset: every other Chat provider, and
+/// Claude-to-Claude identity passthrough, which bypasses the Claude
+/// translator entirely (a subset sent to the Claude endpoint and
+/// routed to a Claude-wire provider, free-lane Anthropic shaping
+/// included — it assumes the translator already pruned). A strict
+/// upstream rejects the unknown type, a lenient one ignores it and
+/// the model could call exactly the excluded tools. Prune the
+/// offered tools kind-aware (a function entry never keeps a
+/// same-named custom/server tool, or vice versa; a name-only entry
+/// matches function/custom; a server entry matches by type plus name
+/// when given) and map the mode onto the wire's spellings, failing
+/// closed as none with no tools when nothing survives. Runs after
+/// the opencode-go sanitizer (which already converted its lane, name
+/// normalisation included) and skips the free Chat lane, whose
+/// shaping owns the subset there (gate-tool cap included); the free
+/// Anthropic lane still needs this prune, and its read-gate verdict
+/// comes from the original request body, so pruning first is safe.
+/// The legacy `functions[]`/`function_call` pair is a second,
+/// parallel declaration/choice surface on Chat wires: left alone, a
+/// function the subset excluded stayed callable (and forcible via
+/// `function_call`) beside the pruned `tools`, so it is pruned to
+/// the same subset by [`prune_legacy_functions`]. Declarations
+/// nested inside a kept tool prune recursively by the same
+/// kind-aware rules, so an excluded tool cannot ride inside one.
+fn prune_allowed_tools_for_wire(body: &mut Value, wire_format: ProvFormat, free_lane: bool) {
+    match wire_format {
+        ProvFormat::OpenAI if !free_lane => {}
+        ProvFormat::Claude => {}
+        _ => return,
+    }
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    let Some(choice) = object.get("tool_choice").cloned() else {
+        return;
+    };
+    if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return;
+    }
+    fn nonblank(value: Option<&Value>) -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+    }
+    let entries: std::collections::HashSet<AllowedTool> = choice
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    // Every name spelling present must agree, and
+                    // any of them can name the entry: reading only
+                    // the flat name for a server entry widened
+                    // `{type:web_search,function:{name:other}}` to
+                    // every server tool of that type, and resolving
+                    // a disagreeing entry flat-first named a tool
+                    // the entry was ambiguous about. A disagreeing
+                    // entry names nothing (a server entry does not
+                    // fall back to type-only).
+                    let mut spellings = [
+                        tool.get("name"),
+                        tool.pointer("/function/name"),
+                        tool.pointer("/custom/name"),
+                    ]
+                    .into_iter()
+                    .filter_map(nonblank);
+                    let name = spellings.next();
+                    if spellings.any(|spelling| Some(&spelling) != name.as_ref()) {
+                        return None;
+                    }
+                    match nonblank(tool.get("type")).as_deref() {
+                        Some("function") => name.map(AllowedTool::Function),
+                        Some("custom") => name.map(AllowedTool::Custom),
+                        Some(ty) => Some(AllowedTool::Server {
+                            ty: ty.to_string(),
+                            name,
+                        }),
+                        None => name.map(AllowedTool::Named),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| allowed_tool_matches(tool, &entries));
+        // Declarations nested inside a kept tool (`tools[].tools`,
+        // `tools[].function.tools`) prune to the same subset.
+        for tool in tools.iter_mut() {
+            prune_nested_tools(tool, &|child| allowed_tool_matches(child, &entries));
+        }
+    }
+    let has_tools = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    let allowed_function_names: std::collections::HashSet<String> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            AllowedTool::Function(name) | AllowedTool::Named(name) => Some(name.clone()),
+            AllowedTool::Custom(_) | AllowedTool::Server { .. } => None,
+        })
+        .collect();
+    // `plugins` is a parallel capability surface (e.g. OpenRouter
+    // web search) with no declaration to prune and no subset
+    // spelling that can allow it: under a restriction it goes.
+    object.remove("plugins");
+    prune_legacy_functions(
+        object,
+        &allowed_function_names,
+        entries.is_empty() || !has_tools,
+    );
+    let required = choice.get("mode").and_then(Value::as_str) == Some("required");
+    let disable_parallel = choice
+        .get("disable_parallel_tool_use")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || object.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false);
+    if entries.is_empty() || !has_tools {
+        object.remove("tools");
+        object.remove("parallel_tool_calls");
+        let none = match wire_format {
+            ProvFormat::Claude => json!({"type": "none"}),
+            _ => json!("none"),
+        };
+        object.insert("tool_choice".into(), none);
+    } else if wire_format == ProvFormat::Claude {
+        object.remove("parallel_tool_calls");
+        let mut mapped = json!({"type": if required { "any" } else { "auto" }});
+        if disable_parallel {
+            mapped["disable_parallel_tool_use"] = json!(true);
+        }
+        object.insert("tool_choice".into(), mapped);
+    } else {
+        let mode = if required { "required" } else { "auto" };
+        object.insert("tool_choice".into(), json!(mode));
+        if disable_parallel {
+            object.insert("parallel_tool_calls".into(), json!(false));
         }
     }
 }
@@ -7023,6 +8339,16 @@ fn sanitize_opencode_go_request(body: &mut Value, provider: &str, wire_format: P
     // Responses continuation fields (`include`, `input`, ...) and foreign
     // client options (`system`, `cache_control`, `route`, ...) in one place.
     object.retain(|key, _| opencode_go_top_level_fields().contains(&key.as_str()));
+    // Legacy `functions`/`function_call` and `plugins` are a
+    // parallel declaration/choice/capability surface: pruning
+    // only `tools` for an `allowed_tools` subset left a forced
+    // excluded function (and plugin capabilities no subset can
+    // allow) beside the pruned tools. The retain above already
+    // drops them; name them explicitly so loosening the field
+    // list cannot silently resurrect the surface.
+    object.remove("functions");
+    object.remove("function_call");
+    object.remove("plugins");
     // `n` > 1 is rejected by the model, and the gateway answers a single
     // choice anyway.
     if object.get("n").and_then(Value::as_u64) != Some(1) {
@@ -7159,9 +8485,20 @@ fn sanitize_opencode_go_request(body: &mut Value, provider: &str, wire_format: P
         }
     }
     // An empty tools array is rejected as a validation error. Without tools,
-    // tool_choice and parallel_tool_calls are meaningless and equally invalid.
+    // tool_choice and parallel_tool_calls are meaningless and equally invalid
+    // — except an `allowed_tools` restriction, which must still land as
+    // `"none"` rather than disappear.
     opencode_go_normalize_tools(object);
-    if !object.contains_key("tools") {
+    if opencode_go_is_allowed_tools_choice(object) {
+        opencode_go_normalize_tool_choice(object);
+        if object.contains_key("tools")
+            && object
+                .get("parallel_tool_calls")
+                .is_some_and(|value| !value.is_boolean())
+        {
+            object.remove("parallel_tool_calls");
+        }
+    } else if !object.contains_key("tools") {
         object.remove("tool_choice");
         object.remove("parallel_tool_calls");
     } else {
@@ -7871,6 +9208,7 @@ async fn try_candidate(
     normalize_assistant_tool_calls_for_chat(&mut upstream_body, wire_format);
     strip_stateful_history(&mut upstream_body, &cand.provider, wire_format);
     sanitize_opencode_go_request(&mut upstream_body, &cand.provider, wire_format);
+    prune_allowed_tools_for_wire(&mut upstream_body, wire_format, free_lane);
     sanitize_non_stream_options(&mut upstream_body, wire_format);
     sanitize_developer_role(&mut upstream_body, &cand.provider, wire_format);
     // `translator/index.ts:830-833` — the pre-serialisation tool-schema pass:
@@ -7912,7 +9250,16 @@ async fn try_candidate(
     // runs last so no sanitizer above can strip the gate tool or prompt.
     if free_lane {
         if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
-            crate::opencode_free::apply_agent_shape(&mut upstream_body, &cand.model, wire);
+            // An `allowed_tools` subset that excluded `read` must survive
+            // shaping: on the Anthropic wire the translator already
+            // pruned to the subset, so only the original body still
+            // carries the restriction.
+            crate::opencode_free::apply_agent_shape_with_read_excluded(
+                &mut upstream_body,
+                &cand.model,
+                wire,
+                crate::opencode_free::allowed_tools_excludes_read(&req.body),
+            );
         }
     }
     // Managed dashboard connections participate in routing: their stored
@@ -8262,8 +9609,7 @@ async fn try_candidate(
                 // through a non-free pinned egress). Mark it so
                 // every fold treats it as local: rotate to a
                 // sibling, never overwrite a proven quota A.
-                error.code =
-                    crate::upstream::executor::CONNECT_PHASE_CODE.to_string();
+                error.code = crate::upstream::executor::CONNECT_PHASE_CODE.to_string();
             }
             return TryResult::Next(error);
         }
@@ -10631,7 +11977,10 @@ async fn accumulate_stream_json(
             .map_err(|e| Box::new(ApiError::new(502, e.to_string())))?;
         for ev in events {
             if malformed_sse_frame(&ev) {
-                return Err(Box::new(ApiError::new(502, "upstream stream sent a malformed frame")));
+                return Err(Box::new(ApiError::new(
+                    502,
+                    "upstream stream sent a malformed frame",
+                )));
             }
             // Nothing is downstream yet, so an upstream error event
             // fails the attempt and the combo can fall back —
@@ -10920,6 +12269,121 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strip_invalid_regex_patterns_unchanged_is_none() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "pattern": "^[a-z]+$"},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "anyOf": [{"type": "string", "pattern": "^a$"}, {"type": "number"}],
+            "required": ["name"]
+        });
+        let mut removed = 0;
+        assert_eq!(strip_invalid_regex_patterns(&schema, &mut removed), None);
+        assert_eq!(removed, 0);
+        // Scalars and non-string patterns are likewise untouched.
+        assert_eq!(strip_invalid_regex_patterns(&json!("x"), &mut removed), None);
+        assert_eq!(
+            strip_invalid_regex_patterns(&json!({"pattern": 3}), &mut removed),
+            None
+        );
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn strip_invalid_regex_patterns_changed_keeps_surrounding_entries() {
+        // Entries before the first change (backfilled), between changes,
+        // and after the last change must all survive, in place; only the
+        // malformed patterns drop.
+        let schema = json!({
+            "type": "object",
+            "pattern": "[",
+            "properties": {
+                "name": {"type": "string", "pattern": "^[a-z]+$"},
+                "code": {"type": "string", "pattern": "("}
+            },
+            "anyOf": [
+                {"type": "string", "pattern": "^a$"},
+                {"type": "string", "pattern": "*"},
+                {"type": "number"}
+            ],
+            "required": ["name"]
+        });
+        let mut removed = 0;
+        assert_eq!(
+            strip_invalid_regex_patterns(&schema, &mut removed),
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "pattern": "^[a-z]+$"},
+                    "code": {"type": "string"}
+                },
+                "anyOf": [
+                    {"type": "string", "pattern": "^a$"},
+                    {"type": "string"},
+                    {"type": "number"}
+                ],
+                "required": ["name"]
+            }))
+        );
+        assert_eq!(removed, 3);
+    }
+
+    #[test]
+    fn strip_invalid_regex_patterns_leaves_data_payloads_alone() {
+        // `pattern` inside enum/const/default/examples is instance data,
+        // not a constraint: stripping it would change the allowed or
+        // default value. A property named `pattern` is likewise a name,
+        // not the keyword. Only real applicator subschemas are walked.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "choice": {"enum": [{"pattern": "["}, {"pattern": "^ok$"}]},
+                "fixed": {"const": {"pattern": "("}},
+                "preset": {"type": "object", "default": {"pattern": "*"}},
+                "sample": {"examples": [{"pattern": "+"}]},
+                "nested": {"contains": {"type": "string", "pattern": "["}}
+            },
+            "dependentSchemas": {
+                "choice": {"if": {"type": "string", "pattern": "("}}
+            }
+        });
+        let mut removed = 0;
+        assert_eq!(
+            strip_invalid_regex_patterns(&schema, &mut removed),
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "choice": {"enum": [{"pattern": "["}, {"pattern": "^ok$"}]},
+                    "fixed": {"const": {"pattern": "("}},
+                    "preset": {"type": "object", "default": {"pattern": "*"}},
+                    "sample": {"examples": [{"pattern": "+"}]},
+                    "nested": {"contains": {"type": "string"}}
+                },
+                "dependentSchemas": {
+                    "choice": {"if": {"type": "string"}}
+                }
+            }))
+        );
+        assert_eq!(removed, 2);
+
+        // Data payloads alone never trigger a change (or a clone).
+        let data_only = json!({
+            "enum": [{"pattern": "["}],
+            "default": {"pattern": "("}
+        });
+        let mut removed = 0;
+        assert_eq!(
+            strip_invalid_regex_patterns(&data_only, &mut removed),
+            None
+        );
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
     fn block5_quota_denial_quota_seen_survives_earlier_circuit_masking() {
         // Matrix over denial compositions: only a true quota
         // budget unlocks the reserve, in either note order, and
@@ -10952,6 +12416,114 @@ mod tests {
         masked.note_busy(500);
         masked.note_exhausted(60_000, "rpm");
         assert!(masked.reason().contains("rpm limit"), "{}", masked.reason());
+    }
+
+    #[test]
+    fn dispatch_guard_identity_ignores_quota_only_spelling_only() {
+        let candidate = |quota_only: bool, pin: Option<&str>, subset: &[&str]| {
+            combo::Candidate {
+                provider: "alpha".to_string(),
+                model: "m1".to_string(),
+                combo: None,
+                position: 0,
+                weight: 1.0,
+                order_locked: false,
+                label: None,
+                hidden: false,
+                quota_only,
+                decision_reason: None,
+                pinned_connection_id: pin.map(str::to_string),
+                allowed_connection_ids: subset.iter().map(|id| id.to_string()).collect(),
+                expansion_truncated: false,
+                promoted_over_blocked: false,
+            }
+        };
+        let normal = candidate(false, Some("conn-1"), &[]);
+        let reserve_twin = candidate(true, Some("conn-1"), &[]);
+        let sibling_pin = candidate(true, Some("conn-2"), &[]);
+        assert_eq!(
+            dispatch_identity(&normal),
+            dispatch_identity(&reserve_twin),
+            "normal leaf and reserve twin are one set of lanes"
+        );
+        assert_ne!(
+            dispatch_identity(&normal),
+            dispatch_identity(&sibling_pin),
+            "a reserve pinned to a sibling connection stays distinct"
+        );
+        // Subset spelling (order/duplicates) is one restriction.
+        assert_eq!(
+            dispatch_identity(&candidate(false, None, &["conn-2", "conn-1", "conn-1"])),
+            dispatch_identity(&candidate(true, None, &["conn-1", "conn-2"])),
+        );
+        let dispatched = vec![dispatch_identity(&normal)];
+        assert!(already_dispatched(&dispatched, &reserve_twin, false));
+        assert!(
+            !already_dispatched(&dispatched, &sibling_pin, false),
+            "sibling-pin reserve still serves"
+        );
+        assert!(
+            !already_dispatched(&dispatched, &normal, true),
+            "configured same-candidate retry is exempt"
+        );
+        assert!(!already_dispatched(&[], &reserve_twin, false));
+
+        // Free-lane alias twins are one lane: `opencode` and
+        // `opencode-zen` share the upstream, the unioned
+        // designated-account pool and the anonymous credential,
+        // and both enter the free roster. The alias twin must
+        // not redraw the pool that just answered, in either
+        // quota-only spelling; a sibling pin stays distinct,
+        // and paid models keep per-provider pools, so their
+        // alias twins stay distinct too.
+        let lane = |provider: &str, model: &str, quota_only: bool, pin: Option<&str>| {
+            combo::Candidate {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                quota_only,
+                pinned_connection_id: pin.map(str::to_string),
+                ..candidate(false, None, &[])
+            }
+        };
+        let dispatched = vec![dispatch_identity(&lane("opencode", "big-pickle", false, None))];
+        assert!(
+            already_dispatched(
+                &dispatched,
+                &lane("opencode-zen", "big-pickle", false, None),
+                false
+            ),
+            "free-lane alias twin must not redraw the same pool"
+        );
+        assert!(
+            already_dispatched(
+                &dispatched,
+                &lane("opencode-zen", "big-pickle", true, None),
+                false
+            ),
+            "reserve-spelled alias twin must not redraw either"
+        );
+        assert!(
+            !already_dispatched(
+                &dispatched,
+                &lane("opencode-zen", "big-pickle", false, Some("conn-1")),
+                false
+            ),
+            "a pinned alias candidate is a different restriction"
+        );
+        let paid = vec![dispatch_identity(&lane(
+            "opencode",
+            "muse-spark-1.3",
+            false,
+            None,
+        ))];
+        assert!(
+            !already_dispatched(
+                &paid,
+                &lane("opencode-zen", "muse-spark-1.3", false, None),
+                false
+            ),
+            "paid alias pools are per-provider and stay distinct"
+        );
     }
 
     #[test]
@@ -11872,6 +13444,857 @@ mod tests {
             json!({"type": "function", "function": {"name": "read_file"}})
         );
         assert!(body.get("parallel_tool_calls").is_none());
+    }
+
+    /// `allowed_tools` has no Chat spelling: the offered tools must be
+    /// pruned to the subset and the mode mapped onto required/auto.
+    /// Dropping the choice over the full toolset (the old behaviour)
+    /// let the model call exactly the excluded tools. An
+    /// empty/unnameable subset, a kind collision, or a subset matching
+    /// nothing offered fails closed as `"none"` with no tools.
+    #[test]
+    fn opencode_go_chat_allowed_tools_prunes_to_subset() {
+        let offered = json!([
+            {"type": "function", "function": {"name": "read"}},
+            {"type": "function", "function": {"name": "search"}},
+            {"type": "function", "function": {"name": "delete"}}
+        ]);
+        for (offered, subset, mode, want_tools, want_choice) in [
+            (offered.clone(), json!([{"type": "function", "name": "read"}]),
+             Some("required"), vec!["read"], "required"),
+            (offered.clone(), json!([{"type": "function", "name": "read"},
+                                     {"type": "function",
+                                      "function": {"name": "search"}}]),
+             Some("auto"), vec!["read", "search"], "auto"),
+            // Missing mode reads as auto; a name-only entry matches.
+            (offered.clone(), json!([{"name": "read"}]),
+             None, vec!["read"], "auto"),
+            // Blank flat name must not shadow the nested name.
+            (offered.clone(), json!([{"type": "function", "name": " ",
+                                      "function": {"name": "search"}}]),
+             Some("required"), vec!["search"], "required"),
+            // Subset names go through the declaration name
+            // normalisation: `read.file` is the offered `read file`.
+            (json!([{"type": "function", "function": {"name": "read file"}},
+                    {"type": "function", "function": {"name": "delete"}}]),
+             json!([{"type": "function", "name": "read.file"}]),
+             Some("required"), vec!["read_file"], "required"),
+            // Empty/unnameable subsets fail closed.
+            (offered.clone(), json!([]), Some("required"), vec![], "none"),
+            (offered.clone(), json!([{"type": "function"}]),
+             Some("auto"), vec![], "none"),
+            // Kind collisions must not widen: a custom/server subset
+            // entry never keeps the same-named function tool.
+            (offered.clone(), json!([{"type": "custom", "name": "read"}]),
+             Some("required"), vec![], "none"),
+            (offered.clone(),
+             json!([{"type": "web_search_20250305", "name": "read"}]),
+             Some("required"), vec![], "none"),
+            // A function subset does not resurrect a custom tool of
+            // the same name (the lane drops custom tools outright).
+            (json!([{"type": "custom", "name": "read"},
+                    {"type": "function", "function": {"name": "delete"}}]),
+             json!([{"type": "function", "name": "read"}]),
+             Some("required"), vec![], "none"),
+            // A subset naming nothing offered prunes to nothing.
+            (offered, json!([{"type": "function", "name": "ghost"}]),
+             Some("required"), vec![], "none"),
+        ] {
+            let choice = match mode {
+                Some(mode) => json!({"type": "allowed_tools", "mode": mode,
+                                     "tools": subset}),
+                None => json!({"type": "allowed_tools", "tools": subset}),
+            };
+            let mut body = json!({
+                "model": "beam-free",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": offered,
+                "tool_choice": choice,
+                "parallel_tool_calls": true
+            });
+            sanitize_opencode_go_request(&mut body, "opencode-go", ProvFormat::OpenAI);
+            let names: Vec<&str> = body["tools"].as_array()
+                .map(|a| a.iter()
+                    .filter_map(|t| t["function"]["name"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(names, want_tools, "subset {subset} mode {mode:?}: {body}");
+            assert!(!names.contains(&"delete"),
+                    "excluded tool offered: {body}");
+            assert_eq!(body["tool_choice"], want_choice,
+                       "subset {subset} mode {mode:?}: {body}");
+            assert_eq!(body.get("parallel_tool_calls").is_some(),
+                       !want_tools.is_empty(),
+                       "subset {subset} mode {mode:?}: {body}");
+        }
+    }
+
+    /// Generic Chat providers have no `allowed_tools` spelling
+    /// either: forwarding the choice verbatim beside the full
+    /// toolset let a lenient upstream ignore the restriction.
+    /// The subset must prune kind-aware and map the mode, failing
+    /// closed as `"none"`; Responses/free lanes keep their own
+    /// handling untouched.
+    #[test]
+    fn chat_wire_allowed_tools_prunes_to_subset() {
+        let offered = json!([
+            {"type": "function", "function": {"name": "read"}},
+            {"type": "custom", "name": "read"},
+            {"type": "web_search", "name": "search"},
+            {"type": "function", "function": {"name": "delete"}}
+        ]);
+        let names = |body: &Value| -> Vec<String> {
+            body["tools"].as_array()
+                .map(|a| a.iter().map(|t| {
+                    let ty = t["type"].as_str().unwrap_or("");
+                    let name = t["function"]["name"].as_str()
+                        .or_else(|| t["name"].as_str()).unwrap_or("");
+                    format!("{ty}:{name}")
+                }).collect())
+                .unwrap_or_default()
+        };
+        for (subset, mode, want_tools, want_choice) in [
+            (json!([{"type": "function", "name": "read"}]),
+             Some("required"), vec!["function:read"], "required"),
+            (json!([{"type": "custom", "name": "read"}]),
+             Some("auto"), vec!["custom:read"], "auto"),
+            // Name-only matches function/custom, never the server tool.
+            (json!([{"name": "read"}]), None,
+             vec!["function:read", "custom:read"], "auto"),
+            (json!([{"name": "search"}]), Some("required"), vec![], "none"),
+            // Server entry matches by type, plus name when given.
+            (json!([{"type": "web_search"}]), Some("required"),
+             vec!["web_search:search"], "required"),
+            (json!([{"type": "web_search", "name": "other"}]),
+             Some("required"), vec![], "none"),
+            // Blank flat name must not shadow the nested name.
+            (json!([{"type": "function", "name": " ",
+                     "function": {"name": "read"}}]),
+             Some("auto"), vec!["function:read"], "auto"),
+            (json!([]), Some("required"), vec![], "none"),
+            (json!([{"type": "function", "name": "ghost"}]),
+             Some("auto"), vec![], "none"),
+        ] {
+            let choice = match mode {
+                Some(mode) => json!({"type": "allowed_tools", "mode": mode,
+                                     "tools": subset}),
+                None => json!({"type": "allowed_tools", "tools": subset}),
+            };
+            let mut body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": offered,
+                "tool_choice": choice,
+                "parallel_tool_calls": true
+            });
+            prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+            assert_eq!(names(&body), want_tools,
+                       "subset {subset} mode {mode:?}: {body}");
+            assert_eq!(body["tool_choice"], want_choice,
+                       "subset {subset} mode {mode:?}: {body}");
+            assert_eq!(body.get("parallel_tool_calls").is_some(),
+                       !want_tools.is_empty(),
+                       "subset {subset} mode {mode:?}: {body}");
+        }
+        // disable_parallel_tool_use survives as parallel_tool_calls.
+        let mut body = json!({
+            "tools": offered,
+            "tool_choice": {"type": "allowed_tools", "mode": "auto",
+                            "disable_parallel_tool_use": true,
+                            "tools": [{"type": "function", "name": "read"}]}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body["parallel_tool_calls"], false, "{body}");
+        // Responses wire honours the subset natively; the Gemini
+        // translator and the free Chat lane shape it themselves;
+        // other choices are untouched.
+        for (wire, free_lane) in [
+            (ProvFormat::OpenAIResponses, false),
+            (ProvFormat::OpenAI, true),
+            (ProvFormat::Gemini, false),
+        ] {
+            let mut body = json!({
+                "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": "required",
+                                "tools": [{"type": "function", "name": "read"}]}
+            });
+            let original = body.clone();
+            prune_allowed_tools_for_wire(&mut body, wire, free_lane);
+            assert_eq!(body, original, "{wire:?} free={free_lane}");
+        }
+        let mut body = json!({"tools": offered, "tool_choice": "required"});
+        let original = body.clone();
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body, original);
+    }
+
+    /// The legacy `functions[]`/`function_call` pair is a parallel
+    /// declaration/choice surface: pruning only `tools` left an
+    /// excluded function callable — and forcible via
+    /// `function_call` — beside the subset. It must prune to the
+    /// same kind-aware subset, drop a choice naming an excluded or
+    /// undeclared function, and vanish entirely when the subset
+    /// fails closed.
+    #[test]
+    fn chat_wire_allowed_tools_prunes_legacy_functions() {
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let function = |name: &str| json!({"name": name, "parameters": {"type": "object"}});
+        let names = |body: &Value, key: &str| -> Vec<String> {
+            body[key].as_array()
+                .map(|a| a.iter()
+                    .filter_map(|t| t["function"]["name"].as_str()
+                        .or_else(|| t["name"].as_str()).map(str::to_string))
+                    .collect())
+                .unwrap_or_default()
+        };
+        // The reported repro: subset requires `read`, but the legacy
+        // pair declares and forces `delete`. `delete` must be
+        // unreachable on every surface.
+        let mut body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [tool("read"), tool("delete")],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"}]},
+            "functions": [function("delete")],
+            "function_call": {"name": "delete"}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(names(&body, "tools"), vec!["read"], "{body}");
+        assert_eq!(body["tool_choice"], "required", "{body}");
+        assert!(body.get("functions").is_none(), "{body}");
+        assert!(body.get("function_call").is_none(), "{body}");
+        assert!(!body.to_string().contains("delete"), "{body}");
+
+        for (subset, functions, function_call, want_functions, want_call) in [
+            // Surviving legacy declaration stays; the excluded
+            // forced choice is dropped, not rewritten.
+            (json!([{"type": "function", "name": "read"}]),
+             json!([function("read"), function("delete")]),
+             json!({"name": "delete"}), vec!["read"], None),
+            // A choice naming a surviving declaration is the
+            // client's narrower intent and stays.
+            (json!([{"name": "read"}]),
+             json!([function("read"), function("delete")]),
+             json!({"name": "read"}), vec!["read"], Some(json!({"name": "read"}))),
+            // `auto`/`none` govern the pruned declarations only.
+            (json!([{"type": "function", "name": "read"}]),
+             json!([function("read"), function("delete")]),
+             json!("auto"), vec!["read"], Some(json!("auto"))),
+            (json!([{"type": "function", "name": "read"}]),
+             json!([function("read"), function("delete")]),
+             json!("none"), vec!["read"], Some(json!("none"))),
+            // Kind collision: a custom subset entry named `read`
+            // never keeps the legacy function `read`.
+            (json!([{"type": "custom", "name": "read"}]),
+             json!([function("read")]),
+             json!({"name": "read"}), vec![], None),
+            // A choice naming an allowed but undeclared function
+            // (no surviving legacy declaration of that name) drops.
+            (json!([{"type": "function", "name": "read"},
+                    {"type": "function", "name": "search"}]),
+             json!([function("read")]),
+             json!({"name": "search"}), vec!["read"], None),
+            // No legacy declaration survives: an `auto` choice has
+            // nothing left to govern and drops with the pair.
+            (json!([{"type": "function", "name": "read"}]),
+             json!([function("delete")]),
+             json!("auto"), vec![], None),
+        ] {
+            let mut body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [tool("read"), tool("search"),
+                          {"type": "custom", "name": "read"}, tool("delete")],
+                "tool_choice": {"type": "allowed_tools", "mode": "required",
+                                "tools": subset},
+                "functions": functions,
+                "function_call": function_call
+            });
+            prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+            assert_eq!(names(&body, "functions"), want_functions,
+                       "subset {subset}: {body}");
+            assert_eq!(body.get("function_call"), want_call.as_ref(),
+                       "subset {subset}: {body}");
+            assert!(!names(&body, "tools").contains(&"delete".to_string()),
+                    "subset {subset}: {body}");
+        }
+
+        // Fail closed: the subset matches no offered tool, so the
+        // legacy pair goes entirely even though it declares an
+        // allowed name — nothing stays callable under `none`.
+        let mut body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [tool("delete")],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"}]},
+            "functions": [function("read")],
+            "function_call": "auto"
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body["tool_choice"], "none", "{body}");
+        assert!(body.get("tools").is_none(), "{body}");
+        assert!(body.get("functions").is_none(), "{body}");
+        assert!(body.get("function_call").is_none(), "{body}");
+
+        // Without an `allowed_tools` restriction the legacy pair is
+        // the client's own surface and stays untouched.
+        let mut body = json!({
+            "tools": [tool("read"), tool("delete")],
+            "tool_choice": "required",
+            "functions": [function("delete")],
+            "function_call": {"name": "delete"}
+        });
+        let original = body.clone();
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body, original);
+    }
+
+    /// Declarations nested inside a kept tool are another surface:
+    /// pruning only the top level left an excluded tool declared
+    /// under `tools[].tools` / `tools[].function.tools` (and inside
+    /// a kept legacy entry) beside the subset. Nested children
+    /// prune recursively by the same kind-aware rules on the Chat
+    /// and Claude lanes; the opencode-go lane strips nested
+    /// declarations in its tool normalisation instead. Either
+    /// way the excluded name must be absent from the whole
+    /// outbound body.
+    #[test]
+    fn allowed_tools_prunes_nested_declarations() {
+        let mut body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "read"},
+                 "tools": [
+                     {"type": "function", "function": {"name": "write"}},
+                     {"type": "function", "function": {"name": "delete"}},
+                     // Kind collision: a nested custom `write` is
+                     // not the allowed function `write`.
+                     {"type": "custom", "name": "write"}
+                 ]},
+                {"type": "function", "function": {"name": "write", "tools": [
+                    {"type": "function", "name": "read",
+                     "function": {"name": "read"},
+                     "tools": [{"type": "function",
+                                "function": {"name": "delete"}}]},
+                    {"name": "delete"}
+                ]}},
+                {"type": "function", "function": {"name": "delete"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"},
+                                      {"type": "function", "name": "write"}]},
+            "functions": [
+                {"name": "read",
+                 "tools": [{"name": "write"}, {"name": "delete"}],
+                 "function": {"tools": [
+                     {"type": "function", "function": {"name": "delete"}}]}},
+                {"name": "delete"}
+            ],
+            "function_call": "auto"
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body["tool_choice"], "required", "{body}");
+        assert!(!body.to_string().contains("delete"), "{body}");
+        // Allowed nested children survive; the deeper level pruned
+        // to nothing drops its `tools` key entirely.
+        assert_eq!(
+            body["tools"][0]["tools"].as_array().unwrap().len(),
+            1,
+            "{body}"
+        );
+        assert_eq!(
+            body["tools"][0]["tools"][0]["function"]["name"], "write",
+            "{body}"
+        );
+        assert_eq!(
+            body["tools"][1]["function"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "{body}"
+        );
+        assert!(
+            body["tools"][1]["function"]["tools"][0]
+                .get("tools")
+                .is_none(),
+            "{body}"
+        );
+        assert_eq!(
+            body["functions"][0]["tools"].as_array().unwrap().len(),
+            1,
+            "{body}"
+        );
+        assert!(
+            body["functions"][0]["function"].get("tools").is_none(),
+            "{body}"
+        );
+
+        // A nested `tools` value that is not an array cannot be
+        // pruned entry-wise and goes entirely.
+        let mut body = json!({
+            "tools": [{"type": "function",
+                       "function": {"name": "read", "tools": [
+                           {"type": "function", "function": {"name": "delete"}}]},
+                       "tools": "delete"}],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"}]}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert!(!body.to_string().contains("delete"), "{body}");
+        assert!(body["tools"][0].get("tools").is_none(), "{body}");
+        assert!(
+            body["tools"][0]["function"].get("tools").is_none(),
+            "{body}"
+        );
+
+        // Claude wire, Anthropic tool shapes.
+        let mut body = json!({
+            "tools": [{"name": "read", "input_schema": {"type": "object"},
+                       "tools": [{"name": "read"}, {"name": "delete"}]},
+                      {"name": "delete", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"name": "read"}]}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::Claude, false);
+        assert!(!body.to_string().contains("delete"), "{body}");
+        assert_eq!(
+            body["tools"][0]["tools"].as_array().unwrap().len(),
+            1,
+            "{body}"
+        );
+
+        // The opencode-go lane converts the choice itself. Its
+        // tool normalisation runs before that prune and retains
+        // only `type`/`function` (and `name`/`description`/
+        // `parameters`/`strict` inside), so nested declarations
+        // never survive to be pruned: the contract is that no
+        // nested `tools` key reaches the wire at all, allowed
+        // child included, and the excluded name is absent.
+        let mut body = json!({
+            "model": "beam-free",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function",
+                       "function": {"name": "read", "tools": [
+                           {"type": "function", "function": {"name": "delete"}}]},
+                       "tools": [
+                           {"type": "function", "function": {"name": "read"}},
+                           {"type": "function", "function": {"name": "delete"}}]}],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"}]}
+        });
+        sanitize_opencode_go_request(&mut body, "opencode-go", ProvFormat::OpenAI);
+        assert_eq!(body["tool_choice"], "required", "{body}");
+        assert!(!body.to_string().contains("delete"), "{body}");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["tools"][0]["function"]["name"], "read", "{body}");
+        assert!(body["tools"][0].get("tools").is_none(), "{body}");
+        assert!(
+            body["tools"][0]["function"].get("tools").is_none(),
+            "{body}"
+        );
+    }
+
+    /// Cross-kind containers on a kept declaration: name spellings
+    /// agreeing is not enough — a function tool carrying a
+    /// `custom: {name: read}` container also declares a custom
+    /// `read` the subset never allowed (and vice versa; a server
+    /// tool declares neither). The container of the other kind
+    /// goes, at the top level and nested.
+    #[test]
+    fn allowed_tools_strips_cross_kind_containers() {
+        let mut body = json!({
+            "tools": [
+                {"type": "function", "function": {"name": "read"},
+                 "custom": {"name": "read"},
+                 "tools": [
+                     {"type": "function", "function": {"name": "write"},
+                      "custom": {"name": "write"}}
+                 ]},
+                {"type": "custom", "name": "grep",
+                 "custom": {"name": "grep"},
+                 "function": {"name": "grep"}},
+                {"type": "web_search", "name": "search",
+                 "function": {"name": "search"},
+                 "custom": {"name": "search"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"},
+                                      {"type": "function", "name": "write"},
+                                      {"type": "custom", "name": "grep"},
+                                      {"type": "web_search", "name": "search"}]}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 3, "{body}");
+        assert!(body["tools"][0].get("custom").is_none(), "{body}");
+        assert_eq!(body["tools"][0]["function"]["name"], "read", "{body}");
+        assert!(body["tools"][0]["tools"][0].get("custom").is_none(), "{body}");
+        assert!(body["tools"][1].get("function").is_none(), "{body}");
+        assert_eq!(body["tools"][1]["custom"]["name"], "grep", "{body}");
+        assert!(body["tools"][2].get("function").is_none(), "{body}");
+        assert!(body["tools"][2].get("custom").is_none(), "{body}");
+        assert_eq!(body["tools"][2]["name"], "search", "{body}");
+    }
+
+    /// The Go sanitizer prunes more than `tools`: legacy
+    /// `functions`/`function_call` (a forced excluded function)
+    /// and `plugins` must not survive beside an `allowed_tools`
+    /// subset — or at all on this closed-schema lane.
+    #[test]
+    fn opencode_go_sanitize_prunes_legacy_and_plugins() {
+        let mut body = json!({
+            "model": "beam-free",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "function", "function": {"name": "delete"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"}]},
+            "functions": [{"name": "delete",
+                           "parameters": {"type": "object", "properties": {}}}],
+            "function_call": {"name": "delete"},
+            "plugins": [{"id": "web"}]
+        });
+        sanitize_opencode_go_request(&mut body, "opencode-go", ProvFormat::OpenAI);
+        assert_eq!(body["tool_choice"], "required", "{body}");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{body}");
+        assert!(body.get("functions").is_none(), "{body}");
+        assert!(body.get("function_call").is_none(), "{body}");
+        assert!(body.get("plugins").is_none(), "{body}");
+        assert!(!body.to_string().contains("delete"), "{body}");
+    }
+
+    /// Subset-entry name spellings: a server entry named only via
+    /// `function.name`/`custom.name` names that one server tool, not
+    /// every tool of its type; an entry whose spellings disagree
+    /// names nothing (never resolved flat-first, never widened to
+    /// type-only). Covers the generic Chat/Claude-wire parser and
+    /// the opencode-go parser.
+    #[test]
+    fn allowed_tools_subset_entry_name_spellings() {
+        let offered = json!([
+            {"type": "web_search", "name": "search"},
+            {"type": "web_search", "name": "other"},
+            {"type": "function", "function": {"name": "read"}},
+            {"type": "function", "function": {"name": "delete"}}
+        ]);
+        for subset_entry in [
+            json!({"type": "web_search", "function": {"name": "other"}}),
+            json!({"type": "web_search", "custom": {"name": "other"}}),
+            json!({"type": "web_search", "name": "other",
+                   "function": {"name": "other"}}),
+        ] {
+            let mut body = json!({
+                "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": "required",
+                                "tools": [subset_entry]}
+            });
+            prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{body}");
+            assert_eq!(body["tools"][0]["name"], "other", "{body}");
+            assert_eq!(body["tool_choice"], "required", "{body}");
+        }
+        // Disagreeing entries name nothing: the subset fails closed
+        // even though one spelling names an offered tool, and a
+        // disagreeing server entry does not widen to type-only.
+        for subset_entry in [
+            json!({"type": "function", "name": "read",
+                   "function": {"name": "delete"}}),
+            json!({"type": "function", "name": "delete",
+                   "function": {"name": "read"}}),
+            json!({"name": "read", "custom": {"name": "delete"}}),
+            json!({"type": "custom", "name": "read",
+                   "custom": {"name": "delete"}}),
+            json!({"type": "web_search", "name": "search",
+                   "function": {"name": "other"}}),
+        ] {
+            let mut body = json!({
+                "tools": offered,
+                "tool_choice": {"type": "allowed_tools", "mode": "required",
+                                "tools": [subset_entry]}
+            });
+            prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+            assert!(body.get("tools").is_none(), "{body}");
+            assert_eq!(body["tool_choice"], "none", "{body}");
+        }
+        // Agreeing spellings still name the tool.
+        let mut body = json!({
+            "tools": offered,
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read",
+                                       "function": {"name": "read"}}]}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["tools"][0]["function"]["name"], "read", "{body}");
+
+        // opencode-go: a disagreeing entry names nothing there too;
+        // an agreeing one (blank flat spelling aside) still names.
+        for (subset_entry, want) in [
+            (json!({"type": "function", "name": "read",
+                    "function": {"name": "delete"}}), Vec::<&str>::new()),
+            (json!({"name": "read", "custom": {"name": "delete"}}), vec![]),
+            (json!({"type": "function", "name": " ",
+                    "function": {"name": "read"}}), vec!["read"]),
+            (json!({"type": "function", "name": "read",
+                    "function": {"name": "read"}}), vec!["read"]),
+        ] {
+            let mut body = json!({
+                "model": "beam-free",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "read"}},
+                    {"type": "function", "function": {"name": "delete"}}
+                ],
+                "tool_choice": {"type": "allowed_tools", "mode": "required",
+                                "tools": [subset_entry]}
+            });
+            sanitize_opencode_go_request(&mut body, "opencode-go", ProvFormat::OpenAI);
+            let names: Vec<&str> = body["tools"].as_array()
+                .map(|tools| tools.iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(names, want, "{body}");
+            assert!(!body.to_string().contains("delete"), "{body}");
+        }
+    }
+
+    /// Kind/entry-spelling holes: a server-typed hybrid carrying a
+    /// `function` container must not be kept by a function entry, a
+    /// nested-named server entry must not widen to type-only, a
+    /// disagreeing subset entry allows nothing, a typed legacy
+    /// entry is a kind collision, `function_call` nested spellings
+    /// must agree, and `plugins` cannot ride under a restriction.
+    #[test]
+    fn allowed_tools_hybrid_and_entry_spelling_holes() {
+        let mut body = json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "web_search", "name": "search",
+                 "function": {"name": "search"}},
+                {"type": "web_search", "name": "search_a"},
+                {"type": "web_search", "name": "search_b"},
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "custom", "custom": {"name": "grep"}}
+            ],
+            // Legacy pair names the allowed function `search`:
+            // the typed entry is a kind collision and goes, the
+            // plain one stays, and a `function_call` whose nested
+            // spelling disagrees with its flat name goes too.
+            "functions": [
+                {"name": "search", "type": "web_search"},
+                {"name": "search"}
+            ],
+            "function_call": {"name": "search",
+                              "function": {"name": "delete"}},
+            "plugins": [{"id": "web"}],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "search"},
+                          {"type": "web_search",
+                           "function": {"name": "search_a"}},
+                          {"type": "function", "name": "read",
+                           "function": {"name": "delete"}},
+                          {"type": "custom",
+                           "custom": {"name": "grep"}}]}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        let text = body.to_string();
+        assert!(!text.contains("search_b"), "{body}");
+        assert!(!text.contains("delete"), "{body}");
+        assert!(body.get("plugins").is_none(), "{body}");
+        assert!(body.get("function_call").is_none(), "{body}");
+        // search hybrid pruned, search_a kept, read pruned
+        // (disagreeing entry), canonical custom grep kept.
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2, "{body}");
+        assert_eq!(body["functions"].as_array().unwrap().len(), 1, "{body}");
+    }
+
+    /// Name-spelling disagreement matrix: a declaration spelling
+    /// its name more than once (flat `name`, `function.name`,
+    /// `custom.name`) is kept only when every spelling agrees and
+    /// is allowed — including when both spellings are allowed but
+    /// differ, since which one an upstream honours is not ours to
+    /// guess. Covers generic Chat tools, the legacy `functions[]`
+    /// top level, and the opencode-go flat spelling (stripped by
+    /// normalisation, so only `function.name` can name a tool).
+    #[test]
+    fn allowed_tools_name_spelling_disagreement_matrix() {
+        let mut body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                // Flat vs function.name: excluded, both-allowed,
+                // and agreeing control.
+                {"type": "function", "name": "read",
+                 "function": {"name": "delete"}},
+                {"type": "function", "name": "read",
+                 "function": {"name": "write"}},
+                {"type": "function", "name": "read",
+                 "function": {"name": "read"}},
+                // A custom.name spelling on a function tool counts.
+                {"type": "function", "function": {"name": "read"},
+                 "custom": {"name": "delete"}},
+                // Flat vs custom.name: excluded, both-allowed,
+                // and agreeing control.
+                {"type": "custom", "name": "read",
+                 "custom": {"name": "delete"}},
+                {"type": "custom", "name": "write",
+                 "custom": {"name": "read"}},
+                {"type": "custom", "name": "read",
+                 "custom": {"name": "read"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"},
+                                      {"type": "function", "name": "write"},
+                                      {"type": "custom", "name": "read"},
+                                      {"type": "custom", "name": "write"}]},
+            "functions": [
+                // Legacy top level: same matrix over the flat
+                // legacy spelling.
+                {"name": "read", "function": {"name": "delete"}},
+                {"name": "read", "function": {"name": "write"}},
+                {"name": "read", "custom": {"name": "delete"}},
+                {"name": "write", "custom": {"name": "read"}},
+                {"name": "read", "function": {"name": "read"}},
+                {"name": "write"},
+                // No flat legacy spelling: not a legacy entry.
+                {"function": {"name": "read"}}
+            ],
+            "function_call": "auto"
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        assert_eq!(body["tool_choice"], "required", "{body}");
+        assert!(!body.to_string().contains("delete"), "{body}");
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "{body}");
+        assert_eq!(tools[0]["type"], "function", "{body}");
+        assert_eq!(tools[0]["function"]["name"], "read", "{body}");
+        assert_eq!(tools[1]["type"], "custom", "{body}");
+        assert_eq!(tools[1]["custom"]["name"], "read", "{body}");
+        let functions = body["functions"].as_array().unwrap();
+        let function_names: Vec<&str> = functions
+            .iter()
+            .filter_map(|function| function["name"].as_str())
+            .collect();
+        assert_eq!(function_names, vec!["read", "write"], "{body}");
+        assert_eq!(body["function_call"], "auto", "{body}");
+
+        // Opencode-go flat spelling: normalisation strips the
+        // flat name before the subset prune, so a flat excluded
+        // name beside an allowed `function.name` cannot reach
+        // the wire, and an allowed flat name cannot rescue an
+        // excluded `function.name`.
+        let mut body = json!({
+            "model": "beam-free",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "name": "delete",
+                 "function": {"name": "read"}},
+                {"type": "function", "name": "read",
+                 "function": {"name": "delete"}},
+                {"type": "function", "function": {"name": "read"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "read"}]}
+        });
+        sanitize_opencode_go_request(&mut body, "opencode-go", ProvFormat::OpenAI);
+        assert_eq!(body["tool_choice"], "required", "{body}");
+        assert!(!body.to_string().contains("delete"), "{body}");
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "{body}");
+        for tool in tools {
+            assert_eq!(tool["function"]["name"], "read", "{body}");
+            assert!(tool.get("name").is_none(), "{body}");
+            assert!(tool.get("tools").is_none(), "{body}");
+        }
+    }
+
+    /// Claude-to-Claude identity passthrough bypasses the Claude
+    /// translator, so a subset sent to the Claude endpoint reached
+    /// Claude-wire upstreams verbatim beside the full toolset (the
+    /// free Anthropic lane included: its shaping assumes the
+    /// translator already pruned). The subset must prune kind-aware
+    /// over Anthropic tool shapes and map the mode onto any/auto,
+    /// failing closed as {type:none} with no tools.
+    #[test]
+    fn claude_wire_allowed_tools_prunes_to_subset() {
+        let offered = json!([
+            {"name": "read", "input_schema": {"type": "object"}},
+            {"type": "custom", "name": "read"},
+            {"type": "web_search_20250305", "name": "web_search"},
+            {"name": "delete", "input_schema": {"type": "object"}}
+        ]);
+        let names = |body: &Value| -> Vec<String> {
+            body["tools"].as_array()
+                .map(|a| a.iter().map(|t| {
+                    format!("{}:{}", t["type"].as_str().unwrap_or(""),
+                            t["name"].as_str().unwrap_or(""))
+                }).collect())
+                .unwrap_or_default()
+        };
+        for (subset, mode, want_tools, want_choice) in [
+            (json!([{"type": "function", "name": "read"}]),
+             "required", vec![":read"], "any"),
+            (json!([{"type": "custom", "name": "read"}]),
+             "auto", vec!["custom:read"], "auto"),
+            // Name-only matches client/custom, never the server tool.
+            (json!([{"name": "read"}]),
+             "auto", vec![":read", "custom:read"], "auto"),
+            (json!([{"name": "web_search"}]),
+             "required", vec![], "none"),
+            // Server entry matches by type, plus name when given.
+            (json!([{"type": "web_search_20250305"}]),
+             "required", vec!["web_search_20250305:web_search"], "any"),
+            (json!([{"type": "web_search_20250305", "name": "other"}]),
+             "required", vec![], "none"),
+            (json!([]), "required", vec![], "none"),
+            (json!([{"type": "function", "name": "ghost"}]),
+             "auto", vec![], "none"),
+        ] {
+            // Both the plain Claude lane and the free Anthropic lane
+            // (free_lane=true) must prune; only free Chat shapes its
+            // own subset.
+            for free_lane in [false, true] {
+                let mut body = json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": offered,
+                    "tool_choice": {"type": "allowed_tools", "mode": mode,
+                                    "tools": subset},
+                    "parallel_tool_calls": true
+                });
+                prune_allowed_tools_for_wire(&mut body, ProvFormat::Claude, free_lane);
+                assert_eq!(names(&body), want_tools,
+                           "subset {subset} mode {mode} free={free_lane}: {body}");
+                assert_eq!(body["tool_choice"]["type"], want_choice,
+                           "subset {subset} mode {mode} free={free_lane}: {body}");
+                assert!(body.get("parallel_tool_calls").is_none(),
+                        "subset {subset} mode {mode} free={free_lane}: {body}");
+                if want_tools.is_empty() {
+                    assert!(body.get("tools").is_none(), "{body}");
+                }
+            }
+        }
+        // disable_parallel_tool_use stays on the mapped choice.
+        let mut body = json!({
+            "tools": offered,
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "disable_parallel_tool_use": true,
+                            "tools": [{"name": "read"}]}
+        });
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::Claude, false);
+        assert_eq!(body["tool_choice"],
+                   json!({"type": "any", "disable_parallel_tool_use": true}),
+                   "{body}");
+        // A native Anthropic choice is untouched.
+        let mut body = json!({"tools": offered,
+                              "tool_choice": {"type": "tool", "name": "read"}});
+        let original = body.clone();
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::Claude, false);
+        assert_eq!(body, original);
     }
 
     #[test]
@@ -14983,6 +17406,101 @@ mod quota_dispatch_tests {
         assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "reserve lane hit");
     }
 
+    /// A normal leaf plus its reserve twin inside a nested block:
+    /// expansion dedupe cannot collapse a multi-candidate block, so
+    /// both reach dispatch. After the leaf's quota 429 the twin is
+    /// soft-skipped in the normal pass; the half-open probe must
+    /// not redraw the exact credential that already answered.
+    #[tokio::test]
+    async fn reserve_block_twin_is_not_redispatched_by_the_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![account("conn-quota", &base, "quota")],
+        );
+        state.account_pools.write().unwrap().insert(
+            BETA.into(),
+            vec![account("conn-fail", &base, "fail")],
+        );
+        runtime_combo(
+            &state,
+            "reserve-block",
+            vec![
+                subset_target(&format!("{ALPHA}/m1"), &[]),
+                crate::server::combos_admin::ComboTarget {
+                    connection_id: Some("conn-fail".to_string()),
+                    ..subset_target(&format!("{BETA}/m2"), &[])
+                },
+            ],
+            0,
+            true,
+        );
+        let reserve = crate::server::combos_admin::ComboTarget {
+            fallback_only_on_quota_exhaustion: true,
+            ..subset_target("reserve-block", &[])
+        };
+        runtime_combo(
+            &state,
+            "twin-block",
+            vec![subset_target(&format!("{ALPHA}/m1"), &[]), reserve],
+            0,
+            true,
+        );
+        let resp = handle_chat(state.clone(), req("twin-block")).await;
+        assert_eq!(resp.status(), 429, "the leaf's quota verdict is terminal");
+        assert_eq!(
+            lanes.quota.load(Ordering::SeqCst),
+            1,
+            "reserve twin must not redraw the dispatched credential"
+        );
+        assert_eq!(
+            lanes.fail.load(Ordering::SeqCst),
+            1,
+            "the rest of the reserve block still dispatched"
+        );
+    }
+
+    /// A reserve pinned to a sibling connection is a different
+    /// identity: the dispatch guard must not park it after the
+    /// normal copy's quota refusal.
+    #[tokio::test]
+    async fn sibling_pin_reserve_still_serves_after_normal_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![
+                account("conn-quota", &base, "quota"),
+                account("conn-b", &base, "b"),
+            ],
+        );
+        let reserve = crate::server::combos_admin::ComboTarget {
+            fallback_only_on_quota_exhaustion: true,
+            connection_id: Some("conn-b".to_string()),
+            ..subset_target(&format!("{ALPHA}/m1"), &[])
+        };
+        runtime_combo(
+            &state,
+            "sibling-reserve",
+            vec![
+                crate::server::combos_admin::ComboTarget {
+                    connection_id: Some("conn-quota".to_string()),
+                    ..subset_target(&format!("{ALPHA}/m1"), &[])
+                },
+                reserve,
+            ],
+            0,
+            true,
+        );
+        let resp = handle_chat(state.clone(), req("sibling-reserve")).await;
+        assert_eq!(resp.status(), 200, "sibling-pin reserve must serve");
+        assert_eq!(lanes.quota.load(Ordering::SeqCst), 1);
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "reserve lane hit");
+    }
+
     /// BLOCK7: intra-candidate rotation A=proven quota 429,
     /// B=concurrency-saturated (never dispatched). B's local
     /// saturation must not discard A's verdict: terminal stays
@@ -15074,7 +17592,11 @@ mod quota_dispatch_tests {
             }
             runtime_combo(&state, "block9-connect", targets, 0, true);
             let resp = handle_chat(state.clone(), req("block9-connect")).await;
-            assert_eq!(lanes.quota.load(Ordering::SeqCst), 1, "{label}: A dispatched");
+            assert_eq!(
+                lanes.quota.load(Ordering::SeqCst),
+                1,
+                "{label}: A dispatched"
+            );
             assert_eq!(
                 lanes.b.load(Ordering::SeqCst),
                 u64::from(with_reserve),
@@ -16516,6 +19038,810 @@ mod reasoning_only_output {
                 "messages": [{"role": "user", "content": "hi"}]});
             let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
             assert_eq!(e.param.as_deref(), Some("n"), "{body}");
+        }
+    }
+
+    /// allowed_tools entries must each name a tool and mode must be
+    /// auto|required: a nameless subset used to widen to the full
+    /// toolset downstream instead of 400ing here.
+    #[test]
+    fn allowed_tools_entries_and_mode_are_validated() {
+        let body_with = |tc: Value| json!({"model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": tc});
+        for tc in [
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function", "name": "f"},
+                             {"type": "function", "function": {"name": "g"}}]}),
+            json!({"type": "allowed_tools", "mode": "required",
+                   "tools": [{"type": "web_search"}]}),
+            // Missing mode keeps passing; translators read it as auto.
+            json!({"type": "allowed_tools",
+                   "tools": [{"type": "function", "name": "f"}]}),
+        ] {
+            assert!(validate_chat_request(Format::OpenAI, &body_with(tc.clone())).is_ok(), "{tc}");
+        }
+        for tc in [
+            json!({"type": "allowed_tools", "mode": "auto", "tools": []}),
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function"}]}),
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function", "name": "  "}]}),
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function", "name": 7}]}),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": ["f"]}),
+            json!({"type": "allowed_tools", "mode": "sometimes",
+                   "tools": [{"type": "function", "name": "f"}]}),
+            json!({"type": "allowed_tools", "mode": 1,
+                   "tools": [{"type": "function", "name": "f"}]}),
+        ] {
+            let e = validate_chat_request(Format::OpenAI, &body_with(tc.clone())).unwrap_err();
+            assert_eq!(e.param.as_deref(), Some("tool_choice"), "{tc}");
+        }
+    }
+
+    /// The subset was the one uncapped tool list: `tools` and
+    /// `functions` cap at 1024, but an `allowed_tools` subset of
+    /// ~87k entries validated, and every lane then matched each of
+    /// up to 1024 offered tools by scanning the whole subset
+    /// (~89M comparisons per attempt, repeated per lane/attempt).
+    /// The subset caps at the same 1024, and matching is hashed,
+    /// so even a validation-bypassing oversized subset prunes in
+    /// linear time and duplicate entries change nothing.
+    #[test]
+    fn allowed_tools_subset_is_capped_and_matched_by_hash() {
+        let subset = |n: usize| {
+            Value::Array(
+                (0..n)
+                    .map(|i| json!({"type": "function", "name": format!("s{i}")}))
+                    .collect(),
+            )
+        };
+        let body_with = |tools: Value| json!({"model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": tools}});
+        assert!(validate_chat_request(Format::OpenAI, &body_with(subset(1024))).is_ok());
+        let e = validate_chat_request(Format::OpenAI, &body_with(subset(1025))).unwrap_err();
+        assert_eq!(e.param.as_deref(), Some("tool_choice"));
+        // Prune stays correct and linear even if an oversized,
+        // duplicate-heavy subset reaches it without validation:
+        // only the last offered tool is named, at the subset's end.
+        let mut entries: Vec<Value> = (0..87_000)
+            .map(|i| json!({"type": "function", "name": format!("s{}", i % 1000)}))
+            .collect();
+        entries.push(json!({"type": "function", "name": "t1023"}));
+        let mut body = json!({"model": "m",
+            "tools": (0..1024).map(|i| json!({"type": "function",
+                "function": {"name": format!("t{i}")}})).collect::<Vec<_>>(),
+            "tool_choice": {"type": "allowed_tools", "mode": "auto",
+                            "tools": entries}});
+        let started = std::time::Instant::now();
+        prune_allowed_tools_for_wire(&mut body, ProvFormat::OpenAI, false);
+        eprintln!("oversized subset prune: {:?}", started.elapsed());
+        let kept = body["tools"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["function"]["name"], "t1023");
+    }
+
+    /// Read-but-shape-unchecked subfields of `tool_choice` and
+    /// `response_format`: a non-boolean `disable_parallel_tool_use`
+    /// was dropped by every `as_bool() == true` reader, and a
+    /// malformed `json_schema` name/strict/description was cloned
+    /// verbatim to Responses or dropped on Claude/Gemini — both
+    /// behind a 200, or an opaque passthrough 400. They 400 here
+    /// naming the top-level field on every inbound format.
+    /// `parallel_tool_calls` itself was already boolean-validated.
+    /// Null/no-op spellings and a missing schema name (the
+    /// provider's to judge) keep passing.
+    #[test]
+    fn malformed_tool_choice_and_response_format_subfields_are_400() {
+        let body_with = |format: Format, key: &str, value: Value| {
+            let mut body = json!({"model": "m"});
+            body[key] = value;
+            match format {
+                Format::OpenAIResponses => body["input"] = json!("hi"),
+                Format::Completions => body["prompt"] = json!("hi"),
+                Format::Gemini => {}
+                _ => body["messages"] = json!([{"role": "user", "content": "hi"}]),
+            }
+            body
+        };
+        let schema = json!({"type": "object"});
+        let malformed_tool_choices: Vec<Value> = [json!("true"), json!(1), json!([]), json!({})]
+            .into_iter()
+            .map(|v| json!({"type": "auto", "disable_parallel_tool_use": v}))
+            .collect();
+        let malformed_formats: Vec<Value> = [
+            json!({"name": 7}),
+            json!({"name": ""}),
+            json!({"name": "  "}),
+            json!({"name": null}),
+            json!({"name": []}),
+            json!({"name": "r", "strict": "true"}),
+            json!({"name": "r", "strict": 1}),
+            json!({"name": "r", "strict": []}),
+            json!({"name": "r", "description": 7}),
+            json!({"name": "r", "description": []}),
+            json!({"name": "r", "description": {}}),
+        ]
+        .into_iter()
+        .map(|mut inner| {
+            inner["schema"] = schema.clone();
+            json!({"type": "json_schema", "json_schema": inner})
+        })
+        .collect();
+        let valid_tool_choices: Vec<Value> = [json!(true), json!(false), json!(null)]
+            .into_iter()
+            .map(|v| json!({"type": "auto", "disable_parallel_tool_use": v}))
+            .collect();
+        let valid_formats: Vec<Value> = [
+            json!({}),
+            json!({"name": "r"}),
+            json!({"name": "r", "strict": true, "description": "d"}),
+            json!({"name": "r", "strict": false}),
+            json!({"name": "r", "strict": null, "description": null}),
+        ]
+        .into_iter()
+        .map(|mut inner| {
+            inner["schema"] = schema.clone();
+            json!({"type": "json_schema", "json_schema": inner})
+        })
+        .collect();
+        for format in [
+            Format::OpenAI,
+            Format::Claude,
+            Format::OpenAIResponses,
+            Format::Completions,
+            Format::Gemini,
+        ] {
+            for (key, values) in [
+                ("tool_choice", &malformed_tool_choices),
+                ("response_format", &malformed_formats),
+            ] {
+                for value in values {
+                    let body = body_with(format, key, value.clone());
+                    let e = validate_chat_request(format, &body).unwrap_err();
+                    assert_eq!(e.status, 400, "{format:?} {body}");
+                    assert_eq!(e.param.as_deref(), Some(key), "{format:?} {body}");
+                }
+            }
+            for (key, values) in [
+                ("tool_choice", &valid_tool_choices),
+                ("response_format", &valid_formats),
+            ] {
+                for value in values {
+                    let body = body_with(format, key, value.clone());
+                    assert!(
+                        validate_chat_request(format, &body).is_ok(),
+                        "{format:?} {body}"
+                    );
+                }
+            }
+            // parallel_tool_calls was already shape-validated.
+            for value in [json!("false"), json!(0), json!([])] {
+                let body = body_with(format, "parallel_tool_calls", value);
+                let e = validate_chat_request(format, &body).unwrap_err();
+                assert_eq!(e.param.as_deref(), Some("parallel_tool_calls"), "{body}");
+            }
+            for value in [json!(true), json!(false), json!(null)] {
+                let body = body_with(format, "parallel_tool_calls", value);
+                assert!(
+                    validate_chat_request(format, &body).is_ok(),
+                    "{format:?} {body}"
+                );
+            }
+        }
+    }
+
+    /// A tool entry that names nothing — above all a Gemini-shaped
+    /// `functionDeclarations` entry on a chat route — must 400
+    /// naming `tools`, not silently vanish in the Gemini/Claude
+    /// translators. Named flat/nested/custom and type-identified
+    /// server tools keep passing on every inbound format.
+    #[test]
+    fn malformed_tool_entries_are_400_naming_tools() {
+        let body_with = |format: Format, tools: Value| {
+            let mut body = json!({"model": "m", "tools": tools});
+            match format {
+                Format::OpenAIResponses => body["input"] = json!("hi"),
+                Format::Completions => body["prompt"] = json!("hi"),
+                _ => body["messages"] = json!([{"role": "user", "content": "hi"}]),
+            }
+            body
+        };
+        for format in [
+            Format::OpenAI,
+            Format::Claude,
+            Format::OpenAIResponses,
+            Format::Completions,
+        ] {
+            for tools in [
+                json!([{"functionDeclarations": [{"name": "f"}]}]),
+                json!([{"function_declarations": [{"name": "f"}]}]),
+                // Even beside a real name the declarations would be
+                // dropped unread on this endpoint.
+                json!([{"name": "f", "functionDeclarations": [{"name": "g"}]}]),
+                json!([{}]),
+                json!([{"description": "d"}]),
+                json!([{"type": "function"}]),
+                json!([{"type": "custom"}]),
+                json!([{"type": "function", "function": {}}]),
+                json!([{"name": "  "}]),
+                json!([{"name": 7}]),
+                json!([{"type": "  "}]),
+                json!(["f"]),
+                json!([null]),
+                // One good entry does not rescue a malformed sibling.
+                json!([{"type": "function", "function": {"name": "f"}}, {}]),
+                // Group children lift to the top level, so a
+                // malformed child is a malformed tool entry.
+                json!([{"name": "g", "tools": [{}]}]),
+                json!([{"name": "g", "tools": [{"name": "  "}]}]),
+                json!([{"name": "g", "tools": [{"type": "custom"}]}]),
+                json!([{"name": "g", "tools": ["f"]}]),
+                json!([{"name": "g", "tools": [null]}]),
+                json!([{"type": "function", "function": {"name": "g", "tools": [{"type": "function"}]}}]),
+                // Deep groups are lifted recursively.
+                json!([{"name": "g", "tools": [{"name": "h", "tools": [{}]}]}]),
+                json!([{"name": "g", "tools": [{"name": "f", "functionDeclarations": [{"name": "x"}]}]}]),
+                // A non-array child container was ignored outright.
+                json!([{"name": "g", "tools": {"name": "f"}}]),
+                json!([{"name": "g", "tools": "f"}]),
+                json!([{"type": "function", "function": {"name": "g", "tools": 7}}]),
+                // One good group does not rescue a malformed child
+                // in a sibling group.
+                json!([{"name": "g", "tools": [{"name": "f"}]},
+                       {"name": "h", "tools": [{}]}]),
+                // A present `function` container shadows the flat
+                // name / server type in every reader, so a
+                // nameless or non-object container vanishes
+                // downstream even beside a real flat name.
+                json!([{"name": "f", "function": {}}]),
+                json!([{"name": "f", "function": null}]),
+                json!([{"name": "f", "function": "f"}]),
+                json!([{"name": "f", "function": 7}]),
+                json!([{"name": "f", "function": []}]),
+                json!([{"name": "f", "function": {"name": "  "}}]),
+                json!([{"name": "f", "function": {"name": 7}}]),
+                json!([{"type": "web_search", "function": {}}]),
+                // An unnamed function container used as a pure
+                // group wrapper drops the group itself downstream.
+                json!([{"name": "g", "function": {"tools": [{"name": "f"}]}}]),
+                // The same shadowing in a lifted group child.
+                json!([{"name": "g", "tools": [{"name": "f", "function": {}}]}]),
+            ] {
+                let body = body_with(format, tools);
+                let e = validate_chat_request(format, &body).unwrap_err();
+                assert_eq!(e.status, 400, "{format:?} {body}");
+                assert_eq!(e.param.as_deref(), Some("tools"), "{format:?} {body}");
+            }
+            for tools in [
+                json!([{"type": "function", "function": {"name": "f"}}]),
+                json!([{"type": "function", "name": "f"}]),
+                json!([{"name": " ", "function": {"name": "f"}}]),
+                json!([{"name": "f", "input_schema": {"type": "object"}}]),
+                json!([{"type": "custom", "name": "f"}]),
+                json!([{"type": "web_search"}]),
+                json!([{"type": "web_search_20250305", "name": "web_search"}]),
+                json!([]),
+                // Named group children in either container, deep
+                // groups, and server-typed children keep passing.
+                json!([{"name": "g", "tools": [{"name": "f"},
+                       {"type": "function", "function": {"name": "h"}}]}]),
+                json!([{"type": "function", "function": {"name": "g", "tools": [{"name": "f"}]}}]),
+                json!([{"name": "g", "tools": [{"name": "h", "tools": [{"name": "f"}]}]}]),
+                json!([{"type": "namespace", "name": "g", "tools": [{"name": "f"}]}]),
+                json!([{"name": "g", "tools": [{"type": "web_search"}]}]),
+                json!([{"name": "g", "tools": []}]),
+                json!([{"name": "g", "tools": null}]),
+                // A named function container beside a flat name
+                // keeps passing; readers take the nested name.
+                json!([{"name": "f", "function": {"name": "f"}}]),
+            ] {
+                let body = body_with(format, tools);
+                assert!(
+                    validate_chat_request(format, &body).is_ok(),
+                    "{format:?} {body}"
+                );
+            }
+        }
+        // Gemini inbound keeps its native spelling.
+        let body = json!({"model": "m",
+            "tools": [{"functionDeclarations": [{"name": "f"}]}]});
+        assert!(validate_chat_request(Format::Gemini, &body).is_ok(), "{body}");
+        // The 1024 cap counts nested children: they lift into the
+        // same top-level array the cap bounds.
+        let children = |n: usize| {
+            (0..n)
+                .map(|i| json!({"name": format!("f{i}")}))
+                .collect::<Vec<_>>()
+        };
+        let body = body_with(
+            Format::OpenAI,
+            json!([{"name": "g", "tools": children(1023)}]),
+        );
+        assert!(validate_chat_request(Format::OpenAI, &body).is_ok());
+        let body = body_with(
+            Format::OpenAI,
+            json!([{"name": "g", "tools": children(1024)}]),
+        );
+        let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
+        assert_eq!(e.param.as_deref(), Some("tools"));
+    }
+
+    /// Legacy `functions[]` entries are validated like `tools[]`
+    /// entries: each must name a function in the flat legacy
+    /// spelling, on every inbound format (there is no Gemini
+    /// spelling of `functions` to exempt).
+    #[test]
+    fn malformed_legacy_function_entries_are_400_naming_functions() {
+        let body_with = |format: Format, functions: Value| {
+            let mut body = json!({"model": "m", "functions": functions});
+            match format {
+                Format::OpenAIResponses => body["input"] = json!("hi"),
+                Format::Completions => body["prompt"] = json!("hi"),
+                Format::Gemini => {}
+                _ => body["messages"] = json!([{"role": "user", "content": "hi"}]),
+            }
+            body
+        };
+        for format in [
+            Format::OpenAI,
+            Format::Claude,
+            Format::OpenAIResponses,
+            Format::Completions,
+            Format::Gemini,
+        ] {
+            for functions in [
+                json!("f"),
+                json!({}),
+                json!(7),
+                json!([{}]),
+                json!([{"description": "d"}]),
+                json!([{"name": "  "}]),
+                json!([{"name": 7}]),
+                // The nested tools spelling is not honoured in
+                // the legacy array.
+                json!([{"type": "function", "function": {"name": "f"}}]),
+                json!([{"functionDeclarations": [{"name": "f"}]}]),
+                json!([{"name": "f", "functionDeclarations": [{"name": "g"}]}]),
+                json!(["f"]),
+                json!([null]),
+                json!([{"name": "f"}, {}]),
+            ] {
+                let body = body_with(format, functions);
+                let e = validate_chat_request(format, &body).unwrap_err();
+                assert_eq!(e.status, 400, "{format:?} {body}");
+                assert_eq!(e.param.as_deref(), Some("functions"), "{format:?} {body}");
+            }
+            for functions in [
+                json!([]),
+                json!(null),
+                json!([{"name": "f"}]),
+                json!([{"name": "f", "description": "d",
+                        "parameters": {"type": "object"}}]),
+            ] {
+                let body = body_with(format, functions);
+                assert!(
+                    validate_chat_request(format, &body).is_ok(),
+                    "{format:?} {body}"
+                );
+            }
+        }
+        let many = (0..1025)
+            .map(|i| json!({"name": format!("f{i}")}))
+            .collect::<Vec<_>>();
+        let body = body_with(Format::OpenAI, json!(many));
+        let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
+        assert_eq!(e.param.as_deref(), Some("functions"));
+    }
+
+    /// Legacy top-level `function_call` is validated like
+    /// `functions[]`: `auto`/`none`/a flat named object, on every
+    /// inbound format (there is no other spelling to exempt).
+    #[test]
+    fn malformed_legacy_function_call_is_400_naming_function_call() {
+        let body_with = |format: Format, function_call: Value| {
+            let mut body = json!({"model": "m", "function_call": function_call});
+            match format {
+                Format::OpenAIResponses => body["input"] = json!("hi"),
+                Format::Completions => body["prompt"] = json!("hi"),
+                Format::Gemini => {}
+                _ => body["messages"] = json!([{"role": "user", "content": "hi"}]),
+            }
+            body
+        };
+        for format in [
+            Format::OpenAI,
+            Format::Claude,
+            Format::OpenAIResponses,
+            Format::Completions,
+            Format::Gemini,
+        ] {
+            for function_call in [
+                json!(""),
+                json!("required"),
+                json!("f"),
+                json!(7),
+                json!(true),
+                json!([]),
+                json!({}),
+                json!({"name": "  "}),
+                json!({"name": 7}),
+                // The nested tools spelling is not a legacy choice.
+                json!({"type": "function", "function": {"name": "f"}}),
+                json!({"functionDeclarations": [{"name": "f"}]}),
+            ] {
+                let body = body_with(format, function_call);
+                let e = validate_chat_request(format, &body).unwrap_err();
+                assert_eq!(e.status, 400, "{format:?} {body}");
+                assert_eq!(
+                    e.param.as_deref(),
+                    Some("function_call"),
+                    "{format:?} {body}"
+                );
+            }
+            for function_call in [
+                json!(null),
+                json!("auto"),
+                json!("none"),
+                json!({"name": "f"}),
+            ] {
+                let body = body_with(format, function_call);
+                assert!(
+                    validate_chat_request(format, &body).is_ok(),
+                    "{format:?} {body}"
+                );
+            }
+        }
+    }
+
+    /// Allowlisted-but-never-read top-level fields (plus
+    /// `stop_sequences`, whose only reader clones or ignores it)
+    /// are shape-validated like `functions[]`: a malformed shape
+    /// 400s naming the field on every inbound format instead of
+    /// dropping silently on translated lanes or 400ing opaquely
+    /// upstream. Null/empty spellings and provider-judged values
+    /// keep passing.
+    #[test]
+    fn malformed_never_read_fields_are_400_naming_the_field() {
+        let body_with = |format: Format, key: &str, value: Value| {
+            let mut body = json!({"model": "m"});
+            body[key] = value;
+            match format {
+                Format::OpenAIResponses => body["input"] = json!("hi"),
+                Format::Completions => body["prompt"] = json!("hi"),
+                Format::Gemini => {}
+                _ => body["messages"] = json!([{"role": "user", "content": "hi"}]),
+            }
+            body
+        };
+        let malformed: &[(&str, &[Value])] = &[
+            ("suffix", &[json!(7), json!(true), json!([]), json!({})]),
+            ("echo", &[json!("true"), json!(1), json!([]), json!({})]),
+            (
+                "best_of",
+                &[json!(0), json!(-1), json!(1.5), json!("3"), json!(true), json!([])],
+            ),
+            (
+                "modalities",
+                &[
+                    json!("text"),
+                    json!(["text", 7]),
+                    json!([null]),
+                    json!({}),
+                    json!(7),
+                    json!([""]),
+                    json!(["text", "  "]),
+                ],
+            ),
+            (
+                "stop_sequences",
+                &[json!("STOP"), json!(["STOP", 7]), json!([null]), json!({}), json!(7)],
+            ),
+            (
+                "web_search_options",
+                &[json!("high"), json!([]), json!(7), json!(true)],
+            ),
+            (
+                "context_management",
+                &[json!("auto"), json!([]), json!(7), json!(true)],
+            ),
+            (
+                "client_metadata",
+                &[json!("x"), json!([]), json!(7), json!(true)],
+            ),
+            (
+                "mcp_servers",
+                &[json!({"name": "s"}), json!(["s"]), json!([null]), json!("s"), json!(7)],
+            ),
+            ("container", &[json!(7), json!(true), json!([])]),
+        ];
+        let valid: &[(&str, &[Value])] = &[
+            ("suffix", &[json!(null), json!(""), json!("tail")]),
+            ("echo", &[json!(null), json!(true), json!(false)]),
+            ("best_of", &[json!(null), json!(1), json!(100_000)]),
+            (
+                "modalities",
+                &[json!(null), json!([]), json!(["text", "audio"])],
+            ),
+            (
+                "stop_sequences",
+                &[json!(null), json!([]), json!(["STOP", "END"])],
+            ),
+            (
+                "web_search_options",
+                &[json!(null), json!({}), json!({"search_context_size": "high"})],
+            ),
+            (
+                "context_management",
+                &[json!(null), json!({}), json!({"edits": []})],
+            ),
+            (
+                "client_metadata",
+                &[json!(null), json!({}), json!({"trace": "t1"})],
+            ),
+            (
+                "mcp_servers",
+                &[
+                    json!(null),
+                    json!([]),
+                    json!([{"type": "url", "url": "https://example.com", "name": "s"}]),
+                ],
+            ),
+            (
+                "container",
+                &[json!(null), json!("container_1"), json!({"id": "container_1"})],
+            ),
+        ];
+        for format in [
+            Format::OpenAI,
+            Format::Claude,
+            Format::OpenAIResponses,
+            Format::Completions,
+            Format::Gemini,
+        ] {
+            for (key, values) in malformed {
+                for value in *values {
+                    let body = body_with(format, key, value.clone());
+                    let e = validate_chat_request(format, &body).unwrap_err();
+                    assert_eq!(e.status, 400, "{format:?} {body}");
+                    assert_eq!(e.param.as_deref(), Some(*key), "{format:?} {body}");
+                }
+            }
+            for (key, values) in valid {
+                for value in *values {
+                    let body = body_with(format, key, value.clone());
+                    assert!(
+                        validate_chat_request(format, &body).is_ok(),
+                        "{format:?} {body}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Read-but-shape-unchecked subfields of `reasoning` (plus its
+    /// flat spellings), `audio`, and `stream_options`: malformed
+    /// shapes dropped silently in the `as_str()` / `as_bool()` /
+    /// `as_i64()` readers — `reasoning.enabled: "false"` even read
+    /// as enabled — or cloned verbatim upstream. They 400 here
+    /// naming the top-level field on every inbound format; null
+    /// spellings, unknown subkeys, and provider-judged enum values
+    /// keep passing.
+    #[test]
+    fn malformed_reasoning_audio_stream_options_subfields_are_400() {
+        let body_with = |format: Format, key: &str, value: Value| {
+            let mut body = json!({"model": "m"});
+            body[key] = value;
+            match format {
+                Format::OpenAIResponses => body["input"] = json!("hi"),
+                Format::Completions => body["prompt"] = json!("hi"),
+                Format::Gemini => {}
+                _ => body["messages"] = json!([{"role": "user", "content": "hi"}]),
+            }
+            body
+        };
+        let malformed: &[(&str, &[Value])] = &[
+            (
+                "reasoning",
+                &[
+                    json!("high"),
+                    json!(true),
+                    json!([]),
+                    json!(7),
+                    json!({"effort": 7}),
+                    json!({"effort": ""}),
+                    json!({"effort": "  "}),
+                    json!({"summary": []}),
+                    json!({"generate_summary": 7}),
+                    json!({"enabled": "false"}),
+                    json!({"enabled": 0}),
+                    json!({"exclude": "true"}),
+                    json!({"max_tokens": "8192"}),
+                    json!({"max_tokens": 0}),
+                    json!({"max_tokens": -1}),
+                    json!({"max_tokens": 1.5}),
+                ],
+            ),
+            (
+                "reasoning_effort",
+                &[json!(7), json!(true), json!([]), json!({}), json!(""), json!("  ")],
+            ),
+            (
+                "reasoning_budget",
+                &[json!("8192"), json!(0), json!(-1), json!(1.5), json!(true), json!([])],
+            ),
+            (
+                "audio",
+                &[
+                    json!("alloy"),
+                    json!([]),
+                    json!(7),
+                    json!(true),
+                    json!({"voice": 7}),
+                    json!({"voice": ""}),
+                    json!({"format": []}),
+                    json!({"format": "  "}),
+                ],
+            ),
+            (
+                "stream_options",
+                &[
+                    json!("yes"),
+                    json!([]),
+                    json!(7),
+                    json!(true),
+                    json!({"include_usage": "yes"}),
+                    json!({"include_usage": 1}),
+                    json!({"include_obfuscation": "no"}),
+                    json!({"include_obfuscation": []}),
+                ],
+            ),
+        ];
+        let valid: &[(&str, &[Value])] = &[
+            (
+                "reasoning",
+                &[
+                    json!(null),
+                    json!({}),
+                    json!({"effort": "high", "summary": "auto"}),
+                    json!({"effort": null, "summary": null}),
+                    json!({"enabled": false, "exclude": true, "max_tokens": 8192}),
+                    json!({"enabled": null, "max_tokens": null}),
+                    json!({"effort": "provider-specific", "future_key": 1}),
+                ],
+            ),
+            ("reasoning_effort", &[json!(null), json!("high"), json!("none")]),
+            ("reasoning_budget", &[json!(null), json!(1), json!(8192)]),
+            (
+                "audio",
+                &[
+                    json!(null),
+                    json!({}),
+                    json!({"voice": "alloy", "format": "mp3"}),
+                    json!({"voice": null, "format": null}),
+                ],
+            ),
+            (
+                "stream_options",
+                &[
+                    json!(null),
+                    json!({}),
+                    json!({"include_usage": true, "include_obfuscation": false}),
+                    json!({"include_usage": null}),
+                    json!({"include_usage": true, "extra": 1}),
+                ],
+            ),
+        ];
+        for format in [
+            Format::OpenAI,
+            Format::Claude,
+            Format::OpenAIResponses,
+            Format::Completions,
+            Format::Gemini,
+        ] {
+            for (key, values) in malformed {
+                for value in *values {
+                    let body = body_with(format, key, value.clone());
+                    let e = validate_chat_request(format, &body).unwrap_err();
+                    assert_eq!(e.status, 400, "{format:?} {body}");
+                    assert_eq!(e.param.as_deref(), Some(*key), "{format:?} {body}");
+                }
+            }
+            for (key, values) in valid {
+                for value in *values {
+                    let body = body_with(format, key, value.clone());
+                    assert!(
+                        validate_chat_request(format, &body).is_ok(),
+                        "{format:?} {body}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A server tool nested in a group lifts to the top level in
+    /// normalize_openai_tools, so the wire scan must walk the whole
+    /// tree: nested Anthropic server types refuse cross-wire
+    /// exactly like top-level ones, while Claude identity
+    /// passthrough and ordinary nested function/custom children
+    /// keep passing.
+    #[test]
+    fn nested_server_tool_refuses_cross_wire_like_top_level() {
+        let server = json!({"type": "web_search_20250305", "name": "web_search"});
+        for tools in [
+            json!([{"name": "g", "tools": [server.clone()]}]),
+            json!([{"type": "function",
+                    "function": {"name": "g", "tools": [server.clone()]}}]),
+            // Deep groups lift recursively.
+            json!([{"name": "g", "tools": [{"name": "h", "tools": [server.clone()]}]}]),
+            // One good group does not rescue a server child in a
+            // sibling group.
+            json!([{"name": "g", "tools": [{"name": "f"}]},
+                   {"name": "h", "tools": [server.clone()]}]),
+        ] {
+            let body = json!({"model": "m",
+                "messages": [{"role": "user", "content": "hi"}], "tools": tools});
+            for (format, wire, provider) in [
+                (Format::OpenAI, ProvFormat::OpenAI, "openai"),
+                (Format::OpenAI, ProvFormat::Gemini, "gemini"),
+                (Format::OpenAI, ProvFormat::Claude, "anthropic"),
+                (Format::Claude, ProvFormat::OpenAI, "openai"),
+                (Format::Claude, ProvFormat::Gemini, "gemini"),
+                (Format::OpenAIResponses, ProvFormat::OpenAI, "openai"),
+                (Format::OpenAIResponses, ProvFormat::Gemini, "gemini"),
+            ] {
+                let e = unsupported_param_for_wire(format, wire, provider, &body)
+                    .unwrap_or_else(|| panic!("{format:?} {wire:?} {body}"));
+                assert_eq!(e.param.as_deref(), Some("tools"), "{body}");
+                assert!(e.message.contains("web_search_20250305"), "{}", e.message);
+            }
+            // Claude-in -> Claude-wire identity passthrough still
+            // carries them, nested or not.
+            assert!(unsupported_param_for_wire(
+                Format::Claude,
+                ProvFormat::Claude,
+                "anthropic",
+                &body
+            )
+            .is_none());
+        }
+        // Ordinary nested children keep passing cross-wire, and a
+        // schema property that merely mentions a server type is
+        // not a tool entry.
+        for (format, wire, provider, tools) in [
+            (
+                Format::Claude,
+                ProvFormat::OpenAI,
+                "openai",
+                json!([{"name": "g", "tools": [
+                    {"type": "function", "function": {"name": "f"}},
+                    {"type": "custom", "name": "h"}]}]),
+            ),
+            (
+                Format::OpenAI,
+                ProvFormat::Gemini,
+                "gemini",
+                json!([{"name": "g", "tools": [{"name": "f"}]}]),
+            ),
+            (
+                Format::OpenAI,
+                ProvFormat::OpenAI,
+                "openai",
+                json!([{"type": "function", "function": {"name": "f",
+                    "parameters": {"type": "object", "properties": {
+                        "tools": {"type": "web_search_20250305"}}}}}]),
+            ),
+        ] {
+            let body = json!({"model": "m",
+                "messages": [{"role": "user", "content": "hi"}], "tools": tools});
+            assert!(
+                unsupported_param_for_wire(format, wire, provider, &body).is_none(),
+                "{format:?} {wire:?} {body}"
+            );
         }
     }
 

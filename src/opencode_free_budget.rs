@@ -731,7 +731,7 @@ pub fn lane_credentials(
     now: u128,
     session_seed: &str,
 ) -> Vec<LaneCredential> {
-    lane_credentials_inner(state, provider, model, mode, now, session_seed, false)
+    lane_credentials_inner(state, provider, model, mode, now, session_seed, false, None)
 }
 
 /// The lane plan lane-truth surfaces judge: exactly the credentials
@@ -747,7 +747,24 @@ pub fn lane_plan_credentials(
     mode: CredentialMode,
     now: u128,
 ) -> Vec<LaneCredential> {
-    lane_credentials_inner(state, provider, model, mode, now, "", true)
+    lane_credentials_inner(state, provider, model, mode, now, "", true, None)
+}
+
+/// [`lane_plan_credentials`] against a designated-account roster
+/// the caller already resolved: lane-truth listings judge many
+/// free candidates in one poll, and re-unioning both Zen alias
+/// pools (cloning every account) per candidate repaid the same
+/// roster scan for the identical plan inputs. The plan itself —
+/// mode, consent gate, egress order — still resolves per call.
+pub fn lane_plan_credentials_with_accounts(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    mode: CredentialMode,
+    now: u128,
+    accounts: &[AccountCredential],
+) -> Vec<LaneCredential> {
+    lane_credentials_inner(state, provider, model, mode, now, "", true, Some(accounts))
 }
 
 fn lane_credentials_inner(
@@ -758,7 +775,20 @@ fn lane_credentials_inner(
     now: u128,
     session_seed: &str,
     include_cooling: bool,
+    designated_accounts: Option<&[AccountCredential]>,
 ) -> Vec<LaneCredential> {
+    // One roster resolution per plan: the keyed loop and the
+    // anonymous-fallback check below both judge the designated
+    // accounts, and resolving the union twice could even mix two
+    // rosters if a connection edit landed between them.
+    let owned_accounts;
+    let designated_accounts: &[AccountCredential] = match designated_accounts {
+        Some(accounts) => accounts,
+        None => {
+            owned_accounts = free_lane_accounts(state);
+            &owned_accounts
+        }
+    };
     let mut out: Vec<LaneCredential> = Vec::new();
     // A workspace that refused the keyed free endpoint (the "Allow free
     // endpoints" opt-in) is served anonymously until that observation expires:
@@ -772,7 +802,7 @@ fn lane_credentials_inner(
     let mut accounts_proxied: Vec<LaneCredential> = Vec::new();
     let mut accounts_direct: Vec<LaneCredential> = Vec::new();
     if keyed_allowed {
-        for account in free_lane_accounts(state) {
+        for account in designated_accounts.iter().cloned() {
             let Some(key) = account
                 .api_key
                 .as_deref()
@@ -843,7 +873,7 @@ fn lane_credentials_inner(
     // suspension, where the keyed path is refused upstream and
     // anonymous is the only lane left.
     let anonymous_allowed = mode != CredentialMode::Key
-        || free_lane_accounts(state).is_empty()
+        || designated_accounts.is_empty()
         || crate::opencode_free::consent_gate_active(now);
     if !anonymous_allowed {
         out.extend(accounts_proxied);
@@ -2093,7 +2123,7 @@ pub fn snapshot(now: u128, limits: &BudgetLimits) -> BudgetSnapshot {
 /// window is a safe default, a wrong count is not).
 pub fn bootstrap(data_dir: &Path) -> usize {
     let path = data_dir.join(BUDGET_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::read_regular_file_to_string(&path) else {
         // Missing after a restore deleted it: clear live counters
         // too, or the saver rewrites the pre-restore budget.
         reset();

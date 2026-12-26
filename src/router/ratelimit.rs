@@ -33,7 +33,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -360,6 +360,176 @@ fn parse_reset_ms(value: &str, now_ms: u64) -> Option<u64> {
         return Some(clamp(ms));
     }
     parse_duration_ms(v).map(|d| clamp(now_ms.saturating_add(d)))
+}
+
+/// Sanitize one upstream `x-ratelimit-*` / `ratelimit-*` header
+/// before the passthrough lane forwards it to the client. The lane
+/// already re-emits `Retry-After` as the clamped value the gateway
+/// enforces; these siblings went out verbatim, so a garbage limit
+/// (`unlimited`, `inf`, `-5`), a zero limit, or a reset years out
+/// reached the client while the gateway's own parser discarded or
+/// clamped the same header — the client then scheduled against a
+/// number nothing enforced. Same conventions as the parsers above:
+/// counts are strict integers (`parse_u64`/`parse_limit`), resets
+/// clamp at the 31d belt (`parse_reset_ms`). A sane value keeps its
+/// upstream spelling (OpenAI duration `6m0s`, epoch, ISO); garbage
+/// is dropped, never forwarded; an over-range reset is clamped in
+/// its own family (delta/epoch/duration), except ISO, which has no
+/// formatter to re-emit in kind and is dropped instead. `policy`
+/// (any name segment) validates quota/window per policy.
+/// Unknown fields (`resource`) carry no number to check, so they
+/// pass only short and printable.
+pub(crate) fn sanitize_ratelimit_header(name: &str, value: &str, now_ms: u64) -> Option<String> {
+    const MAX_RESET_AHEAD_MS: u64 = 31 * 86_400_000;
+    let name = name.to_ascii_lowercase();
+    let rest = name
+        .strip_prefix("x-ratelimit-")
+        .or_else(|| name.strip_prefix("ratelimit-"))?;
+    let value = value.trim();
+    if value.is_empty() || value.len() > 256 {
+        return None;
+    }
+    // Field first (`limit-requests`, `reset-after`), last
+    // (`requests-limit`, `tokens-remaining`), or middle
+    // (`requests-limit-per-minute`): any known segment validates,
+    // so a dimensioned spelling cannot slip into the printable
+    // pass below. An empty segment (`x-ratelimit-`, `--limit`)
+    // names no field at all and drops.
+    let segments: Vec<&str> = rest.split('-').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    let is_field = |f: &str| matches!(f, "limit" | "remaining" | "reset" | "used");
+    let field = match segments.first() {
+        Some(f) if is_field(f) => Some(*f),
+        _ => match segments.last() {
+            Some(f) if is_field(f) => Some(*f),
+            _ => segments.iter().copied().find(|f| is_field(f)),
+        },
+    };
+    match field {
+        Some("limit") => parse_limit(value).map(|n| n.to_string()),
+        Some("remaining") | Some("used") => parse_u64(value).map(|n| n.to_string()),
+        Some("reset") => sanitize_reset_value(value, now_ms, MAX_RESET_AHEAD_MS),
+        _ if segments.contains(&"policy") => {
+            sanitize_policy_value(value, MAX_RESET_AHEAD_MS / 1000)
+        }
+        _ => value
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b))
+            .then(|| value.to_string()),
+    }
+}
+
+/// Reset leg of [`sanitize_ratelimit_header`]: family thresholds
+/// mirror `parse_reset_ms` (epoch ms / epoch s / delta seconds,
+/// then ISO, then duration spelling).
+fn sanitize_reset_value(value: &str, now_ms: u64, max_ahead_ms: u64) -> Option<String> {
+    if let Ok(n) = value.parse::<f64>() {
+        if !n.is_finite() || n < 0.0 {
+            return None;
+        }
+        let cap_ms = now_ms.saturating_add(max_ahead_ms);
+        if n > 1e12 {
+            // Epoch ms.
+            return Some(if n > cap_ms as f64 {
+                cap_ms.to_string()
+            } else {
+                canonical_number(n, value)
+            });
+        }
+        if n > 1e9 {
+            // Epoch seconds.
+            let cap_s = cap_ms / 1000;
+            return Some(if n > cap_s as f64 {
+                cap_s.to_string()
+            } else {
+                canonical_number(n, value)
+            });
+        }
+        // Delta seconds from now.
+        let cap_s = max_ahead_ms / 1000;
+        return Some(if n > cap_s as f64 {
+            cap_s.to_string()
+        } else {
+            canonical_number(n, value)
+        });
+    }
+    if let Some(ms) = parse_iso8601_ms(value) {
+        return (ms <= now_ms.saturating_add(max_ahead_ms)).then(|| value.to_string());
+    }
+    // Duration spelling (`6m0s`): `parse_duration_ms` already
+    // clamps at the same belt, so at/over it re-emits as plain
+    // seconds; under it the upstream spelling stands.
+    let ms = parse_duration_ms(value)?;
+    if ms >= max_ahead_ms {
+        Some(format!("{}s", max_ahead_ms / 1000))
+    } else {
+        Some(value.to_string())
+    }
+}
+
+fn sanitize_policy_value(value: &str, max_window_secs: u64) -> Option<String> {
+    for policy in value.split(',') {
+        let mut segments = policy.split(';').map(str::trim);
+        let head = segments.next().filter(|s| !s.is_empty())?;
+        let mut quota = parse_limit(head);
+        if quota.is_none() {
+            let name = head.strip_prefix('"')?.strip_suffix('"')?;
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| (0x20..=0x7e).contains(&b) && b != b'"')
+            {
+                return None;
+            }
+        }
+        for segment in segments {
+            let (key, param) = segment.split_once('=')?;
+            let param = param.trim();
+            match key.trim() {
+                "q" => quota = Some(parse_limit(param)?),
+                "w" => {
+                    let window = parse_u64(param)?;
+                    if window == 0 || window > max_window_secs {
+                        return None;
+                    }
+                }
+                "qu" => {
+                    // `parse_duration_ms` clamps at the 31d belt, so
+                    // at/over it (or zero) the verbatim spelling
+                    // would outstate what is enforced: drop.
+                    let unit_ms = parse_duration_ms(param)?;
+                    if unit_ms == 0 || unit_ms >= max_window_secs * 1000 {
+                        return None;
+                    }
+                }
+                "pk" => {
+                    let key_value = param.strip_prefix('"')?.strip_suffix('"')?;
+                    if key_value.is_empty()
+                        || !key_value
+                            .bytes()
+                            .all(|b| (0x20..=0x7e).contains(&b) && b != b'"')
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        quota?;
+    }
+    Some(value.to_string())
+}
+
+/// Integer-valued numerics re-emit canonical (`1e6` delta, `+60`,
+/// leading zeros); a fractional delta (`1.5`) keeps its spelling.
+fn canonical_number(n: f64, original: &str) -> String {
+    if n.fract() == 0.0 && n <= u64::MAX as f64 {
+        (n as u64).to_string()
+    } else {
+        original.to_string()
+    }
 }
 
 /// Minimal ISO-8601 `YYYY-MM-DDTHH:MM:SS(.fff)?(Z|±HH:MM)?` parser.
@@ -853,6 +1023,39 @@ pub struct GateRow {
     pub scope: &'static str,
 }
 
+/// Account-level summary of one account's live gates against the
+/// provider's known models: `(all_known_models_gated, summary_gate)`.
+///
+/// Set inclusion, not a count: a gate naming a stale/unknown model
+/// must not stand in for a known model that is still usable — neither
+/// for the all-gated verdict nor for the summary wait/reason/model,
+/// which name when the account first becomes usable again. With no
+/// known models the roster is unknown, so all-gated is unprovable
+/// (`false`) but the earliest gate still surfaces as the summary.
+pub fn gate_summary<'a>(
+    known_models: &[String],
+    gates: impl IntoIterator<Item = &'a GateRow>,
+) -> (bool, Option<&'a GateRow>) {
+    let known: HashSet<&str> = known_models.iter().map(String::as_str).collect();
+    let mut gated_known: HashSet<&str> = HashSet::new();
+    let mut summary: Option<&GateRow> = None;
+    for gate in gates {
+        if !known.is_empty() && !known.contains(gate.model.as_str()) {
+            continue;
+        }
+        if known.contains(gate.model.as_str()) {
+            gated_known.insert(gate.model.as_str());
+        }
+        if summary.is_none_or(|earliest| gate.wait_ms < earliest.wait_ms) {
+            summary = Some(gate);
+        }
+    }
+    (
+        !known.is_empty() && gated_known.len() == known.len(),
+        summary,
+    )
+}
+
 #[derive(Default)]
 struct Inner {
     estimates: HashMap<(String, String, String), ModelEstimate>,
@@ -981,7 +1184,7 @@ impl SmartRateLimiter {
         let path = data_dir.map(|dir| dir.join(FILE_NAME));
         let mut inner = Inner::default();
         if let Some(path) = &path {
-            if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(text) = crate::read_regular_file_to_string(path) {
                 match serde_json::from_str::<Persisted>(&text) {
                     Ok(persisted) => {
                         let now = crate::router::quota::now_ms();
@@ -2568,6 +2771,32 @@ mod tests {
     }
 
     #[test]
+    fn gate_summary_stale_model_neither_counts_nor_names_summary() {
+        let gate = |model: &str, wait_ms: u64| GateRow {
+            provider: "p".into(),
+            account: "a".into(),
+            model: model.into(),
+            wait_ms,
+            reason: "quota-cooldown",
+            scope: "account-model",
+        };
+        let known = vec!["m1".to_string(), "m2".to_string()];
+        let gates = vec![gate("stale", 1_000), gate("m1", 5_000)];
+        let (all_gated, summary) = gate_summary(&known, &gates);
+        assert!(!all_gated);
+        assert_eq!(summary.map(|row| row.model.as_str()), Some("m1"));
+        assert_eq!(summary.map(|row| row.wait_ms), Some(5_000));
+        let gates = vec![gate("stale", 1_000), gate("m2", 9_000), gate("m1", 5_000)];
+        let (all_gated, summary) = gate_summary(&known, &gates);
+        assert!(all_gated);
+        assert_eq!(summary.map(|row| row.model.as_str()), Some("m1"));
+        assert_eq!(summary.map(|row| row.wait_ms), Some(5_000));
+        let (all_gated, summary) = gate_summary(&[], &gates);
+        assert!(!all_gated);
+        assert_eq!(summary.map(|row| row.model.as_str()), Some("stale"));
+    }
+
+    #[test]
     fn retry_after_seconds_and_http_date() {
         assert_eq!(parse_retry_after("30", 1_000), Some(30_000));
         // Wed, 21 Oct 2015 07:28:00 GMT == 1445412480s
@@ -3654,5 +3883,161 @@ mod roxy3_tests {
             restored,
             "stale snapshot must not land over the restored file"
         );
+    }
+
+    #[test]
+    fn forwarded_ratelimit_headers_are_sanitized_not_verbatim() {
+        let now = 1_700_000_000_000u64;
+        let clean = |name: &str, value: &str| sanitize_ratelimit_header(name, value, now);
+        // Sane values keep their upstream spelling, both families
+        // and both field positions.
+        assert_eq!(
+            clean("x-ratelimit-limit-requests", "60").as_deref(),
+            Some("60")
+        );
+        assert_eq!(
+            clean("x-ratelimit-remaining-requests", "0").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            clean("x-ratelimit-reset-requests", "6m0s").as_deref(),
+            Some("6m0s")
+        );
+        assert_eq!(
+            clean("x-ratelimit-reset", "1700000060").as_deref(),
+            Some("1700000060")
+        );
+        assert_eq!(
+            clean("x-ratelimit-requests-limit", "60").as_deref(),
+            Some("60")
+        );
+        assert_eq!(clean("ratelimit-limit", "100").as_deref(), Some("100"));
+        assert_eq!(clean("ratelimit-reset", "120").as_deref(), Some("120"));
+        assert_eq!(
+            clean("x-ratelimit-resource", "core").as_deref(),
+            Some("core")
+        );
+        assert_eq!(
+            clean("ratelimit-policy", "100;w=60").as_deref(),
+            Some("100;w=60")
+        );
+        assert_eq!(
+            clean("x-ratelimit-reset", "2023-11-14T22:14:20Z").as_deref(),
+            Some("2023-11-14T22:14:20Z")
+        );
+        // Garbage counts/resets are dropped, never forwarded: the
+        // gateway's own parser discards every one of these.
+        for garbage in ["unlimited", "inf", "1e6", "10.9", "-5", "0", ""] {
+            assert_eq!(
+                clean("x-ratelimit-limit-tokens", garbage),
+                None,
+                "{garbage:?}"
+            );
+        }
+        for garbage in ["-1", "1.5", "inf", "9999999999999"] {
+            assert_eq!(
+                clean("x-ratelimit-remaining-tokens", garbage),
+                None,
+                "{garbage:?}"
+            );
+        }
+        for garbage in ["soon", "-5", "", "inf", "6m0x"] {
+            assert_eq!(
+                clean("x-ratelimit-reset-tokens", garbage),
+                None,
+                "{garbage:?}"
+            );
+        }
+        assert_eq!(clean("x-ratelimit-used", "-5"), None);
+        assert_eq!(clean("x-ratelimit-resource", &"x".repeat(257)), None);
+        assert_eq!(clean("x-request-id", "abc"), None);
+        // Over-range resets clamp at the 31d belt in their own
+        // family; far-future ISO has no in-kind re-emit and drops.
+        assert_eq!(
+            clean("x-ratelimit-reset", "99999999").as_deref(),
+            Some("2678400")
+        );
+        assert_eq!(
+            clean("x-ratelimit-reset-after", "99999999").as_deref(),
+            Some("2678400")
+        );
+        assert_eq!(
+            clean("x-ratelimit-reset", "9999999999").as_deref(),
+            Some("1702678400")
+        );
+        assert_eq!(
+            clean("x-ratelimit-reset", "99999999999999").as_deref(),
+            Some("1702678400000")
+        );
+        assert_eq!(
+            clean("x-ratelimit-reset-requests", "9999d").as_deref(),
+            Some("2678400s")
+        );
+        assert_eq!(clean("x-ratelimit-reset", "2999-01-01T00:00:00Z"), None);
+        assert_eq!(
+            clean("ratelimit-policy", "\"default\";q=100;w=60").as_deref(),
+            Some("\"default\";q=100;w=60")
+        );
+        for garbage in [
+            "unlimited;w=60",
+            "-5;w=60",
+            "0;w=60",
+            "100;w=0",
+            "100;w=-60",
+            "100;w=99999999",
+            "\"default\";q=unlimited;w=60",
+            "\"default\";w=60",
+            "100;w=60, unlimited;w=60",
+            "100;burst=5",
+            "100;qu=0",
+            "100;qu=999999d",
+            "100;qu=1e9",
+        ] {
+            assert_eq!(clean("ratelimit-policy", garbage), None, "{garbage:?}");
+            assert_eq!(clean("x-ratelimit-policy", garbage), None, "{garbage:?}");
+            assert_eq!(
+                clean("x-ratelimit-policy-requests", garbage),
+                None,
+                "{garbage:?}"
+            );
+            assert_eq!(
+                clean("ratelimit-requests-policy", garbage),
+                None,
+                "{garbage:?}"
+            );
+        }
+        assert_eq!(
+            clean("x-ratelimit-policy-requests", "100;w=60").as_deref(),
+            Some("100;w=60")
+        );
+        assert_eq!(
+            clean("ratelimit-requests-policy", "100;qu=1h;w=60").as_deref(),
+            Some("100;qu=1h;w=60")
+        );
+        // A known field in middle position validates too; it must
+        // not slip into the unknown-field printable pass.
+        for garbage in ["unlimited", "0", "-5"] {
+            assert_eq!(
+                clean("x-ratelimit-requests-limit-per-minute", garbage),
+                None,
+                "{garbage:?}"
+            );
+        }
+        assert_eq!(
+            clean("x-ratelimit-requests-limit-per-minute", "60").as_deref(),
+            Some("60")
+        );
+        assert_eq!(clean("x-ratelimit-tokens-remaining-per-hour", "-1"), None);
+        assert_eq!(
+            clean("x-ratelimit-requests-policy-per-minute", "unlimited;w=60"),
+            None
+        );
+        assert_eq!(
+            clean("x-ratelimit-requests-policy-per-minute", "100;w=60").as_deref(),
+            Some("100;w=60")
+        );
+        // Empty name segments name no field and drop.
+        assert_eq!(clean("x-ratelimit-", "core"), None);
+        assert_eq!(clean("x-ratelimit--limit", "60"), None);
     }
 }

@@ -75,7 +75,6 @@ export const PageHeader = ({ crumbs = [], title, sub, actions }) => html`
     </div>
     ${actions ? html`<div class="ui-phead-actions">${actions}</div>` : null}
   </div>`;
-export const PageHead = PageHeader;
 
 /* ── surfaces ────────────────────────────────────────────────────────────── */
 
@@ -117,12 +116,6 @@ export const Segmented = ({ label, value, options, onChange }) => html`
         aria-pressed=${o.value === value ? 'true' : 'false'}
         onClick=${() => onChange(o.value)}>${o.label}${o.count != null ? ` ${o.count}` : ''}</button>`)}
   </div>`;
-
-/** Extra filters live here, never as a wall of pills. */
-export const FiltersButton = ({ count = 0, onClick }) => html`
-  <button type="button" class="ui-btn ghost" onClick=${onClick}>
-    <${Icon} name="filter_alt" />Filters${count ? ` (${count})` : ''}
-  </button>`;
 
 export const Popover = ({ open, onClose, label, children }) => {
   const ref = useRef(null);
@@ -185,12 +178,10 @@ const toneOf = (status) => {
   return '';
 };
 
-/** Canonical badge (ui-badge); Chip is the legacy alias, same rendering. */
 export const Badge = ({ status, tone, dot, title, children }) => html`
   <span class=${cls('ui-badge', tone || toneOf(status))} title=${title || null}>
     ${dot ? html`<span class="ui-dot" aria-hidden="true" />` : null}${children || status}
   </span>`;
-export const Chip = Badge;
 
 /* ── KPI / compact stats / share bar ─────────────────────────────────────── */
 
@@ -280,29 +271,6 @@ export const BarChart = ({ bars = [], label, height = 96 }) => {
 
 /* ── windowing (DataList pager) ──────────────────────────────────────────── */
 
-/**
- * usePaged(rows, size, resetKey) -> {pageRows, page, pages, setPage, from, to}
- * Client-side windowing over the full filtered payload: only one page of
- * rows reaches the DOM, so a 500-row log sample or 320 accounts cost the
- * same as 50. Page resets when resetKey changes (search/filter/sort) and
- * clamps when rows shrink (live tail, deletions). Server-side pagination
- * is future backend work; this keeps the DOM bounded until then.
- */
-export function usePaged(rows, size = 50, resetKey = '') {
-  const [page, setPage] = useState(0);
-  useEffect(() => { setPage(0); }, [resetKey]);
-  const total = rows ? rows.length : 0;
-  const pages = Math.max(1, Math.ceil(total / size));
-  const cur = Math.min(page, pages - 1);
-  return {
-    pageRows: rows ? rows.slice(cur * size, cur * size + size) : [],
-    page: cur, pages, setPage,
-    from: total ? cur * size + 1 : 0,
-    to: Math.min(total, cur * size + size),
-    total,
-  };
-}
-
 export const Pager = ({ paged, label = 'Pages' }) => {
   if (!paged || paged.pages <= 1) return null;
   const { page, pages, setPage, from, to, total } = paged;
@@ -376,21 +344,18 @@ export const Empty = ({ icon = 'inbox', text, title, action }) => html`
     <div>${text}</div>
     ${action || null}
   </div>`;
-export const EmptyState = Empty;
 
 export const ErrorBox = ({ message, onRetry }) => html`
   <div class="ui-error" role="alert">
     <span>${message}</span>
     ${onRetry ? html`<button type="button" class="ui-btn ghost" onClick=${onRetry}>Retry</button>` : null}
   </div>`;
-export const ErrorState = ErrorBox;
 
 export const Skeleton = ({ rows = 3, label = 'Loading' }) => html`
   <div class="ui-loading-rows" aria-busy="true" aria-label=${label}>
     ${Array.from({ length: rows }, (_, i) => html`
       <div key=${i} class="ui-skel" style=${`width:${90 - i * 12}%`} />`)}
   </div>`;
-export const LoadingState = Skeleton;
 
 /* ── form fields ─────────────────────────────────────────────────────────── */
 
@@ -481,9 +446,7 @@ export const Drawer = ({ open, title, onClose, children, footer }) => {
 /**
  * useApi('/v1/stats') -> {data, error, loading, reload}
  * Reads the session token the classic app stores, so a page fetches exactly
- * like the legacy renderers do. Optional endpoints: pass {optional:true}
- * via useApiOptional so a 404/500 degrades to data=null without an error
- * state — for bands that enrich a page rather than define it.
+ * like the legacy renderers do.
  */
 export function useApi(path, deps = []) {
   const [state, setState] = useState({ data: null, error: null, loading: true });
@@ -543,9 +506,4 @@ export function useApi(path, deps = []) {
     return () => { alive = false; };
   }, [path, nonce, ...deps]);
   return { ...state, reload: () => setNonce((n) => n + 1) };
-}
-
-export function useApiOptional(path, deps = []) {
-  const r = useApi(path, deps);
-  return { ...r, error: null, failed: !!r.error };
 }

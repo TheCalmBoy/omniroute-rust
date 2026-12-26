@@ -226,8 +226,22 @@ fn fail_closed_config() -> SecretRedactionConfig {
 /// runs, so backup restore cannot install a config the owner
 /// would refuse (bogus mode/storage/ttl/label/override).
 pub fn validate_config_document(text: &str) -> Result<(), String> {
-    let cfg: SecretRedactionConfig = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let cfg = parse_config_document(text)?;
     validate(&cfg).map_err(|e| e.message)
+}
+
+/// Parse a persisted config document. The document must be a JSON
+/// object: serde's derived struct deserializer also accepts a JSON
+/// sequence in field order, so `[]` would silently become the
+/// all-defaults (masking off) config and `[true, "block", ...]`
+/// would set fields positionally. Non-object shapes (array, null,
+/// string, number, bool) are corrupt documents, never configs.
+fn parse_config_document(text: &str) -> Result<SecretRedactionConfig, String> {
+    let document: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if !document.is_object() {
+        return Err(format!("{FILE_NAME} must be a JSON object"));
+    }
+    serde_json::from_value(document).map_err(|e| e.to_string())
 }
 
 /// Persisted config + counters. In-memory copy is authoritative while the
@@ -236,7 +250,26 @@ pub fn validate_config_document(text: &str) -> Result<(), String> {
 pub struct SecretRedactionStore {
     config: RwLock<SecretRedactionConfig>,
     path: PathBuf,
+    health: crate::StoreHealth,
     vault: std::sync::Mutex<PersistentVault>,
+    /// Single-flight gate for vault passphrase derivations (unlock and
+    /// rekey). The vault mutex already serializes the PBKDF2 work to
+    /// one derivation at a time, but without admission control every
+    /// excess request queues on that mutex inside its async handler,
+    /// blocking a runtime worker for as long as the queue takes to
+    /// drain — a hijacked session could stall the gateway by fanning
+    /// out rekeys (two derivations each). Excess now gets 429 at once,
+    /// like the shared verify cap on login/settings/change-password.
+    vault_kdf_in_flight: std::sync::atomic::AtomicBool,
+}
+
+/// Releases the vault KDF single-flight gate on drop, panic included.
+struct VaultKdfGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for VaultKdfGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl SecretRedactionStore {
@@ -246,8 +279,23 @@ impl SecretRedactionStore {
 
     fn with_key_material(data_dir: &std::path::Path, material: Option<KeyMaterial>) -> Self {
         let path = data_dir.join(FILE_NAME);
-        let (loaded, load_error, _blocked) =
-            crate::load_json_or_quarantine::<SecretRedactionConfig>(&path);
+        // A present non-object document (`[]`, `null`, ...) must
+        // fail closed write-blocked like reload, not be adopted
+        // as the all-defaults config by serde's sequence form
+        // (see parse_config_document) nor quarantined away.
+        let non_object = crate::read_regular_file_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|document| !document.is_object());
+        let (loaded, mut load_error, mut write_blocked) = if non_object {
+            (
+                None,
+                Some(format!("{FILE_NAME} must be a JSON object; writes blocked")),
+                true,
+            )
+        } else {
+            crate::load_json_or_quarantine::<SecretRedactionConfig>(&path)
+        };
         let mut config = match loaded {
             Some(c) => match validate(&c) {
                 Ok(()) => c,
@@ -256,9 +304,17 @@ impl SecretRedactionStore {
                     // mode/storage/ttl/label/override) is not a
                     // fresh install: falling back to the disabled
                     // default silently turned masking off
-                    // (ERIS1-02). Fail closed like corrupt JSON.
+                    // (ERIS1-02). Fail closed like corrupt JSON,
+                    // and write-block: the invalid document is
+                    // still on disk, so a later persist must not
+                    // silently overwrite it.
                     tracing::error!(error = %e.message,
                         "secret-redaction config invalid; failing closed (block mode)");
+                    load_error = Some(format!(
+                        "{FILE_NAME} is invalid ({}); writes blocked",
+                        e.message
+                    ));
+                    write_blocked = true;
                     fail_closed_config()
                 }
             },
@@ -279,7 +335,9 @@ impl SecretRedactionStore {
         let store = Self {
             config: RwLock::new(config),
             path,
+            health: crate::StoreHealth::new(load_error, write_blocked),
             vault: std::sync::Mutex::new(PersistentVault::open(data_dir, material)),
+            vault_kdf_in_flight: std::sync::atomic::AtomicBool::new(false),
         };
         if migrate && !crate::read_only_mode() {
             // Best effort at boot: a read-only data dir must not stop
@@ -311,33 +369,52 @@ impl SecretRedactionStore {
         // present document that is corrupt, semantically invalid,
         // or unreadable fails closed instead of being adopted
         // verbatim or leaving a weaker live config in place. Only
-        // a missing document is the fresh-install default.
-        let adopted = match std::fs::read_to_string(&self.path) {
-            Ok(text) => match serde_json::from_str::<SecretRedactionConfig>(&text) {
+        // a missing document is the fresh-install default. Like
+        // the sibling stores, an unusable document also
+        // write-blocks: it is still on disk unquarantined, so a
+        // later persist (panel save, detection counters) must not
+        // silently overwrite it; a valid or missing document
+        // clears the block.
+        let adopted = match crate::read_regular_file_to_string(&self.path) {
+            Ok(text) => match parse_config_document(&text) {
                 Ok(mut value) => match validate(&value) {
                     Ok(()) => {
                         if !value.restore_tool_args_migrated {
                             value.restore_tool_args = true;
                             value.restore_tool_args_migrated = true;
                         }
+                        self.health.clear_after_reload();
                         value
                     }
                     Err(e) => {
                         tracing::error!(error = %e.message,
                             "secret-redaction config invalid on reload; failing closed (block mode)");
+                        self.health.block_after_reload(format!(
+                            "{FILE_NAME} is invalid ({}); writes blocked",
+                            e.message
+                        ));
                         fail_closed_config()
                     }
                 },
                 Err(e) => {
                     tracing::error!(error = %e,
                         "secret-redaction config corrupt on reload; failing closed (block mode)");
+                    self.health.block_after_reload(format!(
+                        "{FILE_NAME} is corrupt ({e}); writes blocked"
+                    ));
                     fail_closed_config()
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.health.clear_after_reload();
+                Default::default()
+            }
             Err(e) => {
                 tracing::error!(error = %e,
                     "secret-redaction config unreadable on reload; failing closed (block mode)");
+                self.health.block_after_reload(format!(
+                    "{FILE_NAME} cannot be read ({e}); writes blocked"
+                ));
                 fail_closed_config()
             }
         };
@@ -352,6 +429,64 @@ impl SecretRedactionStore {
     }
 
     fn persist(&self, cfg: &SecretRedactionConfig) -> Result<(), ApiError> {
+        // Health gate at the choke point: a document that was
+        // corrupt/non-object/invalid/unreadable at boot or reload
+        // is write-blocked, so no caller (panel save, detection
+        // counters, boot migration) overwrites the unquarantined
+        // original. The unknown-field guard below cannot see
+        // those shapes (it reports nothing for non-objects).
+        self.health
+            .check_persist("secret-redaction config store is read-only")
+            .map_err(|e| ApiError::new(500, format!("persist blocked: {e}")))?;
+        // Unknown/future fields on disk (top level, inside
+        // `categories`, or inside a per-key override) would be
+        // dropped by this typed rewrite; refuse instead, like the
+        // sibling stores (GAP6 G2). The API-only `vault` status
+        // object is not a persisted field, so it is not known
+        // here. Callers persist before publishing (replace) or
+        // treat counters/migration as best effort, so a refusal
+        // leaves the file byte-identical and memory unpublished.
+        const KNOWN: &[&str] = &[
+            "enabled",
+            "mode",
+            "storage",
+            "vault_ttl_hours",
+            "label_style",
+            "categories",
+            "restore_tool_args",
+            "restore_tool_args_migrated",
+            "counters",
+            "overrides",
+        ];
+        let unknown = crate::unknown_object_fields(&self.path, |document, report| {
+            crate::report_unknown_keys(document, "", KNOWN, &mut *report);
+            if let Some(categories) = document.get("categories").and_then(|v| v.as_object()) {
+                crate::report_unknown_keys(
+                    categories,
+                    "categories",
+                    &["provider_keys", "generic", "passwords", "pii"],
+                    &mut *report,
+                );
+            }
+            if let Some(overrides) = document.get("overrides").and_then(|v| v.as_object()) {
+                for entry in overrides.values() {
+                    if let Some(entry) = entry.as_object() {
+                        crate::report_unknown_keys(
+                            entry,
+                            "overrides",
+                            &["enabled", "mode"],
+                            &mut *report,
+                        );
+                    }
+                }
+            }
+        });
+        if !unknown.is_empty() {
+            return Err(ApiError::new(
+                500,
+                crate::unknown_fields_persist_error(FILE_NAME, &unknown),
+            ));
+        }
         crate::write_secret_file(
             &self.path,
             &serde_json::to_string_pretty(cfg).unwrap_or_default(),
@@ -406,10 +541,52 @@ impl SecretRedactionStore {
         Ok(incoming)
     }
 
+    /// Admit one vault passphrase derivation; None when one is already
+    /// running. Saturation is not a verdict: the caller answers 429
+    /// and no failed guess is recorded for a passphrase never checked.
+    fn try_begin_vault_kdf(&self) -> Option<VaultKdfGuard<'_>> {
+        self.vault_kdf_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| VaultKdfGuard(&self.vault_kdf_in_flight))
+    }
+
     /// Unlock (or first-time create) the persistent vault with a
     /// passphrase entered in settings. The derived key stays in memory
     /// only; a restart locks the vault again.
-    pub fn unlock_vault(&self, passphrase: String) -> Result<(), ApiError> {
+    #[allow(clippy::result_large_err, reason = "ApiError is the shared handler error type")]
+    pub fn unlock_vault(&self, mut passphrase: String) -> Result<(), ApiError> {
+        // Single-flight first: excess attempts refuse at once
+        // instead of queueing on the writer gate / vault mutex.
+        let Some(kdf) = self.try_begin_vault_kdf() else {
+            unsafe { passphrase.as_bytes_mut().fill(0) };
+            return Err(ApiError::new(
+                429,
+                "a vault passphrase check is already running; try again shortly",
+            ));
+        };
+        self.unlock_vault_admitted(passphrase, kdf)
+    }
+
+    /// Unlock with the KDF slot already held. The HTTP handler
+    /// acquires the slot before `writer_with_proof` (which blocks
+    /// on the writer gate), so excess requests 429 at once
+    /// instead of queueing unbounded on the gate mutex inside
+    /// their async handlers, never reaching this admission check.
+    /// The guard rides by value so the slot is held across the
+    /// gate wait and the derivation, and released on every exit
+    /// (stale proof included: the uncalled closure drops it).
+    #[allow(clippy::result_large_err, reason = "ApiError is the shared handler error type")]
+    fn unlock_vault_admitted(
+        &self,
+        passphrase: String,
+        _kdf: VaultKdfGuard<'_>,
+    ) -> Result<(), ApiError> {
         // Writer gate (Eli BLOCK7): unlock/rekey/lock are vault
         // writers and must serialize with restore and with the
         // password-change force-lock composite; the handler
@@ -425,7 +602,31 @@ impl SecretRedactionStore {
 
     /// Rotate the vault passphrase (rekey): verify current, re-seal
     /// under a fresh salt/key derived from the new passphrase.
-    pub fn rekey_vault(&self, current: String, new: String) -> Result<(), ApiError> {
+    #[allow(clippy::result_large_err, reason = "ApiError is the shared handler error type")]
+    pub fn rekey_vault(&self, mut current: String, mut new: String) -> Result<(), ApiError> {
+        let Some(kdf) = self.try_begin_vault_kdf() else {
+            unsafe {
+                current.as_bytes_mut().fill(0);
+                new.as_bytes_mut().fill(0);
+            }
+            return Err(ApiError::new(
+                429,
+                "a vault passphrase check is already running; try again shortly",
+            ));
+        };
+        self.rekey_vault_admitted(current, new, kdf)
+    }
+
+    /// Rekey with the KDF slot already held; see
+    /// `unlock_vault_admitted` for why the handler acquires it
+    /// before the blocking writer gate.
+    #[allow(clippy::result_large_err, reason = "ApiError is the shared handler error type")]
+    fn rekey_vault_admitted(
+        &self,
+        current: String,
+        new: String,
+        _kdf: VaultKdfGuard<'_>,
+    ) -> Result<(), ApiError> {
         let _writer_gate = crate::server::backup::restore_writer_gate();
         self.vault
             .lock()
@@ -673,7 +874,7 @@ impl PersistentVault {
         // anything larger is not a vault this gateway wrote.
         let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > 16 * 1024 * 1024);
         let (file, corrupt, read_error): (Option<VaultFile>, bool, Option<String>) =
-            match std::fs::read_to_string(&path) {
+            match crate::read_regular_file_to_string(&path) {
                 Ok(text) => match serde_json::from_str::<VaultFile>(&text) {
                     Ok(f) if !oversized && f.version == 1 => (Some(f), false, None),
                     _ => (None, true, None),
@@ -867,7 +1068,7 @@ impl PersistentVault {
         }
         // Re-read the file: it is the truth about what kind of vault
         // this is, whatever state we cached at startup.
-        let file: Option<VaultFile> = match std::fs::read_to_string(&self.path) {
+        let file: Option<VaultFile> = match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => match serde_json::from_str::<VaultFile>(&text) {
                 Ok(f) if f.version == 1 => Some(f),
                 _ => {
@@ -964,14 +1165,22 @@ impl PersistentVault {
                 Ok(())
             }
             None => {
-                self.failed_unlocks += 1;
-                if self.failed_unlocks >= 5 {
-                    self.unlock_locked_until = now + 60;
-                    self.failed_unlocks = 0;
-                }
+                self.record_failed_passphrase(now);
                 self.state = VaultState::Locked;
                 Err(ApiError::new(401, "wrong vault passphrase"))
             }
+        }
+    }
+
+    /// One wrong-passphrase verdict, shared by unlock and rekey: both
+    /// verify the same passphrase, so both feed the same throttle —
+    /// otherwise rekey is an unthrottled guessing oracle around the
+    /// unlock limit. Five failures lock passphrase entry for a minute.
+    fn record_failed_passphrase(&mut self, now: u64) {
+        self.failed_unlocks += 1;
+        if self.failed_unlocks >= 5 {
+            self.unlock_locked_until = now + 60;
+            self.failed_unlocks = 0;
         }
     }
 
@@ -1032,14 +1241,32 @@ impl PersistentVault {
             }
             _ => return Err(ApiError::new(409, "unlock the vault before rotating its passphrase")),
         };
+        // Same throttle as unlock: rekey verifies the same passphrase,
+        // so unlimited rekey guesses would bypass the unlock limit
+        // (and each guess burns a full PBKDF2 derivation).
+        let now = now_secs();
+        if now < self.unlock_locked_until {
+            return Err(ApiError::new(
+                429,
+                "too many wrong vault passphrases; wait a minute and try again",
+            ));
+        }
         // Verify the current passphrase actually derives the live key.
-        let derived = derive_key(current, &old_kdf.0, old_kdf.1);
+        // An over-long candidate cannot be the passphrase (unlock and
+        // rekey both cap it at 1024) and must not reach the KDF.
+        let derived = if current.len() <= 1024 {
+            derive_key(current, &old_kdf.0, old_kdf.1)
+        } else {
+            [0u8; 32]
+        };
         if !crate::constant_time_eq(
             &derived.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             &old_key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         ) {
+            self.record_failed_passphrase(now);
             return Err(ApiError::new(401, "current vault passphrase is wrong"));
         }
+        self.failed_unlocks = 0;
         let salt = random_bytes::<16>().to_vec();
         let new_key = derive_key(new, &salt, VAULT_PBKDF2_ITERATIONS);
         if let VaultState::Unlocked { key, kdf, .. } = &mut self.state {
@@ -1336,14 +1563,17 @@ const PATTERNS: &[Pattern] = &[
         group: 0,
     },
     Pattern {
-        // `Authorization: Token/ApiKey/Bearer/Basic/Negotiate/
-        // NTLM/HMAC/OAuth/Signature <credential>`, wrapper
+        // Standard auth schemes only (Pedro 2026-12-24 simplify:
+        // Bearer/Basic/Token/ApiKey/OAuth/OAuth2/Digest; exotic
+        // schemes are covered by known-value exact masking when
+        // the gateway holds the credential, not by spelling chase).
+        // `Authorization: Token/ApiKey/Bearer/Basic/OAuth <credential>`, wrapper
         // spellings (`Bearer <…>`, `[…]`, `(…)`, `!…`) and
         // interior-delimiter suffixes (`Token abc!def`) included: in header context any following
         // token is the credential, short pure-alpha ones included.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\bauthorization\s*[:=]\s*["'`]?(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
+        regex: r#"(?i)\bauthorization\s*[:=]\s*["'`]?(?:bearer|basic|token|apikey|api[-_ ]?key|oauth2?)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|oauth2?|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
@@ -1363,7 +1593,7 @@ const PATTERNS: &[Pattern] = &[
         // Authorization form.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\b(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)\s+["'`](?:[<(\[{!#~]*)?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)[>\])}]*["'`]"#,
+        regex: r#"(?i)\b(?:bearer|basic|token|apikey|api[-_ ]?key|oauth2?|digest)\s+["'`](?:[<(\[{!#~]*)?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|oauth2?|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)[>\])}]*["'`]"#,
         group: 1,
     },
     Pattern {
@@ -1375,22 +1605,21 @@ const PATTERNS: &[Pattern] = &[
         group: 1,
     },
     Pattern {
-        // Bare known auth schemes (`Bearer <credential>`,
-        // `Negotiate …`, `NTLM …`, `HMAC …`, `OAuth …`,
-        // `Signature …`): the scheme word is
+        // Bare standard auth schemes (`Bearer <credential>`,
+        // `OAuth …`): the scheme word is
         // the credential context, so the value needs no digit,
         // symbol or length beyond the 4-char floor. The only
         // prose guard is the follower stoplist in `detect`
         // (`Bearer authentication`, `token rotation`).
         category: "generic",
         kind: "bearer",
-        regex: r#"(?i)\b(?:bearer|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
+        regex: r#"(?i)\b(?:bearer|oauth2?)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|oauth2?|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
         category: "generic",
         kind: "basic",
-        regex: r#"(?i)\bbasic(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9+/=_-]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=]+)*(?::[A-Za-z0-9_\-.~+/=]{4,})?)"#,
+        regex: r#"(?i)\bbasic(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|oauth2?|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9+/=_-]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=]+)*(?::[A-Za-z0-9_\-.~+/=]{4,})?)"#,
         group: 1,
     },
     Pattern {
@@ -1399,7 +1628,7 @@ const PATTERNS: &[Pattern] = &[
         // value; prose followers are stoplisted in `detect`.
         category: "generic",
         kind: "token",
-        regex: r#"(?i)\b(?:token|apikey|api[-_ ]?key)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))(?!--(?:verbose|help|version|quiet|silent|debug|force|dry-run|output|input|config|model|url|host|port|user|username|password|passwd|token|api-key|secret|auth|header|data|json|format|timeout|retries|insecure|location|fail)\b)(?!-v\b)([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
+        regex: r#"(?i)\b(?:token|apikey|api[-_ ]?key)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|oauth2?|digest)(?:\s|[\"'`]|:|=|$))(?!--(?:verbose|help|version|quiet|silent|debug|force|dry-run|output|input|config|model|url|host|port|user|username|password|passwd|token|api-key|secret|auth|header|data|json|format|timeout|retries|insecure|location|fail)\b)(?!-v\b)([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
@@ -1408,7 +1637,7 @@ const PATTERNS: &[Pattern] = &[
         // carry those forms.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\bdigest(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:username|response|nonce|qop|realm|algorithm|uri|opaque|cnonce|nc|bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
+        regex: r#"(?i)\bdigest(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:username|response|nonce|qop|realm|algorithm|uri|opaque|cnonce|nc|bearer|basic|token|apikey|api[-_ ]?key|oauth2?|digest)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     // Credential assignments (`api_key = …`, `"master_key": "…"`)
@@ -1612,7 +1841,7 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
                         | "documentation" | "example" | "examples"
                         | "address" | "mismatch" | "failure" | "error"
                         | "check" | "algorithm" | "process" | "protocol"
-                        | "oauth" | "oauth2" | "hawk" | "mac" | "dpop"
+                        | "oauth" | "oauth2"
                 )
             {
                 continue;
@@ -1881,7 +2110,15 @@ impl Vault {
     /// tool call just set, with no `password:` context around it — must
     /// be re-masked even though shape detection alone would miss it.
     fn exact_spans(&self, text: &str) -> Vec<(usize, usize, String, String)> {
-        let label_spans = label_spans(text);
+        // Only labels this vault actually minted/seeded are protected:
+        // a secret embedded in fake label-shaped text
+        // (`[SECRET:<canary>:1]`) is still plaintext and must mask.
+        let label_spans: Vec<(usize, usize)> = label_spans(text)
+            .into_iter()
+            .filter(|&(ls, le)| {
+                self.entries.iter().any(|(label, _)| label == &text[ls..le])
+            })
+            .collect();
         let mut spans = Vec::new();
         for (label, secret) in &self.entries {
             if secret.len() < 4 {
@@ -2106,6 +2343,26 @@ fn mask_secret_value(
     }
 }
 
+/// Insert a renamed (masked) key without overwriting an existing entry:
+/// the masked form can collide with a literal label key already present,
+/// or with another key renamed to the same form. Keeping the original
+/// key would leak the secret, so disambiguate the masked key instead.
+fn insert_masked_key(object: &mut Map<String, Value>, masked: String, slot: Value) {
+    if !object.contains_key(&masked) {
+        object.insert(masked, slot);
+        return;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{masked} ({n})");
+        if !object.contains_key(&candidate) {
+            object.insert(candidate, slot);
+            return;
+        }
+        n += 1;
+    }
+}
+
 fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault, taken: &HashSet<String>,) {
     match value {
         Value::String(s) => {
@@ -2159,10 +2416,34 @@ fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault,
                 .filter(|k| !detect(k, &cfg.categories).is_empty())
                 .cloned()
                 .collect();
-            for key in secret_keys {
-                if let Some(slot) = object.remove(&key) {
-                    let masked_key = vault.mask_text(&key, cfg, taken);
-                    object.insert(masked_key, slot);
+            // Remove every renamed key first, so a masked form that
+            // equals another key being renamed away is not a collision.
+            let renamed: Vec<(String, Value)> = secret_keys
+                .into_iter()
+                .filter_map(|key| object.remove(&key).map(|slot| (key, slot)))
+                .collect();
+            for (key, slot) in renamed {
+                let masked_key = vault.mask_text(&key, cfg, taken);
+                insert_masked_key(object, masked_key, slot);
+            }
+            // `{name, value}` pair: the sibling name field's
+            // value is the credential context for the value
+            // field (`value`/`val`/`values`, array included).
+            if let Some((pair_name, value_keys)) =
+                crate::credential_pair_values(object)
+            {
+                let kind = crate::credential_kind(&pair_name);
+                let category_ok = if kind == "password" {
+                    cfg.categories.passwords
+                } else {
+                    cfg.categories.generic
+                };
+                if category_ok {
+                    for value_key in &value_keys {
+                        if let Some(slot) = object.get_mut(value_key) {
+                            mask_secret_value(slot, kind, &pair_name, cfg, vault, taken);
+                        }
+                    }
                 }
             }
             // `{name, value}` pair: the sibling name field's
@@ -2212,6 +2493,22 @@ fn exact_mask_value(value: &mut Value, vault: &mut Vault) {
             // Exact known secrets mask even inside a `data:` URI;
             // only shape detection skips those (base64 payloads
             // would false-positive the catalogue).
+            // JSON-in-a-string (tool-call arguments): a known secret
+            // used as a key there can hide behind a \uXXXX escape that
+            // exact text matching cannot see, while whoever parses the
+            // inner JSON recovers it. Parse and mask structurally,
+            // reserializing only if changed (mirrors mask_value).
+            let trimmed = s.trim_start();
+            if (trimmed.starts_with('{') || trimmed.starts_with('[')) && s.len() < 1_000_000 {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(s) {
+                    let before = parsed.clone();
+                    exact_mask_value(&mut parsed, vault);
+                    if parsed != before {
+                        *s = parsed.to_string();
+                        return;
+                    }
+                }
+            }
             *s = vault.exact_mask_text(s);
         }
         Value::Array(rows) => {
@@ -2227,11 +2524,15 @@ fn exact_mask_value(value: &mut Value, vault: &mut Vault) {
                 .filter(|key| !vault.exact_spans(key).is_empty())
                 .cloned()
                 .collect();
-            for key in renames {
-                if let Some(slot) = object.remove(&key) {
-                    let masked = vault.exact_mask_text(&key);
-                    object.insert(masked, slot);
-                }
+            // Remove every renamed key first, so a masked form that
+            // equals another key being renamed away is not a collision.
+            let renamed: Vec<(String, Value)> = renames
+                .into_iter()
+                .filter_map(|key| object.remove(&key).map(|slot| (key, slot)))
+                .collect();
+            for (key, slot) in renamed {
+                let masked = vault.exact_mask_text(&key);
+                insert_masked_key(object, masked, slot);
             }
             for (_key, slot) in object.iter_mut() {
                 exact_mask_value(slot, vault);
@@ -3032,6 +3333,36 @@ fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
         }
     }
     walk(value, false, out);
+}
+
+/// Every credential value a stored document carries, for the
+/// backup known-value backstop: credential-context leaves (the
+/// same collector request seeding uses, so the surfaces cannot
+/// diverge) plus URL userinfo/query material from any string.
+/// Callers filter (length/placeholder) before exact masking.
+pub(crate) fn known_credential_values(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_secret_leaves(value, &mut out);
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for leaf in map.values() {
+                    walk(leaf, out);
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    walk(row, out);
+                }
+            }
+            Value::String(text) if text.contains("://") => {
+                url_secret_material(text, out);
+            }
+            _ => {}
+        }
+    }
+    walk(value, &mut out);
+    out
 }
 
 fn seed_gateway_and_provider_secrets(
@@ -4822,15 +5153,36 @@ pub async fn unlock_vault(
     struct UnlockBody {
         passphrase: String,
     }
-    let body: UnlockBody = match serde_json::from_slice(&bytes) {
+    let mut body: UnlockBody = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
         Err(_) => {
             return ApiError::new(400, "body must be {\"passphrase\": \"…\"}").into();
         }
     };
-    let applied = writer_with_proof(&state, proof, || {
-        state.secret_redaction.unlock_vault(body.passphrase)
-    });
+    // Admission before the gate: writer_with_proof blocks on
+    // the writer-gate mutex, so acquiring the KDF slot only
+    // inside the store let excess requests queue there
+    // unbounded, blocking runtime workers, and never reach the
+    // single-flight check. Acquire after auth + body parse (an
+    // unauthenticated or malformed request must not consume
+    // the slot), hold across the gate wait, and refuse excess
+    // with 429 at once. Saturation is not a verdict: no failed
+    // guess is recorded for a passphrase never checked. The
+    // proof is still rechecked inside the gate, unchanged.
+    let applied = match state.secret_redaction.try_begin_vault_kdf() {
+        Some(kdf) => writer_with_proof(&state, proof, || {
+            state
+                .secret_redaction
+                .unlock_vault_admitted(body.passphrase, kdf)
+        }),
+        None => {
+            unsafe { body.passphrase.as_bytes_mut().fill(0) };
+            Some(Err(ApiError::new(
+                429,
+                "a vault passphrase check is already running; try again shortly",
+            )))
+        }
+    };
     let applied = match applied {
         Some(result) => result,
         None => Err(ApiError::new(
@@ -4899,7 +5251,7 @@ pub async fn rekey_vault(
         current_passphrase: String,
         new_passphrase: String,
     }
-    let body: RekeyBody = match serde_json::from_slice(&bytes) {
+    let mut body: RekeyBody = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
         Err(_) => {
             return ApiError::new(
@@ -4909,11 +5261,28 @@ pub async fn rekey_vault(
             .into();
         }
     };
-    let applied = writer_with_proof(&state, proof, || {
-        state
-            .secret_redaction
-            .rekey_vault(body.current_passphrase, body.new_passphrase)
-    });
+    // Admission before the blocking writer gate, exactly as
+    // unlock: excess rekeys 429 at once instead of queueing on
+    // the gate mutex, and saturation records no failed guess.
+    let applied = match state.secret_redaction.try_begin_vault_kdf() {
+        Some(kdf) => writer_with_proof(&state, proof, || {
+            state.secret_redaction.rekey_vault_admitted(
+                body.current_passphrase,
+                body.new_passphrase,
+                kdf,
+            )
+        }),
+        None => {
+            unsafe {
+                body.current_passphrase.as_bytes_mut().fill(0);
+                body.new_passphrase.as_bytes_mut().fill(0);
+            }
+            Some(Err(ApiError::new(
+                429,
+                "a vault passphrase check is already running; try again shortly",
+            )))
+        }
+    };
     let applied = match applied {
         Some(result) => result,
         None => Err(ApiError::new(
@@ -5511,6 +5880,85 @@ mod tests {
     }
 
     #[test]
+    fn unusable_config_write_blocks_persist_until_valid_reload() {
+        // A corrupt, non-object, or semantically invalid document
+        // found on reload is neither quarantined nor adopted; it
+        // stays on disk, so a later panel save or detection
+        // counter persist must refuse instead of silently
+        // overwriting it (the unknown-field guard reports nothing
+        // for non-object shapes). A valid reload clears the block.
+        for (name, doc) in [
+            ("corrupt", "{not json"),
+            ("non-object", "[]"),
+            ("positional", r#"[true,"block"]"#),
+            ("null", "null"),
+            ("string", r#""block""#),
+            ("number", "42"),
+            ("bool", "true"),
+            ("invalid", r#"{"enabled":true,"mode":"bogus"}"#),
+        ] {
+            assert!(
+                validate_config_document(doc).is_err(),
+                "{name}: restore validation must refuse"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE_NAME);
+            let store = SecretRedactionStore::with_key_material(dir.path(), None);
+            store.replace(cfg()).unwrap();
+            std::fs::write(&path, doc).unwrap();
+            store.reload();
+            assert!(
+                store.get().enabled && store.get().mode == "block",
+                "{name} reload must fail closed"
+            );
+            assert!(
+                store.replace(cfg()).is_err(),
+                "{name}: save must refuse while write-blocked"
+            );
+            store.record_detections(&["openai".into()]);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                doc,
+                "{name}: original document untouched"
+            );
+            std::fs::write(
+                &path,
+                r#"{"enabled":true,"mode":"placeholder","restore_tool_args_migrated":true}"#,
+            )
+            .unwrap();
+            store.reload();
+            store
+                .replace(cfg())
+                .unwrap_or_else(|e| panic!("{name}: valid reload unblocks: {e}"));
+        }
+        // Boot siblings: a semantically invalid document and an
+        // unreadable one (path is a directory) write-block too;
+        // the boot verdict must not be discarded.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let doc = r#"{"enabled":true,"mode":"bogus"}"#;
+        std::fs::write(&path, doc).unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert!(store.replace(cfg()).is_err(), "invalid boot write-blocks");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(FILE_NAME)).unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert!(store.get().enabled && store.get().mode == "block");
+        assert!(store.replace(cfg()).is_err(), "unreadable boot write-blocks");
+        assert!(dir.path().join(FILE_NAME).is_dir(), "original untouched");
+        // Non-object boot: `[]` is not a fresh install; it fails
+        // closed, write-blocks, and stays byte-identical.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::fs::write(&path, "[]").unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert!(store.get().enabled && store.get().mode == "block");
+        assert!(store.replace(cfg()).is_err(), "non-object boot write-blocks");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+    }
+
+    #[test]
     fn known_secret_echoed_bare_in_tool_result_is_remasked() {
         // Seeded from the encrypted vault: no credential context around
         // the bare value in the tool result, shape detection would miss
@@ -6036,6 +6484,282 @@ mod tests {
     }
 
     #[test]
+    fn rekey_wrong_passphrase_throttles_like_unlock() {
+        // Rekey verifies the same passphrase as unlock, so it must
+        // feed the same throttle instead of allowing unlimited guesses
+        // against an unlocked vault. Low-iteration vault file so five
+        // wrong attempts stay fast.
+        let dir = tempfile::tempdir().unwrap();
+        let salt = random_bytes::<16>().to_vec();
+        let key = derive_key("right passphrase", &salt, 1);
+        let (nonce, ciphertext) = seal(&key, b"[]");
+        let file = VaultFile {
+            version: 1,
+            kdf: Some(VaultKdf {
+                algo: "pbkdf2-hmac-sha256".into(),
+                salt: b64(&salt),
+                iterations: 1,
+            }),
+            nonce: b64(&nonce),
+            ciphertext: b64(&ciphertext),
+        };
+        std::fs::write(
+            dir.path().join(VAULT_FILE_NAME),
+            serde_json::to_string(&file).unwrap(),
+        )
+        .unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        store.unlock_vault("right passphrase".into()).unwrap();
+        for _ in 0..5 {
+            assert_eq!(
+                store
+                    .rekey_vault("wrong passphrase".into(), "new passphrase".into())
+                    .unwrap_err()
+                    .status,
+                401
+            );
+        }
+        // Even the right current passphrase is throttled, and the
+        // vault stays unlocked under the original passphrase.
+        assert_eq!(
+            store
+                .rekey_vault("right passphrase".into(), "new passphrase".into())
+                .unwrap_err()
+                .status,
+            429
+        );
+        assert_eq!(store.document()["vault"]["locked"], false);
+    }
+
+    #[test]
+    fn vault_passphrase_kdf_is_single_flight() {
+        // Unlock/rekey derive under the vault mutex, so derivations
+        // serialize — but excess requests used to queue on that mutex
+        // inside their async handlers, blocking runtime workers while
+        // the queue drained. A busy gate must refuse at once with 429
+        // (no verdict, no failed guess recorded), and release after.
+        // Low-iteration vault file so the real derivations stay fast.
+        let dir = tempfile::tempdir().unwrap();
+        let salt = random_bytes::<16>().to_vec();
+        let key = derive_key("right passphrase", &salt, 1);
+        let (nonce, ciphertext) = seal(&key, b"[]");
+        let file = VaultFile {
+            version: 1,
+            kdf: Some(VaultKdf {
+                algo: "pbkdf2-hmac-sha256".into(),
+                salt: b64(&salt),
+                iterations: 1,
+            }),
+            nonce: b64(&nonce),
+            ciphertext: b64(&ciphertext),
+        };
+        std::fs::write(
+            dir.path().join(VAULT_FILE_NAME),
+            serde_json::to_string(&file).unwrap(),
+        )
+        .unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        store
+            .vault_kdf_in_flight
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            store.unlock_vault("right passphrase".into()).unwrap_err().status,
+            429
+        );
+        assert_eq!(store.document()["vault"]["locked"], true);
+        store
+            .vault_kdf_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+        store.unlock_vault("right passphrase".into()).unwrap();
+        // Rekey shares the gate, and a completed attempt releases it:
+        // the wrong-passphrase verdict below is 401, not a stuck 429.
+        store
+            .vault_kdf_in_flight
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            store
+                .rekey_vault("right passphrase".into(), "new passphrase".into())
+                .unwrap_err()
+                .status,
+            429
+        );
+        store
+            .vault_kdf_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            store
+                .rekey_vault("wrong passphrase".into(), "new passphrase".into())
+                .unwrap_err()
+                .status,
+            401
+        );
+    }
+
+    #[test]
+    fn vault_handlers_429_at_once_when_kdf_slot_and_writer_gate_busy() {
+        // Admission must be reachable from HTTP: the handlers
+        // used to enter writer_with_proof (blocking writer-gate
+        // mutex) before the store's single-flight check, so
+        // excess unlock/rekey requests queued on the gate
+        // unbounded, blocking runtime workers, and never got
+        // the 429. With the slot busy AND the gate held by
+        // another thread, both handlers must still answer 429
+        // at once; saturation records no failed guess, so the
+        // right passphrase still unlocks afterwards.
+        // Low-iteration vault file so the real derivation is fast.
+        let dir = tempfile::tempdir().unwrap();
+        let salt = random_bytes::<16>().to_vec();
+        let key = derive_key("right passphrase", &salt, 1);
+        let (nonce, ciphertext) = seal(&key, b"[]");
+        let file = VaultFile {
+            version: 1,
+            kdf: Some(VaultKdf {
+                algo: "pbkdf2-hmac-sha256".into(),
+                salt: b64(&salt),
+                iterations: 1,
+            }),
+            nonce: b64(&nonce),
+            ciphertext: b64(&ciphertext),
+        };
+        std::fs::write(
+            dir.path().join(VAULT_FILE_NAME),
+            serde_json::to_string(&file).unwrap(),
+        )
+        .unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let token = state.auth.login("CHANGEME").unwrap();
+        // The gate is process-global: serialize against other
+        // gate-holding tests, then hold it from another thread
+        // (same-thread holding is reentrant and would not queue
+        // the handlers even before the fix).
+        let _serial = crate::server::backup::restore_gate_test_serial();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate_holder = std::thread::spawn(move || {
+            let _gate = crate::server::backup::restore_writer_gate();
+            let _ = held_tx.send(());
+            let _ = release_rx.recv();
+        });
+        if held_rx
+            .recv_timeout(std::time::Duration::from_secs(90))
+            .is_err()
+        {
+            // Never leak the process-global gate into sibling
+            // tests: the release is buffered, so the holder
+            // drops the gate as soon as it acquires it.
+            let _ = release_tx.send(());
+            let _ = gate_holder.join();
+            panic!("writer gate holder never acquired the gate");
+        }
+        state
+            .secret_redaction
+            .vault_kdf_in_flight
+            .store(true, std::sync::atomic::Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let requests = {
+            let state = state.clone();
+            let token = token.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let headers = || {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {token}").parse().unwrap(),
+                    );
+                    headers
+                };
+                let statuses = runtime.block_on(async {
+                    let mut statuses = Vec::new();
+                    // Five saturations: if any counted as a
+                    // failed guess, the throttle would lock
+                    // passphrase entry for a minute.
+                    for _ in 0..5 {
+                        let response = unlock_vault(
+                            State(state.clone()),
+                            headers(),
+                            axum::body::Bytes::from(
+                                r#"{"passphrase":"wrong passphrase"}"#,
+                            ),
+                        )
+                        .await;
+                        statuses.push(response.status().as_u16());
+                    }
+                    let response = rekey_vault(
+                        State(state.clone()),
+                        headers(),
+                        axum::body::Bytes::from(
+                            r#"{"current_passphrase":"right passphrase","new_passphrase":"new passphrase"}"#,
+                        ),
+                    )
+                    .await;
+                    statuses.push(response.status().as_u16());
+                    statuses
+                });
+                let _ = tx.send(statuses);
+            })
+        };
+        // The gate is still held here: a queued request could
+        // not answer at all, so answering proves no queueing.
+        // Record the outcome, then release everything before
+        // asserting, so a regression fails cleanly instead of
+        // leaking the held gate into sibling tests.
+        let saturated = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = release_tx.send(());
+        gate_holder.join().unwrap();
+        requests.join().unwrap();
+        state
+            .secret_redaction
+            .vault_kdf_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            saturated.expect(
+                "saturated vault handlers must 429 without queueing on the writer gate"
+            ),
+            vec![429, 429, 429, 429, 429, 429]
+        );
+        // No failed guess was recorded: the right passphrase
+        // unlocks through the handler (proof rechecked inside
+        // the now-free gate), and the admitted attempt releases
+        // the slot, so a repeat is the 409 already-unlocked
+        // verdict, not a stuck 429.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let headers = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            headers
+        };
+        let unlocked = runtime.block_on(unlock_vault(
+            State(state.clone()),
+            headers(),
+            axum::body::Bytes::from(r#"{"passphrase":"right passphrase"}"#),
+        ));
+        assert_eq!(unlocked.status().as_u16(), 200);
+        assert_eq!(
+            state.secret_redaction.document()["vault"]["locked"],
+            false
+        );
+        let again = runtime.block_on(unlock_vault(
+            State(state.clone()),
+            headers(),
+            axum::body::Bytes::from(r#"{"passphrase":"right passphrase"}"#),
+        ));
+        assert_eq!(again.status().as_u16(), 409);
+    }
+
+    #[test]
     fn unreadable_vault_does_not_ask_for_passphrase() {
         // A directory where the vault file belongs reads as an I/O
         // error, not "no vault": status must not offer a passphrase
@@ -6275,14 +6999,16 @@ mod tests {
         // owner thread itself may seal (held-by-other semantics,
         // for composites the caller owns), so holding the gate
         // here would not defer anything.
-        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let gate_holder = std::thread::spawn(move || {
             let _gate = crate::server::backup::restore_writer_gate();
-            held_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+            acquired_tx.send(()).unwrap();
+            let _ = release_rx.recv();
         });
-        held_rx.recv().unwrap();
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(90))
+            .unwrap();
         {
             let mut vault = store.vault.lock().unwrap();
             assert!(
@@ -6304,7 +7030,7 @@ mod tests {
             sealed_before,
             "vault file rewritten across a gated section"
         );
-        release_tx.send(()).unwrap();
+        drop(release_tx);
         gate_holder.join().unwrap();
         upsert_retry("label-b", "secret-b", 24, 2_000);
         assert_ne!(
@@ -6331,6 +7057,41 @@ mod tests {
         assert_eq!(reloaded.mode, "vault");
         assert!(reloaded.enabled);
         assert_eq!(reloaded.counters.get("openai"), Some(&2));
+    }
+
+    #[test]
+    fn config_persist_preserves_unknown_fields_instead_of_dropping_them() {
+        // Unknown/future fields (top level, categories, overrides):
+        // a save must refuse and leave the file byte-identical
+        // (memory unpublished), like the sibling stores.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let stored = r#"{"enabled":true,"mode":"vault","storage":"ram","vault_ttl_hours":24,"label_style":"generic","categories":{"provider_keys":true,"generic":true,"passwords":true,"pii":false,"future_category":true},"restore_tool_args":true,"restore_tool_args_migrated":true,"counters":{},"overrides":{"key_1":{"enabled":true,"future_override":1}},"future_top_field":1}"#;
+        std::fs::write(&path, stored).unwrap();
+        let store = SecretRedactionStore::new(dir.path());
+        let mut next = store.get();
+        next.mode = "block".into();
+        let err = store.replace(next).unwrap_err();
+        for label in [
+            "future_top_field",
+            "categories.future_category",
+            "overrides.future_override",
+        ] {
+            assert!(err.message.contains(label), "{label} missing from {}", err.message);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        assert_eq!(store.get().mode, "vault", "memory unpublished");
+        // A known-only document persists.
+        std::fs::write(
+            &path,
+            r#"{"enabled":true,"mode":"vault","storage":"ram","vault_ttl_hours":24,"label_style":"generic","categories":{"provider_keys":true},"restore_tool_args":true,"restore_tool_args_migrated":true,"counters":{},"overrides":{}}"#,
+        )
+        .unwrap();
+        let store = SecretRedactionStore::new(dir.path());
+        let mut next = store.get();
+        next.mode = "block".into();
+        store.replace(next).unwrap();
+        assert_eq!(store.get().mode, "block");
     }
 
     #[test]
@@ -6411,6 +7172,13 @@ mod tests {
             "x-api-key", "encryptionKey", "masterKey", "HMACKey",
             "encryptionkey", "bearer", "jwt", "salt", "username",
             "session", "auth_code", "signing",
+            // First-segment family and exception names carrying a
+            // credential signal (exception must not win).
+            "key_value", "salt_value", "hmac_value", "code_value",
+            "sig_value", "secret_public_key", "token_cache_key",
+            "pin_public_key", "otp_cache_key", "code_public_key",
+            "salt_public_key", "username_value", "app_salt",
+            "request_hmac", "basic_auth", "db_username",
         ];
         let canary = "Canary9f8e7d6c5b4a3210";
         for name in names {
@@ -6953,8 +7721,7 @@ mod tests {
             "Authorization: Basic abcdefgh".to_string(),
             "Token abcdefghijklm".to_string(),
             "ApiKey abcdefghijklm".to_string(),
-            // S7 Negotiate / Digest / quoted Bearer.
-            format!("Authorization: Negotiate {canary}"),
+            // S7 Digest / quoted Bearer (standard schemes only).
             format!("Authorization: Digest username=\"usercanary123\", response=\"{canary}\", nonce=\"n1\""),
             format!("Authorization: Digest response={canary}"),
             format!("Bearer \"{canary}\""),
@@ -7112,7 +7879,7 @@ mod tests {
     #[test]
     fn block7_secret_family_crossing_corpus() {
         // Eli BLOCK7: bare pure-alpha scheme values at 8/10/12/13
-        // (BLOCK6 corpus weakened to 13), bare Negotiate/NTLM/HMAC/
+        // (BLOCK6 corpus weakened to 13), bare standard schemes/
         // Digest, backtick-quoted schemes, {name,value} pair field
         // and format variants, XML value attributes, glued /
         // interior-space PEM bodies, CLI dash values + curl -u,
@@ -7131,7 +7898,7 @@ mod tests {
             }
         };
         // Bare pure-alpha scheme values, every length Eli named.
-        for scheme in ["Bearer", "Token", "ApiKey", "Basic", "Negotiate", "NTLM", "HMAC"] {
+        for scheme in ["Bearer", "Token", "ApiKey", "Basic", "OAuth", "OAuth2"] {
             for value in ["abcdefgh", "abcdefghij", "abcdefghijkl", "abcdefghijklm"] {
                 for spelling in [
                     format!("{scheme} {value}"),
@@ -7325,7 +8092,7 @@ mod tests {
 
     #[test]
     fn block8_secret_family_crossing_corpus() {
-        // Eli BLOCK8: OAuth/Signature schemes, wrapper and
+        // Eli BLOCK8: OAuth scheme, wrapper and
         // interior-delimiter scheme values, compound pair
         // fields and separators, XML pair-content, CLI/curl
         // dash forms, spaced pure-alpha PEM, short colon
@@ -7358,17 +8125,13 @@ mod tests {
                 "assignment grammar {spelling:?}"
             );
         };
-        // OAuth / Signature, Authorization and bare, wrappers,
+        // OAuth, Authorization and bare, wrappers,
         // interior-delimiter suffixes, scheme family.
         for spelling in [
             "Authorization: OAuth abcdefghij".to_string(),
-            "Authorization: Signature abcdefghij".to_string(),
             "OAuth abcdefghij".to_string(),
-            "Signature abcdefghij".to_string(),
             "OAuth2 abcdefghij".to_string(),
-            "Hawk abcdefghij".to_string(),
             "Authorization: OAuth <abcdefghij>".to_string(),
-            "Signature \"abcdefghij\"".to_string(),
             "Bearer <abcdefghij>".to_string(),
             "Bearer [abcdefghij]".to_string(),
             "Bearer (abcdefghij)".to_string(),
@@ -7660,6 +8423,103 @@ mod output_redaction_tests {
             out.extend_from_slice(&chunk.unwrap());
         }
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn known_canary_key_collision_preserves_both_entries() {
+        // The masked key equals a literal label key already present
+        // (e.g. the label came from the persistent vault, so `taken`
+        // never saw the literal). Renaming must not overwrite it.
+        let gateway = "gwkey-canary-0123456789abcdef";
+        let mut vault = Vault::default();
+        seed_known_secret(&mut vault, gateway, "gateway", &HashSet::new());
+        let mut body = json!({
+            (gateway): {"from_secret_key": true},
+            "[SECRET:gateway:1]": {"from_literal_key": true},
+        });
+        exact_mask_value(&mut body, &mut vault);
+        assert!(!body.to_string().contains(gateway), "{body}");
+        let object = body.as_object().unwrap();
+        assert_eq!(object.len(), 2, "{body}");
+        assert_eq!(
+            object["[SECRET:gateway:1]"]["from_literal_key"],
+            json!(true),
+            "{body}"
+        );
+        assert_eq!(
+            object["[SECRET:gateway:1] (2)"]["from_secret_key"],
+            json!(true),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn secret_key_collision_preserves_both_entries_mask_value() {
+        // Same collision through shape detection: the secret-shaped
+        // key masks to a label that a literal key already carries
+        // (`taken` never saw the literal). Renaming must not
+        // overwrite the literal entry.
+        let secret = "sk-proj-canary0123456789abcdef0123456789";
+        let mut vault = Vault::default();
+        let mut body = json!({
+            (secret): {"from_secret_key": true},
+            "[SECRET:openai:1]": {"from_literal_key": true},
+        });
+        mask_value(&mut body, &cfg(), &mut vault, &HashSet::new());
+        assert!(!body.to_string().contains(secret), "{body}");
+        let object = body.as_object().unwrap();
+        assert_eq!(object.len(), 2, "{body}");
+        assert_eq!(
+            object["[SECRET:openai:1]"]["from_literal_key"],
+            json!(true),
+            "{body}"
+        );
+        let disambiguated: Vec<&String> = object
+            .keys()
+            .filter(|key| key.ends_with(" (2)"))
+            .collect();
+        assert_eq!(disambiguated.len(), 1, "{body}");
+        assert_eq!(
+            object[disambiguated[0]]["from_secret_key"],
+            json!(true),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn known_canary_inside_fake_label_is_masked() {
+        let gateway = "gwkey-canary-0123456789abcdef";
+        let mut vault = Vault::default();
+        seed_known_secret(&mut vault, gateway, "gateway", &HashSet::new());
+        let fake = format!("[SECRET:{gateway}:1]");
+        let mut body = json!({(fake.clone()): fake});
+        exact_mask_value(&mut body, &mut vault);
+        assert!(!body.to_string().contains(gateway), "{body}");
+
+        // A genuine vault label whose text contains the secret as a
+        // substring stays intact.
+        let mut vault = Vault::default();
+        seed_known_secret(&mut vault, "gateway:1", "gateway", &HashSet::new());
+        let mut body = json!({"k": "[SECRET:gateway:1]"});
+        exact_mask_value(&mut body, &mut vault);
+        assert_eq!(body["k"], json!("[SECRET:gateway:1]"), "{body}");
+    }
+
+    #[test]
+    fn known_canary_as_escaped_key_in_json_string_is_masked() {
+        // Tool-call arguments are JSON in a string; a \uXXXX escape in
+        // the inner key hides the canary from exact text matching, but
+        // whoever parses the inner JSON recovers it.
+        let gateway = "gwkey-canary-0123456789abcdef";
+        let mut vault = Vault::default();
+        seed_known_secret(&mut vault, gateway, "gateway", &HashSet::new());
+        let inner = "{\"\\u0067wkey-canary-0123456789abcdef\": {\"nested\": true}}";
+        let mut body = json!({"arguments": inner});
+        exact_mask_value(&mut body, &mut vault);
+        let text = body.to_string();
+        assert!(!text.contains(gateway), "{text}");
+        assert!(!text.contains("u0067wkey"), "{text}");
+        assert!(text.contains("[SECRET:gateway:"), "{text}");
     }
 
     #[tokio::test]

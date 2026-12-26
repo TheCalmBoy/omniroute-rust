@@ -871,6 +871,68 @@ fn quarantine_corrupt(path: &std::path::Path) -> Result<std::path::PathBuf, Stri
     Err("no free quarantine file name".to_string())
 }
 
+/// Unknown/future fields in the on-disk document, labelled by
+/// location (`future`, `proxies[].future`, `upstream.future`,
+/// `probe_meta[].future`). A typed rewrite would silently drop
+/// them, so `persist` refuses while any are present — the file
+/// stays byte-identical until the operator removes them or
+/// upgrades. Unreadable/non-object documents report none: load
+/// already quarantined or write-blocked those.
+fn unknown_proxy_store_fields(path: &std::path::Path) -> Vec<String> {
+    const TOP: &[&str] = &[
+        "proxies", "provider_proxies", "account_proxies", "upstream",
+        "proxies_enabled", "probe_meta",
+    ];
+    const PROXY: &[&str] = &[
+        "id", "name", "kind", "url", "username", "password",
+        "relay_token", "enabled", "last_ok_ms", "last_error",
+        "latency_ms",
+    ];
+    const UPSTREAM: &[&str] = &["enabled", "proxy_id"];
+    const PROBE_META: &[&str] = &[
+        "last_probe_ms", "state", "target_url", "target_host",
+        "exit_host", "exit_ip", "chain_proxy_id", "detail",
+    ];
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(object)) =
+        serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return Vec::new();
+    };
+    let mut unknown: Vec<String> = Vec::new();
+    let mut collect = |label: String, known: &[&str], key: &str| {
+        if !known.contains(&key) && !unknown.contains(&label) {
+            unknown.push(label);
+        }
+    };
+    for key in object.keys() {
+        collect(key.clone(), TOP, key);
+    }
+    if let Some(rows) = object.get("proxies").and_then(|v| v.as_array()) {
+        for row in rows.iter().filter_map(|r| r.as_object()) {
+            for key in row.keys() {
+                collect(format!("proxies[].{key}"), PROXY, key);
+            }
+        }
+    }
+    if let Some(upstream) = object.get("upstream").and_then(|v| v.as_object()) {
+        for key in upstream.keys() {
+            collect(format!("upstream.{key}"), UPSTREAM, key);
+        }
+    }
+    if let Some(meta) = object.get("probe_meta").and_then(|v| v.as_object()) {
+        for row in meta.values().filter_map(|v| v.as_object()) {
+            for key in row.keys() {
+                collect(format!("probe_meta[].{key}"), PROBE_META, key);
+            }
+        }
+    }
+    unknown.truncate(16);
+    unknown
+}
+
 impl ProxyStore {
     pub fn new(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join(PROXY_STORE_FILE);
@@ -881,7 +943,7 @@ impl ProxyStore {
         // assignments, and the upstream chain. Corrupt documents are
         // quarantined byte-for-byte; if quarantine is impossible, writes
         // are blocked until an operator repairs the file.
-        let (file, load_error, write_blocked) = match std::fs::read_to_string(&path) {
+        let (file, load_error, write_blocked) = match crate::read_regular_file_to_string(&path) {
             Ok(text) => match parse_store_file_salvage(&text) {
                 Ok((file, 0)) => (file, None, false),
                 Ok((file, dropped)) if crate::read_only_mode() => (
@@ -1025,6 +1087,16 @@ impl ProxyStore {
     /// only acceptable update path: a half-written store would lose them.
     fn persist(&self, file: &StoreFile) -> Result<(), String> {
         self.ensure_writable()?;
+        // Unknown/future fields on disk (top-level, proxies[],
+        // upstream, probe_meta.*) would be dropped by this typed
+        // rewrite; refuse instead, like the sibling stores (GAP6 G2).
+        let unknown = unknown_proxy_store_fields(&self.path);
+        if !unknown.is_empty() {
+            return Err(crate::unknown_fields_persist_error(
+                PROXY_STORE_FILE,
+                &unknown,
+            ));
+        }
         let payload = serde_json::to_string_pretty(file)
             .map_err(|e| format!("could not serialise proxy store: {e}"))?;
         crate::server::providers_admin::write_private_json(&self.path, &payload)
@@ -1040,7 +1112,7 @@ impl ProxyStore {
     /// credentials to dial.
     pub fn reload(&self) {
         let _guard = self.lock_writes();
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => match serde_json::from_str::<StoreFile>(&text) {
                 Ok(value) => {
                     *self.inner.write().unwrap_or_else(|e| e.into_inner()) = value;
@@ -4657,6 +4729,29 @@ mod store_tests {
         store
             .upsert(record("proxy-a", ProxyKind::Http, "http://127.0.0.1:3128"))
             .unwrap();
+    }
+
+    #[test]
+    fn persist_preserves_unknown_fields_instead_of_dropping_them() {
+        // Unknown/future fields at every level: a mutation must
+        // refuse and leave the file byte-identical, like the
+        // sibling stores, not silently drop them in a typed rewrite.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROXY_STORE_FILE);
+        let stored = r#"{"proxies":[{"id":"good","name":"g","kind":"http","url":"http://127.0.0.1:8080","enabled":true,"future_proxy_field":1}],"provider_proxies":{},"upstream":{"enabled":false,"future_upstream_field":2},"proxies_enabled":true,"probe_meta":{"good":{"last_probe_ms":1,"state":"ok","future_meta_field":3}},"future_top_field":4}"#;
+        std::fs::write(&path, stored).unwrap();
+        let store = ProxyStore::new(dir.path());
+        assert_eq!(store.all_unmasked().len(), 1);
+        let err = store.set_proxies_enabled(false).unwrap_err();
+        for label in [
+            "future_top_field",
+            "proxies[].future_proxy_field",
+            "upstream.future_upstream_field",
+            "probe_meta[].future_meta_field",
+        ] {
+            assert!(err.contains(label), "{label} missing from {err}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
     }
 
     #[test]

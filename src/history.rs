@@ -352,7 +352,7 @@ pub struct HistoryStats {
     pub pruned: u64,
     pub retention_days: u64,
     /// Effective audit retention: `max(AUDIT_RETENTION_DAYS,
-    /// retention_days)` — the 90-day floor is stated, not hidden.
+    /// retention_days)` — the floor is stated, not hidden.
     pub audit_retention_days: u64,
     /// Retention keeps this many UTC calendar days including today
     /// (start-of-day cutoff), so the oldest kept row is between
@@ -557,10 +557,18 @@ impl HistoryWriter {
     /// [`HistoryWriter::record_audit`]) and reads fall back to any JSONL
     /// day files present, matching the pre-SQLite behaviour tests rely on.
     pub fn disabled(dir: &Path) -> Self {
+        Self::disabled_with_retention(dir, DEFAULT_RETENTION_DAYS)
+    }
+
+    /// Disabled writer that still reports the operator's retention
+    /// window: audit JSONL reads (the fallback this mode serves) must
+    /// honour a longer operator window, and stats must not claim the
+    /// default when the operator configured something else.
+    fn disabled_with_retention(dir: &Path, retention_days: u64) -> Self {
         Self {
             tx: None,
             counters: Arc::new(Counters::default()),
-            retention_days: Arc::new(AtomicU64::new(DEFAULT_RETENTION_DAYS)),
+            retention_days: Arc::new(AtomicU64::new(clamp_retention_days(retention_days))),
             dir: dir.to_path_buf(),
             boot_ms: now_ms(),
             seq: Arc::new(AtomicU64::new(0)),
@@ -607,7 +615,7 @@ impl HistoryWriter {
                 };
             }
         }
-        Self::disabled(&dir)
+        Self::disabled_with_retention(&dir, retention_days)
     }
 
     pub fn start(dir: PathBuf, retention_days: u64) -> Self {
@@ -621,7 +629,7 @@ impl HistoryWriter {
                 error = %e,
                 "request history disabled: cannot create data directory"
             );
-            return Self::disabled(&dir);
+            return Self::disabled_with_retention(&dir, retention_days);
         }
 
         apply_pending_restore(&dir);
@@ -706,9 +714,13 @@ impl HistoryWriter {
                 error = %e,
                 "request history disabled: cannot create directory"
             );
-            return Self::disabled(&dir);
+            return Self::disabled_with_retention(&dir, retention.load(Ordering::Relaxed));
         }
-        match prune(&history_dir, retention.load(Ordering::Relaxed)) {
+        match prune(
+            &history_dir,
+            retention.load(Ordering::Relaxed),
+            !crate::read_only_mode(),
+        ) {
             Ok(n) => {
                 counters.pruned.fetch_add(n, Ordering::Relaxed);
             }
@@ -724,7 +736,7 @@ impl HistoryWriter {
         };
         if let Err(e) = thread {
             tracing::warn!(error = %e, "request history disabled: cannot spawn writer thread");
-            return Self::disabled(&dir);
+            return Self::disabled_with_retention(&dir, retention.load(Ordering::Relaxed));
         }
         tracing::info!(
             dir = %dir.join("history").display(),
@@ -822,7 +834,17 @@ impl HistoryWriter {
             }
             tracing::warn!("audit read from SQLite failed; trying JSONL");
         }
-        load_audit_jsonl(&self.dir.join("audit"), limit)
+        let audit_retention = AUDIT_RETENTION_DAYS.max(clamp_retention_days(
+            self.retention_days.load(Ordering::Relaxed),
+        ));
+        let (entries, pruned) = load_audit_jsonl(
+            &self.dir.join("audit"),
+            limit,
+            audit_retention,
+            !crate::read_only_mode(),
+        );
+        self.counters.pruned.fetch_add(pruned, Ordering::Relaxed);
+        entries
     }
 
     /// Filtered audit page from SQL: `(page newest-first, total)`.
@@ -1323,7 +1345,9 @@ impl HistoryWriter {
         if self.retention_days.swap(days, Ordering::Relaxed) == days {
             return 0;
         }
-        let pruned = if let Some(store) = &self.store {
+        let pruned = if crate::read_only_mode() {
+            0
+        } else if let Some(store) = &self.store {
             match store.conn.lock() {
                 Ok(conn) => prune_db(&conn, days).unwrap_or_else(|e| {
                     tracing::warn!(error = %e, "history retention pass failed");
@@ -1332,10 +1356,25 @@ impl HistoryWriter {
                 Err(_) => 0,
             }
         } else {
-            prune(&self.dir(), days).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "history retention pass failed");
+            // JSONL/disabled mode has no prune_db to cover audit:
+            // prune both day-file dirs, audit at its floored window,
+            // so a live shrink reclaims audit files too instead of
+            // waiting for the next boot-time audit load.
+            let mut total =
+                prune(&self.dir(), days, !crate::read_only_mode()).unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "history retention pass failed");
+                    0
+                });
+            total += prune(
+                &self.dir.join("audit"),
+                AUDIT_RETENTION_DAYS.max(days),
+                !crate::read_only_mode(),
+            )
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "audit retention pass failed");
                 0
-            })
+            });
+            total
         };
         self.counters.pruned.fetch_add(pruned, Ordering::Relaxed);
         pruned
@@ -1801,6 +1840,11 @@ fn quarantine_history_db(dir: &Path, reason: &str) -> bool {
 fn quarantine_non_sqlite_history_db(dir: &Path) -> bool {
     use std::io::Read as _;
     let path = dir.join(DB_FILE);
+    // A FIFO/device at the database path would block File::open
+    // forever; only a regular file can be judged non-SQLite here.
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let Ok(mut file) = std::fs::File::open(&path) else {
         return false;
     };
@@ -1970,7 +2014,7 @@ fn migrate_jsonl_dir(conn: &Connection, dir: &Path, kind: &str) -> DbResult<()> 
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        let bytes = std::fs::read(file)?;
+        let bytes = crate::read_regular_file(file)?;
         let hash = content_hash(&bytes);
         let ledger_key = format!("imported:{kind}:{name}");
         let prior: Option<String> = conn
@@ -2515,9 +2559,74 @@ fn log_filter_clauses(f: &LogFilter, until_inclusive_ms: Option<u128>) -> LogCla
         }
         Some(format!("({})", parts.join(" OR ")))
     };
+    // Endpoint/model facet values are templated labels
+    // (`/v1/files/{id}/content`, `provider/files/{id}`); legacy rows
+    // store the raw id, so a templated value matches by literal
+    // prefix/suffix plus exact slash count (id = one segment).
+    // New rows store the templated label itself, which the same
+    // pattern also matches. Prefix/suffix compare via substr, not
+    // LIKE (ASCII case-insensitive, so `/V1/VIDEOS/x` would match a
+    // bucket the ring predicate never puts it in), and the literal
+    // `videos/generations` route is not an id: route_label keeps it
+    // its own bucket, so it must not match `videos/{id}` here.
+    let label_list = |params: &mut Vec<rusqlite::types::Value>,
+                      column: &str,
+                      bucket: &str,
+                      values: &[String]|
+     -> Option<String> {
+        if values.is_empty() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let exact: Vec<&String> = values
+            .iter()
+            .filter(|v| v.as_str() != bucket && !v.contains("{id}"))
+            .collect();
+        if !exact.is_empty() {
+            let marks: Vec<String> = exact
+                .iter()
+                .map(|v| {
+                    params.push((*v).clone().into());
+                    format!("?{}", params.len())
+                })
+                .collect();
+            parts.push(format!("{column} IN ({})", marks.join(",")));
+        }
+        for v in values.iter().filter(|v| v.contains("{id}")) {
+            let (prefix, suffix) = v.split_once("{id}").unwrap_or((v.as_str(), ""));
+            params.push(prefix.to_string().into());
+            let p = params.len();
+            let prefix_len = prefix.chars().count();
+            let mut clause = format!(
+                "(substr({column}, 1, {prefix_len}) = ?{p} \
+                 AND length({column}) - length(replace({column}, '/', '')) = {} \
+                 AND length({column}) > {}",
+                v.matches('/').count(),
+                prefix_len + suffix.chars().count(),
+            );
+            if !suffix.is_empty() {
+                params.push(suffix.to_string().into());
+                clause.push_str(&format!(
+                    " AND substr({column}, {}) = ?{}",
+                    -(suffix.chars().count() as i64),
+                    params.len()
+                ));
+            }
+            if prefix.ends_with("videos/") {
+                params.push(format!("{prefix}generations{suffix}").into());
+                clause.push_str(&format!(" AND {column} <> ?{}", params.len()));
+            }
+            clause.push(')');
+            parts.push(clause);
+        }
+        if values.iter().any(|v| v == bucket) {
+            parts.push(format!("({column} IS NULL OR {column} = '')"));
+        }
+        Some(format!("({})", parts.join(" OR ")))
+    };
     let provider = in_list(&mut params, "provider", "(unrouted)", &f.providers);
     let combo = in_list(&mut params, "combo", "(none)", &f.combos);
-    let endpoint = in_list(&mut params, "endpoint", "(unknown)", &f.endpoints);
+    let endpoint = label_list(&mut params, "endpoint", "(unknown)", &f.endpoints);
     // status_class owns status/class/errors as one dimension.
     let mut status_parts: Vec<String> = Vec::new();
     if !f.statuses.is_empty() {
@@ -2554,7 +2663,7 @@ fn log_filter_clauses(f: &LogFilter, until_inclusive_ms: Option<u128>) -> LogCla
         params.push((stream as i64).into());
         format!("stream = ?{}", params.len())
     });
-    let model = in_list(
+    let model = label_list(
         &mut params,
         "coalesce(nullif(routed_model,''), model)",
         "(none)",
@@ -2672,13 +2781,37 @@ fn log_facet_labels(
     [
         bucket(provider, "(unrouted)"),
         bucket(combo, "(none)"),
-        if endpoint.is_empty() { "(unknown)".into() } else { endpoint },
+        // Legacy rows carry raw resource ids in endpoint/model
+        // labels; facet buckets use the templated label so one
+        // bucket covers every id (mirrors dashboard facet labels).
+        if endpoint.is_empty() {
+            "(unknown)".into()
+        } else {
+            crate::state::route_label(&endpoint)
+        },
         format!("{}xx", status / 100),
         if stream != 0 { "true".into() } else { "false".into() },
-        bucket(routed_model.filter(|v| !v.is_empty()).or(Some(model)), "(none)"),
+        bucket(
+            routed_model
+                .filter(|v| !v.is_empty())
+                .or(Some(model))
+                .map(|v| crate::state::model_label(&v)),
+            "(none)",
+        ),
         bucket(account, "(none)"),
         bucket(requester, "(no key)"),
     ]
+}
+
+/// Templated form of a stored facet value: the trigger-maintained
+/// aggregate still holds one raw-id value per legacy resource row,
+/// so collapse endpoint/model values when reading it back.
+fn normalize_facet_value(dim: &str, value: String) -> String {
+    match dim {
+        "endpoint" => crate::state::route_label(&value),
+        "model" => crate::state::model_label(&value),
+        _ => value,
+    }
 }
 
 type LogFacetMaps = [std::collections::HashMap<String, i64>; 8];
@@ -2713,7 +2846,7 @@ fn log_facet_scan(
         for row in rows {
             let (dim, value, n) = row?;
             if let Some(i) = LOG_FACET_DIMS.iter().position(|d| *d == dim) {
-                *maps[i].entry(value).or_default() += n;
+                *maps[i].entry(normalize_facet_value(&dim, value)).or_default() += n;
             }
         }
         let mut total: i64 = maps[0].values().sum();
@@ -2767,6 +2900,7 @@ fn log_facet_scan(
         })?;
         for row in rows {
             let (value, n) = row?;
+            let value = normalize_facet_value(LOG_FACET_DIMS[active], value);
             *maps[active].entry(value).or_default() += n;
         }
         if let Some(bound) = until_inclusive_ms {
@@ -3378,45 +3512,64 @@ fn run_sqlite_writer(
             *conn = open_connection(&path).ok();
         }
         let result = conn.as_ref().map(|c| {
-            let tx = c.unchecked_transaction()?;
-            let mut inserted = 0u64;
-            {
-                let mut stmt = tx.prepare(INSERT_HISTORY)?;
-                for record in batch.iter() {
-                    inserted += stmt.execute(rusqlite::params![
-                        record.v as i64,
-                        i64_of(record.seq as u128),
-                        i64_of(record.boot),
-                        i64_of(record.ts_ms),
-                        record.model,
-                        record.combo,
-                        record.combo_known as i64,
-                        record.routed_model,
-                        record.provider,
-                        record.account,
-                        record.requester,
-                        record.endpoint,
-                        record.reasoning_effort,
-                        record.client_ip,
-                        record.status as i64,
-                        i64_of(record.latency_ms as u128),
-                        record.tokens_saved,
-                        record.compressed as i64,
-                        i64_of(record.prompt_tokens as u128),
-                        i64_of(record.completion_tokens as u128),
-                        i64_of(record.cache_read_tokens as u128),
-                        i64_of(record.cache_write_tokens as u128),
-                        i64_of(record.reasoning_tokens as u128),
-                        record.neurons,
-                        record.stream as i64,
-                        record.selection_reason,
-                        record.source_key,
-                        record.request_id,
-                        record.is_fallback.map(|v| v as i64),
-                    ])? as u64;
+            // IMMEDIATE for the same reason as the import path: a
+            // deferred transaction whose snapshot another connection
+            // (audit inserts ride the store connection) commits past
+            // cannot upgrade to a write — SQLITE_BUSY_SNAPSHOT drops
+            // the whole batch and busy_timeout never retries it.
+            // Taking the reserved lock up front lets busy_timeout
+            // arbitrate instead.
+            c.execute_batch("BEGIN IMMEDIATE")?;
+            let inserted = (|| -> rusqlite::Result<u64> {
+                let mut inserted = 0u64;
+                {
+                    let mut stmt = c.prepare(INSERT_HISTORY)?;
+                    for record in batch.iter() {
+                        inserted += stmt.execute(rusqlite::params![
+                            record.v as i64,
+                            i64_of(record.seq as u128),
+                            i64_of(record.boot),
+                            i64_of(record.ts_ms),
+                            record.model,
+                            record.combo,
+                            record.combo_known as i64,
+                            record.routed_model,
+                            record.provider,
+                            record.account,
+                            record.requester,
+                            record.endpoint,
+                            record.reasoning_effort,
+                            record.client_ip,
+                            record.status as i64,
+                            i64_of(record.latency_ms as u128),
+                            record.tokens_saved,
+                            record.compressed as i64,
+                            i64_of(record.prompt_tokens as u128),
+                            i64_of(record.completion_tokens as u128),
+                            i64_of(record.cache_read_tokens as u128),
+                            i64_of(record.cache_write_tokens as u128),
+                            i64_of(record.reasoning_tokens as u128),
+                            record.neurons,
+                            record.stream as i64,
+                            record.selection_reason,
+                            record.source_key,
+                            record.request_id,
+                            record.is_fallback.map(|v| v as i64),
+                        ])? as u64;
+                    }
                 }
-            }
-            tx.commit()?;
+                Ok(inserted)
+            })();
+            let inserted = match inserted {
+                Ok(n) => {
+                    c.execute_batch("COMMIT")?;
+                    n
+                }
+                Err(e) => {
+                    let _ = c.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            };
             // Size cap checked per commit batch (<=64 rows), not
             // only at the daily retention pass: a runaway day must
             // not write gigabytes before the cap notices. The check
@@ -3686,7 +3839,7 @@ pub fn import_history_rows_progress(
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(usize, usize, usize), String> {
     let path = data_dir.join(DB_FILE);
-    let conn = open_connection(&path)
+    let mut conn = open_connection(&path)
         .map_err(|e| format!("history.db could not be opened for import: {e}"))?;
     ensure_schema(&conn).map_err(|e| format!("history.db schema failed: {e}"))?;
     let _ = crate::set_file_mode_600(&path);
@@ -3697,8 +3850,15 @@ pub fn import_history_rows_progress(
         "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; \
          PRAGMA mmap_size = 268435456;",
     );
+    // IMMEDIATE, not deferred: this transaction reads (existing /
+    // max id) before it writes, and a deferred read snapshot cannot
+    // upgrade to a write if the live writer committed in between —
+    // SQLite returns SQLITE_BUSY_SNAPSHOT at once and busy_timeout
+    // never retries it ("database is locked" on the insert).
+    // Taking the reserved lock up front makes busy_timeout arbitrate
+    // instead, which is what importing into a live gateway needs.
     let tx = conn
-        .unchecked_transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("history import transaction failed: {e}"))?;
     // Only defer when the batch (or a replace's delete) is big
     // enough to pay for the rebuild; small imports keep the
@@ -3988,10 +4148,26 @@ pub fn stage_pending_deletion(data_dir: &Path) -> std::io::Result<()> {
 
 fn apply_pending_restore(dir: &Path) {
     let pending = dir.join(PENDING_RESTORE_FILE);
-    if !pending.exists() {
+    let Ok(meta) = std::fs::metadata(&pending) else {
+        return;
+    };
+    if !meta.is_file() {
+        // A FIFO reports len 0, which the tombstone branch below
+        // would read as staged deletion of the live database, and
+        // reading it would block forever. Reject it like an
+        // invalid snapshot: moved aside, live database kept.
+        let rejected = dir.join(format!(
+            "history.db.restore-rejected-{}",
+            now_ms()
+        ));
+        tracing::warn!(
+            rejected = %rejected.display(),
+            "staged history.db restore is not a regular file; keeping live database"
+        );
+        let _ = std::fs::rename(&pending, &rejected);
         return;
     }
-    if std::fs::metadata(&pending).is_ok_and(|m| m.len() == 0) {
+    if meta.len() == 0 {
         // Staged deletion (complete full backup whose source had
         // no database): remove the live database and its sidecars
         // pre-open, then the tombstone itself.
@@ -4002,7 +4178,7 @@ fn apply_pending_restore(dir: &Path) {
         tracing::info!("staged history.db deletion applied");
         return;
     }
-    let valid = std::fs::read(&pending)
+    let valid = crate::read_regular_file(&pending)
         .map_err(|e| e.to_string())
         .and_then(|bytes| validate_history_db_bytes(&bytes).map(|_| ()));
     if let Err(e) = valid {
@@ -4018,18 +4194,57 @@ fn apply_pending_restore(dir: &Path) {
         let _ = std::fs::rename(&pending, &rejected);
         return;
     }
+    // The live -wal/-shm must not pair with the restored database, but
+    // deleting them before the swap is not atomic either: if the rename
+    // then fails, the "kept" live database has lost its uncheckpointed
+    // WAL, and a failed delete would pair the old WAL with the new
+    // database. Move the sidecars aside first, put them back if the
+    // swap fails, and delete them only once it has succeeded.
+    let mut asides: Vec<(PathBuf, PathBuf)> = Vec::new();
     for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(dir.join(format!("{DB_FILE}{suffix}")));
+        let sidecar = dir.join(format!("{DB_FILE}{suffix}"));
+        if !sidecar.exists() && sidecar.symlink_metadata().is_err() {
+            continue;
+        }
+        let aside = dir.join(format!(
+            "{DB_FILE}{suffix}.restore-aside-{}-{}-{}",
+            std::process::id(),
+            now_ms(),
+            crate::server::security::random_id(8)
+        ));
+        if let Err(e) = std::fs::rename(&sidecar, &aside) {
+            for (original, moved) in asides.iter().rev() {
+                let _ = std::fs::rename(moved, original);
+            }
+            tracing::warn!(
+                error = %e,
+                "staged history.db restore could not set aside live sidecars; keeping live database"
+            );
+            return;
+        }
+        asides.push((sidecar, aside));
     }
     match std::fs::rename(&pending, dir.join(DB_FILE)) {
         Ok(()) => {
+            for (_, aside) in &asides {
+                let _ = std::fs::remove_file(aside);
+            }
             let _ = crate::set_file_mode_600(&dir.join(DB_FILE));
+            #[cfg(unix)]
+            if let Ok(dir_file) = std::fs::File::open(dir) {
+                let _ = dir_file.sync_all();
+            }
             tracing::info!("staged history.db restore applied");
         }
-        Err(e) => tracing::warn!(
-            error = %e,
-            "staged history.db restore could not be applied; keeping live database"
-        ),
+        Err(e) => {
+            for (original, moved) in asides.iter().rev() {
+                let _ = std::fs::rename(moved, original);
+            }
+            tracing::warn!(
+                error = %e,
+                "staged history.db restore could not be applied; keeping live database"
+            );
+        }
     }
 }
 
@@ -4047,6 +4262,13 @@ fn run_jsonl_writer(
 ) {
     let mut current: Option<(String, std::fs::File)> = None;
     let mut pending_lines: u64 = 0;
+    // Armed when a day-open prune anchors to the newest old file
+    // (boot/idle gap): that prune runs before today's file exists,
+    // so deferred files would otherwise wait for the next rollover.
+    // Re-prune after the first successful write instead, mirroring
+    // the SQLite writer's pruned_after_first_write. Stays armed
+    // across failed writes; only a landed record un-anchors.
+    let mut reprune_after_write = false;
 
     let flush = |current: &mut Option<(String, std::fs::File)>,
                  pending: &mut u64| {
@@ -4067,8 +4289,18 @@ fn run_jsonl_writer(
                 if needs_open {
                     flush(&mut current, &mut pending_lines);
                     current = None;
-                    if let Ok(n) = prune(&dir, retention_days.load(Ordering::Relaxed)) {
-                        counters.pruned.fetch_add(n, Ordering::Relaxed);
+                    match prune_report(
+                        &dir,
+                        retention_days.load(Ordering::Relaxed),
+                        !crate::read_only_mode(),
+                    ) {
+                        Ok((n, anchored)) => {
+                            counters.pruned.fetch_add(n, Ordering::Relaxed);
+                            reprune_after_write = anchored;
+                        }
+                        // Anchor state unknown; one retry after the
+                        // write lands is cheap and may succeed.
+                        Err(_) => reprune_after_write = true,
                     }
                     match open_day_file(&dir, &day) {
                         Ok(f) => current = Some((day, f)),
@@ -4098,6 +4330,19 @@ fn run_jsonl_writer(
                     }
                     counters.written.fetch_add(1, Ordering::Relaxed);
                     pending_lines += 1;
+                    if reprune_after_write {
+                        reprune_after_write = false;
+                        // Today's file now holds a real record, so
+                        // newest is current and the deferred files
+                        // from the anchored prune go now.
+                        if let Ok(n) = prune(
+                            &dir,
+                            retention_days.load(Ordering::Relaxed),
+                            !crate::read_only_mode(),
+                        ) {
+                            counters.pruned.fetch_add(n, Ordering::Relaxed);
+                        }
+                    }
                 }
                 if pending_lines >= FLUSH_EVERY_LINES as u64 {
                     flush(&mut current, &mut pending_lines);
@@ -4162,10 +4407,17 @@ fn append_audit_jsonl(dir: &Path, entry: &AuditEntry) {
     }
 }
 
-/// Newest `limit` audit entries from legacy day files, newest first.
+/// Newest `limit` audit entries from legacy day files, newest first,
+/// plus how many day files the retention prune removed (the caller
+/// counts them; discarding the number hid audit pruning from stats).
 /// Prunes files past the audit window first, as the old boot load did.
-fn load_audit_jsonl(dir: &Path, limit: usize) -> Vec<AuditEntry> {
-    let _ = prune(dir, AUDIT_RETENTION_DAYS);
+fn load_audit_jsonl(
+    dir: &Path,
+    limit: usize,
+    retention_days: u64,
+    allow_delete: bool,
+) -> (Vec<AuditEntry>, u64) {
+    let pruned = prune(dir, retention_days, allow_delete).unwrap_or(0);
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -4179,7 +4431,7 @@ fn load_audit_jsonl(dir: &Path, limit: usize) -> Vec<AuditEntry> {
     let mut out: std::collections::VecDeque<AuditEntry> =
         std::collections::VecDeque::new();
     for file in files {
-        if let Ok(text) = std::fs::read_to_string(&file) {
+        if let Ok(text) = crate::read_regular_file_to_string(&file) {
             for line in text.lines() {
                 if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
                     out.push_back(entry);
@@ -4190,24 +4442,62 @@ fn load_audit_jsonl(dir: &Path, limit: usize) -> Vec<AuditEntry> {
             }
         }
     }
-    out.into_iter().rev().collect()
+    (out.into_iter().rev().collect(), pruned)
 }
 
 /// Delete `*.jsonl` files whose day key is older than `retention_days`.
 /// Works on the filename's date rather than mtime so a restored or copied
-/// file expires on its real age.
-pub fn prune(dir: &Path, retention_days: u64) -> std::io::Result<u64> {
+/// file expires on its real age. `allow_delete == false` (read-only
+/// mode) deletes nothing and does not touch the directory.
+pub fn prune(dir: &Path, retention_days: u64, allow_delete: bool) -> std::io::Result<u64> {
+    prune_report(dir, retention_days, allow_delete).map(|(removed, _)| removed)
+}
+
+/// [`prune`] plus whether the clock-jump anchor fired, so the JSONL
+/// writer can arm its re-prune-after-first-write (the day-open prune
+/// runs before today's file exists).
+fn prune_report(
+    dir: &Path,
+    retention_days: u64,
+    allow_delete: bool,
+) -> std::io::Result<(u64, bool)> {
+    if !allow_delete {
+        return Ok((0, false));
+    }
     let today = day_key(now_ms());
     let Some(today_days) = parse_day_key(&today) else {
-        return Ok(0);
+        return Ok((0, false));
     };
-    let mut removed = 0u64;
+    prune_at(dir, retention_days, today_days, allow_delete)
+}
+
+/// [`prune`] against a fixed `today_days` (days since epoch), so the
+/// clock-jump anchor is testable without mocking the wall clock.
+/// Returns `(removed, anchored)`.
+fn prune_at(
+    dir: &Path,
+    retention_days: u64,
+    today_days: i64,
+    allow_delete: bool,
+) -> std::io::Result<(u64, bool)> {
+    if !allow_delete {
+        return Ok((0, false));
+    }
+    let retention = clamp_retention_days(retention_days) as i64;
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, false)),
         Err(e) => return Err(e),
     };
+    let mut files: Vec<(PathBuf, i64, bool)> = Vec::new();
     for entry in entries.flatten() {
+        // Only regular files are day files: a directory or symlink
+        // wearing a day-file name must neither vote for `newest`
+        // (defeating the anchor below) nor be deleted. DirEntry
+        // file_type does not follow symlinks.
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some(stem) = name.strip_suffix(".jsonl") else {
@@ -4216,14 +4506,68 @@ pub fn prune(dir: &Path, retention_days: u64) -> std::io::Result<u64> {
         let Some(file_days) = parse_day_key(stem) else {
             continue;
         };
-        // Keep the retention window inclusive of today.
-        if today_days.saturating_sub(file_days) >= retention_days as i64 {
-            if std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-            }
+        // A real day file holds at least one record line. Metadata
+        // is read only after the file_type check above, so a
+        // symlink is still never followed; a metadata error counts
+        // as empty (non-voting), the safe direction.
+        let non_empty = entry.metadata().is_ok_and(|m| m.len() > 0);
+        files.push((entry.path(), file_days, non_empty));
+    }
+    // Future-dated files are never deleted, but they must not vote
+    // for `newest` either: one stray future file beside real files
+    // older than the window would suppress the anchor and wipe
+    // every real file in one pass. All-future deletes nothing.
+    // Empty files must not vote either: a today file created by a
+    // failed write, or a stray empty file named today, is not
+    // evidence the clock is right, and letting it vote would wipe
+    // every deferred real file with no record ever landed. Empty
+    // expired files stay deletion candidates below once a
+    // non-empty newest exists.
+    let Some(newest) = files
+        .iter()
+        .filter(|(_, days, non_empty)| *non_empty && *days <= today_days)
+        .map(|(_, days, _)| *days)
+        .max()
+    else {
+        // No non-empty file at or before today. If empty day files
+        // exist there, report anchored so the writer re-prunes
+        // after its first landed write (which makes today vote and
+        // reclaims the empties); delete nothing now. No day files,
+        // or only future ones, defers nothing.
+        let anchored = files.iter().any(|(_, days, _)| *days <= today_days);
+        return Ok((0, anchored));
+    };
+    // Clock-jump guard, mirroring `prune_db`: when wall time is so far
+    // ahead of the newest day file that every file would be deleted,
+    // anchor the window to the newest file instead, so a forward
+    // clock jump (or a long idle gap) cannot wipe the whole history
+    // in one pass. Retention then runs from last activity; the
+    // history writer re-prunes after its next successful write, and
+    // other callers' deferred files go on their next prune once a
+    // fresh day file exists. Logged, not silent, as in prune_db.
+    let anchored = today_days.saturating_sub(newest) >= retention;
+    let effective_today = if anchored {
+        tracing::info!(
+            dir = %dir.display(),
+            retention_days = retention,
+            newest_day = newest,
+            today_days,
+            "retention prune anchored to newest day file (all files older than window); full prune after next write or prune trigger"
+        );
+        newest
+    } else {
+        today_days
+    };
+    let mut removed = 0u64;
+    for (path, file_days, _) in files {
+        // Keep the retention window inclusive of the effective today.
+        if effective_today.saturating_sub(file_days) >= retention
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
         }
     }
-    Ok(removed)
+    Ok((removed, anchored))
 }
 
 /// Read every record from legacy day files inside `days` of today, oldest
@@ -4251,7 +4595,7 @@ pub fn read_recent(dir: &Path, days: u64) -> Vec<HistoryRecord> {
         if today_days.saturating_sub(file_days) >= days as i64 {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+        let Ok(text) = crate::read_regular_file_to_string(&entry.path()) else {
             continue;
         };
         for line in text.lines() {
@@ -4426,6 +4770,54 @@ mod tests {
         assert!(writer
             .analytics_snapshot(36_500, None, Some(now - 120_000), 2)
             .is_none());
+    }
+
+    #[test]
+    fn import_into_a_live_database_survives_concurrent_commits() {
+        // Regression: the import transaction read before writing
+        // under a deferred BEGIN, so a commit from another
+        // connection in between made the insert fail at once with
+        // SQLITE_BUSY_SNAPSHOT ("database is locked"), which
+        // busy_timeout does not retry. Hammer the database with
+        // short write transactions while importing repeatedly;
+        // every import must land.
+        let dir = tempfile::tempdir().unwrap();
+        let _writer = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hammer = {
+            let path = dir.path().join(DB_FILE);
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let conn = open_connection(&path).unwrap();
+                let mut seq = 0i64;
+                while !stop.load(Ordering::Relaxed) {
+                    seq += 1;
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO history (v, seq, boot, ts_ms, model) \
+                         VALUES (1, ?1, 99, ?2, 'hammer')",
+                        rusqlite::params![seq, now_ms() as i64],
+                    );
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            })
+        };
+        let now = now_ms();
+        for round in 0..30u64 {
+            let records: Vec<HistoryRecord> = (0..4u64)
+                .map(|seq| {
+                    HistoryRecord::from_entry(
+                        &entry(now - 60_000, 200, 10, 5),
+                        round * 4 + seq,
+                        7,
+                    )
+                })
+                .collect();
+            let (inserted, _, _) = import_history_rows(dir.path(), &records, false)
+                .unwrap_or_else(|e| panic!("import round {round} failed: {e}"));
+            assert_eq!(inserted, 4, "round {round}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        hammer.join().unwrap();
     }
 
     #[test]
@@ -5052,6 +5444,71 @@ mod tests {
     }
 
     #[test]
+    fn logs_templated_facet_filter_excludes_videos_generations() {
+        // Legacy raw-id rows: the templated facet value selects the
+        // per-id rows only -- not the literal videos/generations
+        // route (its own bucket) and not case-variant labels the
+        // ring predicate would never bucket under the template.
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let now = now_ms();
+        for (i, (endpoint, routed)) in [
+            ("/v1/videos/vid-1", "prov/videos/vid-1"),
+            ("/v1/videos/generations", "prov/videos/generations"),
+            ("/V1/VIDEOS/VID-2", "prov/videos/VID-2"),
+            ("/v1/files/file-1/content", "prov/files/file-1/content"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = entry(now + i as u128, 200, 1, 1);
+            e.endpoint = endpoint.into();
+            e.routed_model = Some(routed.into());
+            w.record(&e);
+        }
+        w.flush();
+        for (label, filter, want) in [
+            (
+                "endpoint template",
+                LogFilter {
+                    endpoints: vec!["/v1/videos/{id}".into()],
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "model template",
+                LogFilter {
+                    models_exact: vec!["prov/videos/{id}".into()],
+                    ..Default::default()
+                },
+                2,
+            ),
+            (
+                "generations exact",
+                LogFilter {
+                    endpoints: vec!["/v1/videos/generations".into()],
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "files content template",
+                LogFilter {
+                    endpoints: vec!["/v1/files/{id}/content".into()],
+                    ..Default::default()
+                },
+                1,
+            ),
+        ] {
+            let page = w
+                .logs_page(&filter, None, 10, None)
+                .expect("sqlite logs page");
+            assert_eq!(page.total, want, "{label}");
+        }
+    }
+
+    #[test]
     fn logs_cursor_pages_without_overlap_and_new_facets_count() {
         let dir = tempfile::tempdir().unwrap();
         let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
@@ -5349,6 +5806,131 @@ mod tests {
         assert!(rejected);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn fifo_pending_restore_is_rejected_not_a_deletion_tombstone() {
+        // A FIFO reports len 0: without the regular-file guard it
+        // would be read as staged deletion and wipe the live db.
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        w.record(&entry(now_ms(), 200, 7, 8));
+        w.flush();
+        drop(w);
+        let pending = dir.path().join(PENDING_RESTORE_FILE);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&pending)
+            .status()
+            .unwrap()
+            .success());
+        let w2 = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w2.backend(), Backend::Sqlite);
+        assert_eq!(w2.recent(2).len(), 1, "live database kept");
+        assert!(!pending.exists());
+        let rejected = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("history.db.restore-rejected-"))
+            });
+        assert!(rejected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_history_db_is_not_opened_for_quarantine_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DB_FILE);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&db)
+            .status()
+            .unwrap()
+            .success());
+        assert!(!quarantine_non_sqlite_history_db(dir.path()));
+        assert!(std::fs::symlink_metadata(&db).is_ok());
+    }
+
+    #[test]
+    fn failed_pending_restore_keeps_live_wal_and_shm() {
+        // A directory where history.db belongs makes the swap rename
+        // fail. The live -wal/-shm must survive that failure (they hold
+        // uncheckpointed transactions), the staged file must stay for
+        // the next boot, and no aside files may be left behind.
+        let source = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(source.path().to_path_buf(), 30);
+        w.record(&entry(now_ms(), 200, 7, 8));
+        w.flush();
+        let snapshot = snapshot_history_db(source.path())
+            .unwrap()
+            .expect("snapshot of live db");
+        drop(w);
+
+        let dir = tempfile::tempdir().unwrap();
+        stage_pending_restore(dir.path(), &snapshot).unwrap();
+        std::fs::create_dir(dir.path().join(DB_FILE)).unwrap();
+        std::fs::write(dir.path().join(format!("{DB_FILE}-wal")), b"live-wal").unwrap();
+        std::fs::write(dir.path().join(format!("{DB_FILE}-shm")), b"live-shm").unwrap();
+
+        apply_pending_restore(dir.path());
+
+        assert_eq!(
+            std::fs::read(dir.path().join(format!("{DB_FILE}-wal"))).unwrap(),
+            b"live-wal",
+            "failed swap must not delete the live WAL"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(format!("{DB_FILE}-shm"))).unwrap(),
+            b"live-shm"
+        );
+        assert!(
+            dir.path().join(PENDING_RESTORE_FILE).exists(),
+            "staged restore stays for the next boot"
+        );
+        let asides = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("restore-aside"))
+            .count();
+        assert_eq!(asides, 0, "no aside files left behind");
+    }
+
+    #[test]
+    fn applied_pending_restore_removes_stale_wal_and_shm() {
+        // On a successful swap the old sidecars are deleted, never
+        // paired with the restored database, and no asides remain.
+        let source = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(source.path().to_path_buf(), 30);
+        w.record(&entry(now_ms(), 200, 7, 8));
+        w.flush();
+        let snapshot = snapshot_history_db(source.path())
+            .unwrap()
+            .expect("snapshot of live db");
+        drop(w);
+
+        let dir = tempfile::tempdir().unwrap();
+        stage_pending_restore(dir.path(), &snapshot).unwrap();
+        std::fs::write(dir.path().join(DB_FILE), b"old-db").unwrap();
+        std::fs::write(dir.path().join(format!("{DB_FILE}-wal")), b"stale-wal").unwrap();
+        std::fs::write(dir.path().join(format!("{DB_FILE}-shm")), b"stale-shm").unwrap();
+
+        apply_pending_restore(dir.path());
+
+        assert_eq!(
+            validate_history_db_bytes(&std::fs::read(dir.path().join(DB_FILE)).unwrap()).unwrap(),
+            (1, 0)
+        );
+        assert!(!dir.path().join(format!("{DB_FILE}-wal")).exists());
+        assert!(!dir.path().join(format!("{DB_FILE}-shm")).exists());
+        assert!(!dir.path().join(PENDING_RESTORE_FILE).exists());
+        let asides = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("restore-aside"))
+            .count();
+        assert_eq!(asides, 0, "no aside files left behind");
+    }
+
     #[test]
     fn prune_removes_only_files_past_retention() {
         let dir = tempfile::tempdir().unwrap();
@@ -5358,8 +5940,326 @@ mod tests {
         std::fs::write(dir.path().join(format!("{}.jsonl", day_key(old))), "{}\n").unwrap();
         std::fs::write(dir.path().join(format!("{}.jsonl", day_key(young))), "{}\n").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "keep me\n").unwrap();
-        assert_eq!(prune(dir.path(), 5).unwrap(), 1);
+        assert_eq!(prune(dir.path(), 5, true).unwrap(), 1);
         assert!(dir.path().join("notes.txt").exists());
+    }
+
+    fn prune_day_file(dir: &Path, days: i64) -> PathBuf {
+        let path = dir.join(format!("{}.jsonl", day_key(days as u128 * 86_400_000)));
+        std::fs::write(&path, "{}\n").unwrap();
+        path
+    }
+
+    fn prune_empty_day_file(dir: &Path, days: i64) -> PathBuf {
+        let path = dir.join(format!("{}.jsonl", day_key(days as u128 * 86_400_000)));
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+
+    #[test]
+    fn prune_anchors_when_every_file_would_die() {
+        // Clock jumped 40 days past the newest file with a 30-day
+        // window: unanchored, every file dies in one pass. Anchored
+        // to the newest file, only the file past the window relative
+        // to it goes.
+        let dir = tempfile::tempdir().unwrap();
+        let newest = parse_day_key("2026-01-31").unwrap();
+        let kept: Vec<PathBuf> = [0, -1, -29]
+            .iter()
+            .map(|off| prune_day_file(dir.path(), newest + off))
+            .collect();
+        let expired = prune_day_file(dir.path(), newest - 30);
+        assert_eq!(prune_at(dir.path(), 30, newest + 40, true).unwrap().0, 1);
+        assert!(kept.iter().all(|f| f.exists()));
+        assert!(!expired.exists());
+    }
+
+    #[test]
+    fn prune_anchor_boundary() {
+        let newest = parse_day_key("2026-01-31").unwrap();
+        // today - newest = 29 < retention: no anchor, the file at
+        // diff 30 from today is deleted, newest kept.
+        let dir = tempfile::tempdir().unwrap();
+        let kept = prune_day_file(dir.path(), newest);
+        let expired = prune_day_file(dir.path(), newest - 1);
+        assert_eq!(prune_at(dir.path(), 30, newest + 29, true).unwrap().0, 1);
+        assert!(kept.exists());
+        assert!(!expired.exists());
+        // today - newest = 30 = retention: anchor fires, newest kept
+        // (unanchored it would die: diff >= retention).
+        let dir = tempfile::tempdir().unwrap();
+        let kept = prune_day_file(dir.path(), newest);
+        let expired = prune_day_file(dir.path(), newest - 30);
+        assert_eq!(prune_at(dir.path(), 30, newest + 30, true).unwrap().0, 1);
+        assert!(kept.exists());
+        assert!(!expired.exists());
+    }
+
+    #[test]
+    fn prune_read_only_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let newest = parse_day_key("2026-01-31").unwrap();
+        let files: Vec<PathBuf> = [0, -60]
+            .iter()
+            .map(|off| prune_day_file(dir.path(), newest + off))
+            .collect();
+        assert_eq!(prune_at(dir.path(), 30, newest + 100, false).unwrap().0, 0);
+        assert!(files.iter().all(|f| f.exists()));
+        // The read-only boot path: load_audit_jsonl with deletion
+        // disallowed returns entries and leaves even long-expired
+        // audit files on disk (recent file present, so the anchor
+        // cannot mask a wrongful delete).
+        let audit_dir = dir.path().join("audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let line = serde_json::to_string(&audit_entry(now_ms(), "boot", true)).unwrap();
+        let recent = audit_dir.join(format!("{}.jsonl", day_key(now_ms())));
+        let old = audit_dir.join("2020-01-01.jsonl");
+        std::fs::write(&recent, format!("{line}\n")).unwrap();
+        std::fs::write(&old, format!("{line}\n")).unwrap();
+        assert_eq!(load_audit_jsonl(&audit_dir, 10, 30, false).0.len(), 2);
+        assert!(recent.exists() && old.exists());
+    }
+
+    #[test]
+    fn audit_jsonl_honours_longer_operator_window() {
+        // Recent file present so the anchor cannot mask the result:
+        // a 40-day-old audit file survives a 90-day operator window
+        // and is deleted under the 30-day floor.
+        let dir = tempfile::tempdir().unwrap();
+        let audit_dir = dir.path().join("audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let line = serde_json::to_string(&audit_entry(now_ms(), "boot", true)).unwrap();
+        let recent = audit_dir.join(format!("{}.jsonl", day_key(now_ms())));
+        let old = audit_dir.join(format!("{}.jsonl", day_key(now_ms() - 40 * 86_400_000)));
+        std::fs::write(&recent, format!("{line}\n")).unwrap();
+        std::fs::write(&old, format!("{line}\n")).unwrap();
+        // Caller wiring: a writer carrying the operator's 90 days
+        // keeps the 40-day audit file through audit_recent.
+        let w = HistoryWriter::disabled_with_retention(dir.path(), 90);
+        assert_eq!(w.audit_recent(10).len(), 2);
+        assert!(old.exists());
+        // The 30-day floor still deletes it.
+        assert_eq!(load_audit_jsonl(&audit_dir, 10, 30, true).0.len(), 1);
+        assert!(!old.exists());
+        assert!(recent.exists());
+    }
+
+    #[test]
+    fn start_read_only_absent_db_keeps_operator_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start_read_only(dir.path().to_path_buf(), 90);
+        assert_eq!(w.stats().retention_days, 90);
+        assert_eq!(w.stats().audit_retention_days, 90);
+    }
+
+    #[test]
+    fn prune_ignores_unparseable_and_missing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            prune_at(&dir.path().join("missing"), 30, 20_000, true)
+                .unwrap()
+                .0,
+            0
+        );
+        for name in ["notes.txt", "garbage.jsonl", "2026-13-40.jsonl"] {
+            std::fs::write(dir.path().join(name), "keep\n").unwrap();
+        }
+        assert_eq!(prune_at(dir.path(), 30, 20_000, true).unwrap().0, 0);
+        for name in ["notes.txt", "garbage.jsonl", "2026-13-40.jsonl"] {
+            assert!(dir.path().join(name).exists());
+        }
+    }
+
+    #[test]
+    fn prune_partial_clock_jump_still_expires_older_files() {
+        // Characterization of the accepted residual, mirroring
+        // prune_db: a jump smaller than the window does not anchor,
+        // so in-window older files still expire early. The invariant
+        // is "never wipe everything in one pass", not full immunity.
+        let dir = tempfile::tempdir().unwrap();
+        let newest = parse_day_key("2026-01-31").unwrap();
+        let kept = prune_day_file(dir.path(), newest);
+        let expired = prune_day_file(dir.path(), newest - 15);
+        assert_eq!(prune_at(dir.path(), 30, newest + 20, true).unwrap().0, 1);
+        assert!(kept.exists());
+        assert!(!expired.exists());
+    }
+
+    #[test]
+    fn prune_clamps_zero_retention() {
+        // A hypothetical 0 must not delete today's file.
+        let dir = tempfile::tempdir().unwrap();
+        let newest = parse_day_key("2026-01-31").unwrap();
+        let kept = prune_day_file(dir.path(), newest);
+        let expired = prune_day_file(dir.path(), newest - 1);
+        assert_eq!(prune_at(dir.path(), 0, newest, true).unwrap().0, 1);
+        assert!(kept.exists());
+        assert!(!expired.exists());
+    }
+
+    #[test]
+    fn prune_future_file_does_not_defeat_anchor() {
+        // A stray future-dated regular file must not vote for
+        // newest: unanchored, every real file below would die.
+        let dir = tempfile::tempdir().unwrap();
+        let newest = parse_day_key("2026-01-31").unwrap();
+        let kept: Vec<PathBuf> = [0, -10]
+            .iter()
+            .map(|off| prune_day_file(dir.path(), newest + off))
+            .collect();
+        let expired = prune_day_file(dir.path(), newest - 30);
+        let future = prune_day_file(dir.path(), newest + 400);
+        let (removed, anchored) = prune_at(dir.path(), 30, newest + 40, true).unwrap();
+        assert_eq!(removed, 1);
+        assert!(anchored);
+        assert!(kept.iter().all(|f| f.exists()));
+        assert!(!expired.exists());
+        assert!(future.exists());
+    }
+
+    #[test]
+    fn prune_ignores_non_regular_entries() {
+        // Directories wearing day-file names neither vote for
+        // newest (future one) nor get deleted (expired one).
+        let dir = tempfile::tempdir().unwrap();
+        let newest = parse_day_key("2026-01-31").unwrap();
+        let kept = prune_day_file(dir.path(), newest);
+        let expired = prune_day_file(dir.path(), newest - 30);
+        let future_dir = dir.path().join("2099-01-01.jsonl");
+        let old_dir = dir.path().join(format!(
+            "{}.jsonl",
+            day_key((newest - 90) as u128 * 86_400_000)
+        ));
+        std::fs::create_dir(&future_dir).unwrap();
+        std::fs::create_dir(&old_dir).unwrap();
+        let (removed, anchored) = prune_at(dir.path(), 30, newest + 40, true).unwrap();
+        assert_eq!(removed, 1);
+        assert!(anchored);
+        assert!(kept.exists());
+        assert!(!expired.exists());
+        assert!(future_dir.is_dir() && old_dir.is_dir());
+    }
+
+    #[test]
+    fn prune_all_future_files_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = parse_day_key("2026-01-31").unwrap();
+        let files: Vec<PathBuf> = [1, 400]
+            .iter()
+            .map(|off| prune_day_file(dir.path(), today + off))
+            .collect();
+        assert_eq!(prune_at(dir.path(), 30, today, true).unwrap(), (0, false));
+        assert!(files.iter().all(|f| f.exists()));
+    }
+
+    #[test]
+    fn prune_empty_today_file_does_not_defeat_anchor() {
+        // An empty file named today (failed write that created the
+        // file before writeln! failed, or a stray touch/restore)
+        // must not vote for newest: voting would suppress the
+        // anchor and wipe every deferred real file with no record
+        // ever landed.
+        let dir = tempfile::tempdir().unwrap();
+        let newest = parse_day_key("2026-01-31").unwrap();
+        let kept: Vec<PathBuf> = [0, -10]
+            .iter()
+            .map(|off| prune_day_file(dir.path(), newest + off))
+            .collect();
+        let expired = prune_day_file(dir.path(), newest - 30);
+        let empty_today = prune_empty_day_file(dir.path(), newest + 40);
+        let (removed, anchored) = prune_at(dir.path(), 30, newest + 40, true).unwrap();
+        assert_eq!(removed, 1);
+        assert!(anchored);
+        assert!(kept.iter().all(|f| f.exists()));
+        assert!(!expired.exists());
+        assert!(empty_today.exists());
+    }
+
+    #[test]
+    fn prune_all_empty_files_deletes_nothing_and_anchors() {
+        // No non-empty file at or before today: delete nothing and
+        // report anchored, so the writer still re-prunes after its
+        // first landed write. Once today holds a record, the empty
+        // expired files are reclaimed as ordinary candidates.
+        let dir = tempfile::tempdir().unwrap();
+        let today = parse_day_key("2026-01-31").unwrap();
+        let files: Vec<PathBuf> = [0, -40, -90]
+            .iter()
+            .map(|off| prune_empty_day_file(dir.path(), today + off))
+            .collect();
+        assert_eq!(prune_at(dir.path(), 30, today, true).unwrap(), (0, true));
+        assert!(files.iter().all(|f| f.exists()));
+        std::fs::write(&files[0], "{}\n").unwrap();
+        assert_eq!(prune_at(dir.path(), 30, today, true).unwrap(), (2, false));
+        assert!(files[0].exists());
+        assert!(!files[1].exists() && !files[2].exists());
+    }
+
+    #[test]
+    fn jsonl_writer_reprunes_after_first_write_when_anchored() {
+        // Idle gap: newest file 40 days old under a 30-day window,
+        // so the boot/day-open prunes anchor and defer the 50-day
+        // file. One landed record must reclaim it immediately, not
+        // at the next day rollover.
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = dir.path().join("history");
+        std::fs::create_dir_all(&history_dir).unwrap();
+        let today = parse_day_key(&day_key(now_ms())).unwrap();
+        let newest = prune_day_file(&history_dir, today - 40);
+        let deferred = prune_day_file(&history_dir, today - 50);
+        let expired = prune_day_file(&history_dir, today - 75);
+        let w = HistoryWriter::start_jsonl(
+            dir.path().to_path_buf(),
+            Arc::new(AtomicU64::new(30)),
+            Arc::new(Counters::default()),
+        );
+        // Boot prune anchored: only the file past the window
+        // relative to the newest went; the rest is deferred.
+        assert!(!expired.exists());
+        assert!(newest.exists() && deferred.exists());
+        w.record(&entry(now_ms(), 200, 1, 1));
+        w.flush();
+        assert!(!newest.exists());
+        assert!(!deferred.exists());
+        assert!(history_dir
+            .join(format!("{}.jsonl", day_key(now_ms())))
+            .exists());
+        assert_eq!(w.stats().written, 1);
+    }
+
+    #[test]
+    fn set_retention_prunes_audit_jsonl_at_floored_window() {
+        // JSONL/disabled mode: a live shrink prunes history at the
+        // operator window and audit at max(floor, operator), and
+        // both count toward the returned/counter total.
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = dir.path().join("history");
+        let audit_dir = dir.path().join("audit");
+        std::fs::create_dir_all(&history_dir).unwrap();
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let today = parse_day_key(&day_key(now_ms())).unwrap();
+        for sub in [&history_dir, &audit_dir] {
+            prune_day_file(sub, today);
+            prune_day_file(sub, today - 20);
+            prune_day_file(sub, today - 40);
+        }
+        let w = HistoryWriter::disabled_with_retention(dir.path(), 90);
+        // Operator 10: history loses -20/-40, audit (floor 30)
+        // loses only -40.
+        assert_eq!(w.set_retention_days(10), 3);
+        assert_eq!(w.stats().pruned, 3);
+        let day_file = |sub: &Path, off: i64| {
+            sub.join(format!(
+                "{}.jsonl",
+                day_key((today + off) as u128 * 86_400_000)
+            ))
+        };
+        assert!(day_file(&history_dir, 0).exists());
+        assert!(!day_file(&history_dir, -20).exists());
+        assert!(!day_file(&history_dir, -40).exists());
+        assert!(day_file(&audit_dir, 0).exists());
+        assert!(day_file(&audit_dir, -20).exists());
+        assert!(!day_file(&audit_dir, -40).exists());
     }
 
     #[test]

@@ -67,7 +67,8 @@ pub struct ApiError {
     pub code: String,
     /// Authoritative rate-limit signal parsed from the upstream response
     /// (Retry-After / x-ratelimit-* / Gemini body), when present. Carried
-    /// for cooldown/estimation; never rendered to clients.
+    /// for cooldown/estimation; rendered to clients only as the
+    /// dimension-capped Retry-After in `into_response_for`, never raw.
     pub rate_limit: Option<crate::router::ratelimit::RateLimitSignal>,
     /// Request parameter this error blames (`n`, `temperature`, ...),
     /// rendered as the OpenAI error `param` field. Unsupported-parameter
@@ -465,12 +466,19 @@ impl ApiError {
         if let Ok(v) = axum::http::HeaderValue::from_str(&self.request_id) {
             resp.headers_mut().insert("x-request-id", v);
         }
-        if let Some(ms) = self
-            .rate_limit
-            .as_ref()
-            .and_then(|r| r.retry_after_ms)
-            .filter(|ms| *ms > 0)
-        {
+        // Dimension-capped cooldown, never the raw signal (up to 31d
+        // from a minute bucket / dimension-less retryDelay, while the
+        // gateway only cools for the bucket window or 900s). Callers
+        // that compute their own value overwrite this header.
+        if let Some(ms) = self.rate_limit.as_ref().and_then(|signal| {
+            let raw_ms = signal.retry_after_ms?;
+            let now_ms = crate::router::quota::now_ms();
+            let capped_ms = signal
+                .capped_cooldown_until_ms(now_ms)
+                .map(|until_ms| until_ms.saturating_sub(now_ms))
+                .unwrap_or(raw_ms);
+            Some(capped_ms.max(1_000))
+        }) {
             let secs = ms.div_ceil(1000).max(1);
             if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
                 resp.headers_mut()
@@ -1127,6 +1135,38 @@ mod tests {
         assert_eq!(v["error"]["type"], "rate_limit_error");
         assert_eq!(v["error"]["code"], "rate_limit_exceeded");
         assert_eq!(v["error"]["message"], "slow down");
+    }
+
+    #[test]
+    fn retry_after_header_is_dimension_capped_never_raw() {
+        use crate::router::ratelimit::{Dimension, RateLimitSignal};
+        const DAY_MS: u64 = 86_400_000;
+        let header_secs = |dimension: Option<Dimension>, retry_after_ms: u64| {
+            let mut e = ApiError::new(429, "slow down");
+            e.rate_limit = Some(RateLimitSignal {
+                retry_after_ms: Some(retry_after_ms),
+                dimension,
+                ..RateLimitSignal::default()
+            });
+            e.into_response_for(Format::OpenAI)
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .expect("Retry-After header")
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        // A minute bucket claiming 31 days cools for its window only.
+        assert_eq!(header_secs(Some(Dimension::Rpm), 31 * DAY_MS), 60);
+        // No stated dimension: the 900s anti-brick cap applies.
+        assert_eq!(header_secs(None, 31 * DAY_MS), 900);
+        // A daily bucket's stated day is honoured in full.
+        assert_eq!(header_secs(Some(Dimension::Rpd), 31 * DAY_MS), 86_400);
+        // An honest short value passes through unchanged.
+        assert_eq!(header_secs(None, 30_000), 30);
+        // Retry-After: 0 means "wait a beat", not "retry now".
+        assert_eq!(header_secs(None, 0), 1);
     }
 
     #[test]

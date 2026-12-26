@@ -100,6 +100,59 @@ impl AccountCredential {
     }
 }
 
+/// Bounded route label for ops aggregation: resource-id passthroughs
+/// (`batches/{id}`, `files/{id}/content`, `videos/{id}`,
+/// `uploads/{id}/parts`, with or without the `/v1/` prefix) collapse
+/// the caller-supplied id to `{id}`. Without this every distinct
+/// file/batch/video/upload id minted its own endpoint/model label in
+/// the request log, history and `/v1/stats` route table — unbounded
+/// cardinality (and the raw id persisted as a metric label). Only a
+/// known literal suffix survives; anything else is dropped rather
+/// than carried into the label. All other routes pass through.
+pub fn route_label(route: &str) -> String {
+    let (prefix, rest) = match route.strip_prefix("/v1/") {
+        Some(rest) => ("/v1/", rest),
+        None => ("", route),
+    };
+    let mut parts = rest.split('/');
+    let resource = parts.next().unwrap_or("");
+    if !matches!(resource, "batches" | "files" | "videos" | "uploads") {
+        return route.to_string();
+    }
+    let Some(id) = parts.next().filter(|id| !id.is_empty()) else {
+        return route.to_string();
+    };
+    // Literal sub-routes, not ids: video creation must not merge
+    // into the per-video poll route.
+    if resource == "videos" && id == "generations" {
+        return route.to_string();
+    }
+    match parts.next() {
+        Some(suffix @ ("content" | "cancel" | "parts" | "complete")) if parts.next().is_none() => {
+            format!("{prefix}{resource}/{{id}}/{suffix}")
+        }
+        _ => format!("{prefix}{resource}/{{id}}"),
+    }
+}
+
+/// [`route_label`] for a `provider/<surface>` model label: the
+/// passthrough label is `provider/files/{id}` etc., so the resource
+/// is the second segment, not the first. Labels whose second segment
+/// is not a resource-id surface pass through unchanged.
+pub fn model_label(label: &str) -> String {
+    match label.split_once('/') {
+        Some((provider, rest)) => {
+            let templated = route_label(rest);
+            if templated == rest {
+                label.to_string()
+            } else {
+                format!("{provider}/{templated}")
+            }
+        }
+        None => label.to_string(),
+    }
+}
+
 /// One request-log entry (dashboard/logs view).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RequestLogEntry {
@@ -651,7 +704,7 @@ fn load_model_aggregates(
     file: &std::path::Path,
     history: &crate::history::HistoryWriter,
 ) -> std::collections::HashMap<(String, String), ModelAggregate> {
-    if let Ok(text) = std::fs::read_to_string(file) {
+    if let Ok(text) = crate::read_regular_file_to_string(file) {
         match serde_json::from_str::<Vec<PersistedAggregate>>(&text) {
             Ok(rows) => {
                 return rows
@@ -797,6 +850,7 @@ impl AppState {
                 model_list,
                 enabled: Some(true),
                 requires_plain_string_content: false,
+                allow_internal: c.allow_internal,
             };
             // First account wins: managed_connections is in priority/file
             // order, and refresh_account_pool likewise overlays accounts[0].
@@ -1139,22 +1193,142 @@ impl AppState {
     pub fn models_for_provider(&self, provider: &str) -> Vec<String> {
         // Borrow, don't clone every connection per provider: listing models
         // for N providers after a large import cloned the whole store N times.
-        let (synced_authoritative, conn_models, hidden) =
+        // Collect under the lock, judge after it: the verdict reads
+        // registry/config/free-lane state and must not hold the
+        // connection lock across those reads.
+        let (synced, conn_models, hidden) =
             self.provider_connections.with_connections(|connections| {
-                let mine: Vec<_> = connections
-                    .iter()
-                    .filter(|c| c.enabled && c.provider == provider)
-                    .collect();
-                let synced = mine.iter().any(|c| c.synced_at_ms > 0);
-                let mut conn_models = Vec::new();
-                let mut hidden = std::collections::HashSet::new();
-                for c in mine {
-                    conn_models.extend(c.model_list.iter().cloned());
-                    conn_models.extend(c.synced_models.iter().cloned());
-                    hidden.extend(c.hidden_models.iter().cloned());
-                }
-                (synced, conn_models, hidden)
+                let candidates: Vec<_> = connections.iter().collect();
+                Self::connection_model_parts(provider, &candidates)
             });
+        self.models_for_provider_parts(provider, synced, conn_models, hidden)
+    }
+
+    /// Model counts for a provider list, in list order (a repeated
+    /// provider counts again, as summing
+    /// `models_for_provider(id).len()` per entry did). The
+    /// connection store is scanned once and each enabled
+    /// connection's model parts grouped under its provider,
+    /// instead of rescanning every connection per provider;
+    /// grouping walks connections in store order and extends
+    /// model/hidden lists exactly as `connection_model_parts`
+    /// does, and each distinct provider is judged by the same
+    /// `models_for_provider_parts`, so counts are identical.
+    /// Parts are collected under the lock and judged after it,
+    /// as in `models_for_provider`.
+    pub(crate) fn model_counts_for_providers(&self, providers: &[String]) -> Vec<usize> {
+        let mut parts = self.connection_model_parts_by_provider(providers);
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        providers
+            .iter()
+            .map(|provider| {
+                *counts.entry(provider.as_str()).or_insert_with(|| {
+                    let (synced, conn_models, hidden) = parts.remove(provider).unwrap_or_default();
+                    self.models_for_provider_parts(provider, synced, conn_models, hidden)
+                        .len()
+                })
+            })
+            .collect()
+    }
+
+    /// One connection-store scan, grouping each wanted provider's
+    /// enabled-connection model parts in store order, exactly as
+    /// `connection_model_parts` collects them per provider.
+    /// Providers with no enabled connection are absent; callers
+    /// judge them from default parts, as the per-provider scan
+    /// did. Parts are collected under the lock and judged after
+    /// it, as in `models_for_provider`.
+    fn connection_model_parts_by_provider(
+        &self,
+        providers: &[String],
+    ) -> std::collections::HashMap<String, (bool, Vec<String>, std::collections::HashSet<String>)>
+    {
+        let wanted: std::collections::HashSet<&str> =
+            providers.iter().map(String::as_str).collect();
+        let mut parts: std::collections::HashMap<
+            String,
+            (bool, Vec<String>, std::collections::HashSet<String>),
+        > = std::collections::HashMap::new();
+        self.provider_connections.with_connections(|connections| {
+            for connection in connections {
+                if !connection.enabled || !wanted.contains(connection.provider.as_str()) {
+                    continue;
+                }
+                let entry = parts.entry(connection.provider.clone()).or_default();
+                entry.0 |= connection.synced_at_ms > 0;
+                entry.1.extend(connection.model_list.iter().cloned());
+                entry.1.extend(connection.synced_models.iter().cloned());
+                entry.2.extend(connection.hidden_models.iter().cloned());
+            }
+        });
+        parts
+    }
+
+    /// Effective model ids per distinct provider in `providers`,
+    /// identical (order included) to calling
+    /// `models_for_provider(id)` per id, but the connection store
+    /// is scanned and grouped once instead of once per provider.
+    /// A repeated provider is judged once and appears once.
+    pub(crate) fn models_for_providers(
+        &self,
+        providers: &[String],
+    ) -> std::collections::HashMap<String, Vec<String>> {
+        let mut parts = self.connection_model_parts_by_provider(providers);
+        let mut models = std::collections::HashMap::new();
+        for provider in providers {
+            if models.contains_key(provider) {
+                continue;
+            }
+            let (synced, conn_models, hidden) = parts.remove(provider).unwrap_or_default();
+            let judged = self.models_for_provider_parts(provider, synced, conn_models, hidden);
+            models.insert(provider.clone(), judged);
+        }
+        models
+    }
+
+    fn connection_model_parts(
+        provider: &str,
+        candidates: &[&crate::server::providers_admin::ProviderConnection],
+    ) -> (bool, Vec<String>, std::collections::HashSet<String>) {
+        let mine: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|c| c.enabled && c.provider == provider)
+            .collect();
+        let synced = mine.iter().any(|c| c.synced_at_ms > 0);
+        let mut conn_models = Vec::new();
+        let mut hidden = std::collections::HashSet::new();
+        for c in mine {
+            conn_models.extend(c.model_list.iter().cloned());
+            conn_models.extend(c.synced_models.iter().cloned());
+            hidden.extend(c.hidden_models.iter().cloned());
+        }
+        (synced, conn_models, hidden)
+    }
+
+    /// [`Self::models_for_provider`] judged against a candidate
+    /// connection slice the caller already grouped (the provider
+    /// catalog groups its one connection snapshot by provider, so
+    /// each row judges only its own group instead of rescanning
+    /// every connection). Candidates may be a superset: the same
+    /// enabled-and-exact-provider filter applies, in candidate
+    /// order, so verdicts and model order are identical.
+    pub(crate) fn models_for_provider_from(
+        &self,
+        provider: &str,
+        candidates: &[&crate::server::providers_admin::ProviderConnection],
+    ) -> Vec<String> {
+        let (synced, conn_models, hidden) = Self::connection_model_parts(provider, candidates);
+        self.models_for_provider_parts(provider, synced, conn_models, hidden)
+    }
+
+    fn models_for_provider_parts(
+        &self,
+        provider: &str,
+        synced_authoritative: bool,
+        conn_models: Vec<String>,
+        hidden: std::collections::HashSet<String>,
+    ) -> Vec<String> {
         // After a successful upstream sync, the provider's returned list is
         // authoritative. Before that, static registry seeds remain useful for
         // configured first-party providers and hand-declared connections.
@@ -1196,6 +1370,17 @@ impl AppState {
             models.retain(|m| !crate::opencode_free::decide(m, provider).allowed);
         }
         models.retain(|m| !hidden.contains(m));
+        // The hidden set above is exact-provider only, but the search
+        // surface is disabled by a hide under any identity spelling
+        // (`tavily-search/search` hides plain `tavily/search` too, see
+        // `model_is_hidden`). Listing paths that read this roster
+        // directly (`/v1/models`, provider choices, MCP, dashboard)
+        // must not advertise a surface dispatch already refuses.
+        if crate::search::SearchKind::for_provider(provider).is_some()
+            && self.model_is_hidden(provider, "search")
+        {
+            models.retain(|m| !m.eq_ignore_ascii_case("search"));
+        }
         if crate::registry::is_cloudflare_ai(provider) {
             models.retain(|m| crate::registry::cloudflare_system_one_kind(m).is_none());
         }
@@ -1347,6 +1532,40 @@ impl AppState {
     }
 
     pub fn model_is_hidden(&self, provider: &str, model: &str) -> bool {
+        // The search surface answers to every identity spelling of
+        // its provider (`tavily`, `tavily-search`, `tinysearch`):
+        // hiding one spelling disables the surface, so a plain
+        // candidate must not slip past an alias-spelled hide on
+        // paths that judge only this verdict (chat explicit/combo/
+        // auto selection, model listing) the way normalized search
+        // selection already refused it. Case follows the search
+        // surface too. Every other model keeps exact matching; a
+        // kind known only from a tag/host never reaches here, as
+        // `for_provider` judges the provider spelling alone.
+        if model.eq_ignore_ascii_case("search") {
+            if let Some(kind) = crate::search::SearchKind::for_provider(provider) {
+                let mut ids = vec![
+                    provider.to_string(),
+                    kind.id().to_string(),
+                    format!("{}-search", kind.id()),
+                ];
+                if kind == crate::search::SearchKind::TinyFish {
+                    ids.push("tinysearch".to_string());
+                }
+                return self.provider_connections.with_connections(|connections| {
+                    connections.iter().any(|connection| {
+                        connection.enabled
+                            && ids
+                                .iter()
+                                .any(|id| connection.provider.eq_ignore_ascii_case(id))
+                            && connection
+                                .hidden_models
+                                .iter()
+                                .any(|hidden| hidden.eq_ignore_ascii_case("search"))
+                    })
+                });
+            }
+        }
         self.provider_connections.with_connections(|connections| {
             connections.iter().any(|connection| {
                 connection.enabled
@@ -1365,6 +1584,14 @@ impl AppState {
     /// the admitting API key. A `noLog` key's entry is dropped after
     /// accounting — no ring row, no history line, no per-request metadata.
     pub fn log_request(&self, mut entry: RequestLogEntry) {
+        // Choke point for every writer (chat, passthrough, search):
+        // resource ids never persist as endpoint/model labels, even
+        // if a caller built its label from the raw sub-path.
+        entry.endpoint = route_label(&entry.endpoint);
+        entry.model = model_label(&entry.model);
+        if let Some(routed) = entry.routed_model.take() {
+            entry.routed_model = Some(model_label(&routed));
+        }
         if entry.request_id.is_empty() {
             if let Ok(id) = crate::errors::CURRENT_REQUEST_ID.try_with(|id| id.clone()) {
                 entry.request_id = id;
@@ -1771,7 +1998,7 @@ impl AppState {
     /// counters. A missing file means the restore deleted it, so
     /// the map clears instead of reseeding from history.
     pub fn reload_model_aggregates(&self) {
-        let loaded = match std::fs::read_to_string(&self.aggregates_file) {
+        let loaded = match crate::read_regular_file_to_string(&self.aggregates_file) {
             Ok(text) => serde_json::from_str::<Vec<PersistedAggregate>>(&text)
                 .map(|rows| {
                     rows.into_iter()
@@ -1862,9 +2089,15 @@ impl AppState {
         let gates = self
             .ratelimit
             .gates_snapshot(crate::router::quota::now_ms());
-        self.registry
-            .ids()
-            .into_iter()
+        let ids = self.registry.ids();
+        // Known models for every registry id from one grouped
+        // connection scan, not a full store rescan per id
+        // (registry x connections on every snapshot caller).
+        // Same verdicts as `models_for_provider(id)` per id; a
+        // connection change mid-snapshot is now seen whole or
+        // not at all instead of provider by provider.
+        let mut known_by_id = self.models_for_providers(&ids);
+        ids.into_iter()
             .filter_map(|id| {
                 let entry = self.registry.get(&id)?;
                 let format = entry.format.as_str().to_string();
@@ -1882,8 +2115,11 @@ impl AppState {
                 // A learned gate cools one model on one account; it
                 // never counts the account (or provider) as cooling
                 // unless every known model is gated on it.
-                let known_models: std::collections::HashSet<String> =
-                    self.models_for_provider(&id).into_iter().collect();
+                let known_models: std::collections::HashSet<String> = known_by_id
+                    .remove(&id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
                 type AccountWait = (u64, Option<String>, Option<String>, Option<String>, bool);
                 let mut waits: Vec<AccountWait> = Vec::new();
                 for (circuit_key, quota_key) in &keys {
@@ -2427,19 +2663,30 @@ impl AppState {
         if let Ok(mut pool) = self.proxy_pool.write() {
             pool.set_timeouts(timeouts.connect_ms, timeouts.request_ms);
         }
-        if settings.group_live("runtime_limits") {
-            let rl = &settings.runtime_limits;
-            self.rate.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
-            self.circuits
-                .set_concurrency_limit(rl.rate_concurrent_requests);
-            if let Ok(mut throttles) = self.egress_throttles.write() {
-                throttles.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
-            }
+        // Derived limiters/retention follow the *effective* values,
+        // not only the live group: unfreezing a group (reset to
+        // gateway config) must revert them in this process too.
+        // Applying only while live left the frozen rate/concurrency/
+        // throttle limits and history retention in force until a
+        // restart, while every effective-value reader (thinking,
+        // timeouts, capacity) had already reverted. An inert group
+        // resolves to boot config, which is what these were seeded
+        // with, so a pre-migration document still changes nothing.
+        let rl = self.effective_runtime_limits();
+        self.rate.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
+        self.circuits
+            .set_concurrency_limit(rl.rate_concurrent_requests);
+        if let Ok(mut throttles) = self.egress_throttles.write() {
+            throttles.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
         }
-        if settings.group_live("log_retention") {
-            self.history
-                .set_retention_days(u64::from(settings.log_retention.max_age_days));
-        }
+        let retention_days = if settings.group_live("log_retention") {
+            u64::from(settings.log_retention.max_age_days).max(1)
+        } else {
+            self.config
+                .history_retention_days
+                .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS)
+        };
+        self.history.set_retention_days(retention_days);
         if settings.group_live("compression_defaults") || settings.group_live("prompt_cache") {
             // Compression defaults land in the live compression config and
             // persist to omniroute.toml, the same store POST /v1/compression
@@ -2777,7 +3024,7 @@ fn custom_prompt_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn load_custom_system_prompt(data_dir: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(custom_prompt_path(data_dir))
+    crate::read_regular_file_to_string(&custom_prompt_path(data_dir))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -3249,6 +3496,59 @@ mod tests {
         assert_eq!(row.cooling_accounts, 0, "stale gates blocked accounts");
         assert_eq!(row.cooldown_ms, 0);
         assert_eq!(row.cooldown_reason, None);
+    }
+
+    #[test]
+    fn grouped_models_match_old_per_provider_scans() {
+        // Synced sibling pair: authoritative list, a model hidden
+        // by each sibling, duplicates across siblings. Unsynced
+        // provider keeps registry seeds; its disabled synced
+        // sibling (which would make the list authoritative and
+        // hide the declared model) must stay ignored.
+        let (_dir, state) = state_with_connections(serde_json::json!([
+            {"id": "a1", "provider": "openai", "name": "a1", "api_key": "k1",
+             "models": ["c-model"], "synced_models": ["b-model", "a-model"],
+             "synced_at_ms": 1, "hidden_models": ["a-model"], "enabled": true},
+            {"id": "a2", "provider": "openai", "name": "a2", "api_key": "k2",
+             "models": ["d-model", "b-model"], "hidden_models": ["d-model"],
+             "enabled": true},
+            {"id": "g1", "provider": "groq", "name": "g1", "api_key": "k3",
+             "models": ["zz-groq-model"], "enabled": true},
+            {"id": "g2", "provider": "groq", "name": "g2", "api_key": "k4",
+             "synced_models": ["disabled-only"], "synced_at_ms": 1,
+             "hidden_models": ["zz-groq-model"], "enabled": false}
+        ]));
+        // Connectionless and unknown providers included, plus a
+        // repeat (judged once, one map entry).
+        let providers: Vec<String> = ["openai", "groq", "claude", "zz-nope", "openai"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let grouped = state.models_for_providers(&providers);
+        assert_eq!(grouped.len(), 4);
+        for provider in &providers {
+            assert_eq!(
+                grouped.get(provider),
+                Some(&state.models_for_provider(provider)),
+                "grouped models diverged for {provider}"
+            );
+        }
+        assert_eq!(
+            grouped["openai"],
+            vec!["b-model".to_string(), "c-model".to_string()],
+            "synced/hidden fixture"
+        );
+        assert!(grouped["groq"].contains(&"zz-groq-model".to_string()));
+        assert!(!grouped["groq"].contains(&"disabled-only".to_string()));
+        assert!(state.models_for_providers(&[]).is_empty());
+        // The snapshot consuming the grouped scan keeps registry
+        // id order, one row per id.
+        let row_ids: Vec<String> = state
+            .provider_runtime_snapshot()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(row_ids, state.registry.ids());
     }
 
     /// Both accounts must be reachable: round-robin hands consecutive requests
@@ -3810,6 +4110,41 @@ mod tests {
         assert!(
             matches!(exit, crate::upstream::executor::Exit::Pinned { .. }),
             "settings egress fallback must pin the exit"
+        );
+    }
+
+    /// Unfreezing runtime_limits/log_retention (reset to gateway
+    /// config) must revert the derived limiters and history
+    /// retention in this process, not only on restart: refresh used
+    /// to apply them only while the group was live, so the frozen
+    /// values stayed in force after the reset reported success.
+    #[test]
+    fn unfreezing_groups_reverts_derived_limits_and_retention() {
+        let (_dir, mut state) = two_accounts();
+        state.config.rate_min_interval_ms = 0;
+        state.config.history_retention_days = Some(45);
+        let mut doc = state.settings();
+        doc.mark_group_live("runtime_limits");
+        doc.mark_group_live("log_retention");
+        doc.runtime_limits.rate_rpm = 1;
+        doc.runtime_limits.rate_min_interval_ms = 0;
+        doc.log_retention.max_age_days = 3;
+        state.refresh_settings(&doc);
+        assert_eq!(state.history.stats().retention_days, 3);
+        assert!(state.rate.allow("unfreeze-probe"));
+        assert!(!state.rate.allow("unfreeze-probe"), "frozen 1 rpm applies");
+
+        doc.live_groups
+            .retain(|g| g != "runtime_limits" && g != "log_retention");
+        state.refresh_settings(&doc);
+        assert_eq!(
+            state.history.stats().retention_days,
+            45,
+            "retention reverts to gateway config on unfreeze"
+        );
+        assert!(
+            state.rate.allow("unfreeze-probe"),
+            "rate limit reverts to gateway config on unfreeze"
         );
     }
 

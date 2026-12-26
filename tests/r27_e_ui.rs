@@ -22,7 +22,7 @@ fn learned_floor_is_not_a_limit() {
     assert!(QUOTA_JS.contains("[bucket, 'learned-floor', w.kind, w.unit]"));
     assert!(!QUOTA_JS.contains("[bucket, 'learned-floor', w.unit]"));
     // Learned windows never mint severity.
-    assert!(QUOTA_JS.contains("filter((w) => !w.learned)"));
+    assert!(QUOTA_JS.contains("filter((w) => !w.learned && windowCurrent(w))"));
     assert!(QUOTA_JS.contains("balancingReason"));
     assert!(QUOTA_JS.contains("blocked by estimate"));
 }

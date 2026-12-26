@@ -37,11 +37,6 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 // empty value the renderers already handle.
 const arr = (v) => (Array.isArray(v) ? v : []);
 const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
-// Catalog colours land inside style="..." attributes, where esc() is not
-// enough: a value like `red;position:fixed;inset:0` would inject extra CSS
-// declarations. Only plain hex colours pass; anything else gets the accent.
-const safeColor = (v, fallback = 'var(--color-primary)') =>
-  (typeof v === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v.trim()) ? v.trim() : fallback);
 // Catalog website URLs land in href="...", where esc() does not stop a
 // javascript: URL. Only http(s) links render.
 const safeHttpUrl = (v) => {
@@ -467,12 +462,63 @@ window.__backendUi = (() => {
   // names, 16 KiB settings, 200 ids of 1-128 chars). Sending it raw
   // made the one migration PATCH fail validation forever; trim to what
   // the gateway accepts and report what was dropped so the local copy
-  // is kept for recovery instead of silently deleted.
+  // is kept for recovery instead of silently deleted. Built-in preset
+  // names (Off/Safe/Balanced/Strong/Max) and names with control or
+  // bidi-override characters (gateway validate_stored_name) drop the
+  // same way: the gateway rejects them, and the kept local copy stays
+  // recoverable. Lone surrogates drop too, wherever they hide (preset
+  // name, deep in preset settings keys/values, nav ids, default
+  // combo): JSON.parse of the local copy preserves them and
+  // JSON.stringify re-emits the \udXXX escape, but the gateway's
+  // serde_json body parse rejects it, failing the whole migration
+  // PATCH on every load. A valid surrogate pair (emoji) and the
+  // literal text "\ud800" are fine and must be kept. Preset settings
+  // nested deeper than the gateway's serde_json recursion limit
+  // (128 containers in the whole PATCH body, wrapper included) drop
+  // the same way: a few hundred bytes of nested objects passed the
+  // size check, then the body parse rejected the migration PATCH
+  // on every load. Real preset settings are near-flat; 120 leaves
+  // margin under the limit for the {ui:{presets:[{settings}]}} wrap.
+  const settingsTooDeep = (value) => {
+    const stack = [[value, 1]];
+    while (stack.length) {
+      const [v, depth] = stack.pop();
+      if (depth > 120) return true;
+      if (Array.isArray(v)) {
+        for (const item of v) stack.push([item, depth + 1]);
+      } else if (v && typeof v === 'object') {
+        for (const k of Object.keys(v)) stack.push([v[k], depth + 1]);
+      }
+    }
+    return false;
+  };
+  const hasLoneSurrogate = (value) => {
+    const stack = [value];
+    while (stack.length) {
+      const v = stack.pop();
+      if (typeof v === 'string') {
+        for (let i = 0; i < v.length; i += 1) {
+          const c = v.charCodeAt(i);
+          if (c >= 0xd800 && c <= 0xdbff) {
+            const n = v.charCodeAt(i + 1);
+            if (!(n >= 0xdc00 && n <= 0xdfff)) return true;
+            i += 1;
+          } else if (c >= 0xdc00 && c <= 0xdfff) return true;
+        }
+      } else if (Array.isArray(v)) {
+        for (const item of v) stack.push(item);
+      } else if (v && typeof v === 'object') {
+        for (const k of Object.keys(v)) { stack.push(k); stack.push(v[k]); }
+      }
+    }
+    return false;
+  };
   const cleanIds = (list, cap) => {
     const out = []; const seen = new Set(); let dropped = 0;
     for (const raw of Array.isArray(list) ? list : []) {
       const id = typeof raw === 'string' ? raw : '';
-      if (!id || [...id].length > 128 || seen.has(id) || out.length >= cap) { dropped += 1; continue; }
+      if (!id || [...id].length > 128 || hasLoneSurrogate(id)
+          || seen.has(id) || out.length >= cap) { dropped += 1; continue; }
       seen.add(id); out.push(id);
     }
     return { out, dropped };
@@ -486,6 +532,10 @@ window.__backendUi = (() => {
       let bytes = Infinity;
       try { bytes = settings ? new TextEncoder().encode(JSON.stringify(settings)).length : Infinity; } catch {}
       if (!name || [...name].length > 60 || !settings || bytes > 16384
+          || hasLoneSurrogate(name) || hasLoneSurrogate(settings)
+          || settingsTooDeep(settings)
+          || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(name)
+          || ['off', 'safe', 'balanced', 'strong', 'max'].includes(name.toLowerCase())
           || seen.has(name.toLowerCase()) || out.length >= 50) { dropped += 1; continue; }
       seen.add(name.toLowerCase()); out.push({ name, settings });
     }
@@ -555,7 +605,8 @@ window.__backendUi = (() => {
       }
       if (typeof prefs.default_combo === 'string' && prefs.default_combo
           && isDefault.default_combo(ui.default_combo)) {
-        partial.default_combo = prefs.default_combo;
+        if (hasLoneSurrogate(prefs.default_combo)) keepLocal.add('omniroute_ui_prefs');
+        else partial.default_combo = prefs.default_combo;
       }
     }
     // Never PATCH a value the gateway already holds: a no-op write still
@@ -625,20 +676,6 @@ window.__backendUi = (() => {
     get cache() { return cache; } };
 })();
 
-// ── provider logo: material symbol, or a colored initials badge when the
-// catalog icon has no subset glyph (parity: ProviderIcon's textIcon fallback,
-// which never renders raw text). ──
-function provIcon(p, box = 34, font = 19) {
-  const color = safeColor(p && p.color);
-  // Alpha suffix only works on a 6-digit hex; the var() fallback uses the
-  // shared accent-surface token instead.
-  const bg = /^#[0-9a-f]{6}$/i.test(color)
-    ? `color:${color};background:${color}15;border-radius:8px;width:${box}px;height:${box}px`
-    : `color:${color};background:var(--ci-color-accent-surface-subtle);border-radius:8px;width:${box}px;height:${box}px`;
-  if (p && p.iconText) return `<span class="plogo2 icon-text" style="${bg}">${esc(p.iconText)}</span>`;
-  return `<span class="plogo2" style="${bg}"><span class="material-symbols-outlined" aria-hidden="true" style="font-size:${font}px">${esc((p && p.icon) || 'cloud')}</span></span>`;
-}
-
 // ── icon accents: one accent only (UI-PLAN design contract). The old
 // deterministic rainbow hash gave every sidebar/combo/key icon its own hue,
 // which read as confetti and failed contrast in the light theme. The
@@ -660,9 +697,6 @@ function setAccent(accent) {
   root.dataset.accent = accent === 'red' ? 'red' : 'copper';
   storeSet('omniroute_accent', accent);
 }
-
-// ── state ──
-let modelsCache = [];
 
 // ── sidebar tree: 1:1 port of src/shared/constants/sidebarVisibility/sections.ts ──
 const NAV = [
@@ -1292,7 +1326,6 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
   window.scrollTo(0, 0);
 }
 function statusBadge(s) { return `<span class="${s < 400 ? 's-ok' : 's-err'}">${s}</span>`; }
-function fmtUptime(s) { return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' : Math.floor(s / 3600) + 'h'; }
 function fmtKb(kb) { return kb >= 1048576 ? (kb / 1048576).toFixed(1) + ' GB' : Math.round(kb / 1024) + ' MB'; }
 // Single toast owner. boot.js uiToast delegates here; two implementations
 // sharing #toast with separate timers let either hide the other's message
@@ -1378,7 +1411,6 @@ PAGES.home = {
   title: 'Home',
   legacyHome: true,
   body: () => {
-    const tw = (k, fb) => T('sidebar.' + k) || fb;
     const hw = (k, fb) => T('home.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
     const step = (n, icon, color, target, title, desc) => `
@@ -2418,6 +2450,9 @@ PAGES.compression = {
           if (PRESETS.some((p) => p[1].toLowerCase() === name.toLowerCase())) {
             notify(`“${name}” is a built-in preset name — pick another`, false); return;
           }
+          if (/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(name)) {
+            notify('Preset names must not contain control characters — pick another', false); return;
+          }
           const existing = customPresets().some((x) => x.name.toLowerCase() === name.toLowerCase());
           const saveBtn = $('cp-custom-save');
           if (existing && saveBtn.dataset.arm !== name.toLowerCase()) {
@@ -2916,7 +2951,6 @@ PAGES.compression = {
     let saving = false;
     $('c-save').addEventListener('click', async () => {
       if (!c || saving) return;
-      const modeRadio = null;
       // Empty means "not set here", never 0: Number('') is 0, which
       // silently saved min-length 0 / auto-trigger off when a field
       // was cleared. Ranges match the gateway validation.
@@ -4299,21 +4333,27 @@ PAGES.combohealth = {
         </section>` : '';
 
       // recent requests for exactly this combo
-      let recent = [];
+      let recent = null;
       try {
         // Narrow by combo on the server: taking the newest rows gateway-wide
         // and filtering in the browser let unrelated traffic push this combo's
         // rows out of the window, so a combo with traffic read "no requests
         // recorded yet" while its own KPIs counted them.
-        const logs = (await readLogs({ limit: 200, qs: 'combo=' + encodeURIComponent(name) })).logs;
+        const { logs, historyError } = await readLogs({ limit: 200, qs: 'combo=' + encodeURIComponent(name) });
         recent = logs.filter((l) => l.combo === name);
-      } catch { recent = []; }
+        // Durable history failed and the ring has nothing for this combo:
+        // that is unknown, not empty — fall through to the alert below.
+        // Ring rows that do exist still show.
+        if (historyError && !recent.length) recent = null;
+      } catch { recent = null; }
       if (mine !== renderGen || !$('ch-recent')) return; // a newer selection superseded this one
       const recentLabel = aw('comboHealthRecentLog', 'recent requests');
       $('ch-recent').innerHTML = `
         <section class="section-card ch-card" aria-labelledby="ch-recent-h">
         <h3 id="ch-recent-h">${esc(recentLabel)}</h3>
-        ${recent.length ? tblWrap(recentLabel,
+        ${recent === null
+          ? `<div class="ui-error" role="alert">${esc(aw('comboHealthRecentError', 'Recent requests could not be loaded — this combo’s traffic is unknown, not empty.'))}</div>`
+          : recent.length ? tblWrap(recentLabel,
           th(lw('time', 'time')) + th(lw('model', 'model')) + th(lw('provider', 'provider')) +
           th(lw('account', 'account')) + th(aw('comboHealthRequester', 'requester')) +
           th(cw('status', 'status')) + th(T('health.latency') || 'ms', 1) + th(T('cache.tokensSaved') || 'saved', 1),
@@ -4440,20 +4480,23 @@ PAGES.compressionstats = {
     ]);
     if (!cards.isConnected || !rows.isConnected) return; // tab switched mid-load
     const comp = obj(obj(health).compression);
+    const healthKnown = !!health;
     const n = (v) => (Number.isFinite(+v) ? +v : 0);
     const compressed = n(comp.requestsCompressed);
     const total = n(comp.totalRequests);
     const saved = n(comp.tokensSaved);
     cards.innerHTML = [
-      [compactNum(compressed), aw('compressionRequestsWith', 'requests with compression')],
-      [compactNum(total), aw('compressionSampled', 'requests in history')],
-      [compactNum(saved), aw('compressionSaved', 'tokens saved')],
-      [compressed ? compactNum(Math.round(saved / compressed)) : '—', aw('compressionAvgSaved', 'avg saved / request')],
-      [total ? Math.round((compressed / total) * 100) + '%' : '—', aw('compressionShare', 'requests compressed')],
-      [obj(cfg).default_mode || '—', aw('compressionCurrentEngine', 'current default engine')],
+      [healthKnown ? compactNum(compressed) : '—', aw('compressionRequestsWith', 'requests with compression')],
+      [healthKnown ? compactNum(total) : '—', aw('compressionSampled', 'requests in history')],
+      [healthKnown ? compactNum(saved) : '—', aw('compressionSaved', 'tokens saved')],
+      [healthKnown && compressed ? compactNum(Math.round(saved / compressed)) : '—', aw('compressionAvgSaved', 'avg saved / request')],
+      [healthKnown && total ? Math.round((compressed / total) * 100) + '%' : '—', aw('compressionShare', 'requests compressed')],
+      [obj(cfg).default_mode || (cfg ? '—' : 'unavailable'), aw('compressionCurrentEngine', 'current default engine')],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
     const byModel = arr(comp.byModel).map(obj);
-    rows.innerHTML = byModel.length
+    rows.innerHTML = !healthKnown
+      ? `<tr><td colspan="3" class="s-err"><span role="alert">${esc(aw('compressionLoadError', 'Compression stats could not be loaded — request history is unknown, not empty.'))}</span></td></tr>`
+      : byModel.length
       ? byModel.map((m) => `<tr><td>${esc(m.model)}</td><td title="${n(m.requests)}">${compactNum(m.requests)}</td><td title="${n(m.tokensSaved)}">${compactNum(m.tokensSaved)}</td></tr>`).join('')
       : `<tr><td colspan="3" class="muted small">${esc(total
           ? aw('compressionNoCompressed', 'no compressed requests in retained history')
@@ -4474,12 +4517,16 @@ PAGES.providerstats = {
     <p class="muted small" id="ps-note"></p>`;
   },
   after: async () => {
+    const pw = (k, fb) => T('providerStats.' + k) || fb;
     const rowsEl = $('ps-rows');
     if (!rowsEl) return;
-    const v = obj(await api('/v1/stats/providers').catch(() => null));
+    const raw = await api('/v1/stats/providers').catch(() => null);
+    const v = obj(raw);
     if (!rowsEl.isConnected) return; // tab switched mid-load; host was replaced
     const providers = arr(v.providers).map(obj);
-    rowsEl.innerHTML = providers.length
+    rowsEl.innerHTML = !raw
+      ? `<tr><td colspan="9" class="s-err"><span role="alert">${esc(pw('loadError', 'Provider stats could not be loaded — request history is unknown, not empty.'))}</span></td></tr>`
+      : providers.length
       ? providers.map((p) => `<tr>
           <td>${esc(p.provider)}${p.has_key ? '' : ` <span class="badge">${esc(T('common.noKey', 'no key'))}</span>`}</td>
           <td class="muted small">${esc(p.format)}</td><td title="${p.requests}">${compactNum(p.requests)}</td>

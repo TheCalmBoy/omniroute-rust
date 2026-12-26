@@ -49,7 +49,14 @@ attaches it to the GitHub release when the GUI build succeeds.
 
 ## Behaviour
 
-- Close window hides to tray; tray Quit stops a shell-spawned gateway
+- Close window destroys the window/webview to tray (the shell and
+  gateway stay up; tray Open dashboard or a relaunch recreates the
+  window and reloads the dashboard, so scroll/unsaved input in the
+  old page are lost, while the session cookie survives in the
+  pinned webview data dir and the window size/position/maximized
+  state are restored from before the close, clamped onto a
+  remaining display if that monitor is gone); tray Quit stops a
+  shell-spawned gateway
   (SIGTERM, drain grace, SIGKILL) and exits. If the shell itself is
   killed, the gateway gets SIGTERM via `PR_SET_PDEATHSIG` (Linux).
 - One failure budget for crashes, spawn failures and wedged starts:
@@ -73,7 +80,8 @@ attaches it to the GitHub release when the GUI build succeeds.
   dir, loopback bind forced, and the shutdown grace pinned to the
   value the shell will wait out — a stray `DATA_DIR`, `HOST`, or a
   `.env` in the launch directory cannot redirect it.
-- Single instance: second launch focuses the existing window.
+- Single instance: second launch focuses the existing window, or
+  recreates it if it was destroyed to tray.
 - The webview data directory is pinned explicitly to the app local
   data dir, so cookies/localStorage (the dashboard's 7-day session
   cookie) persist across GUI restarts. Sessions are also server-side
@@ -96,20 +104,18 @@ attaches it to the GitHub release when the GUI build succeeds.
   the GUI `PKGBUILD`; CI checks all four, including on gateway-only
   version bumps and in the release package job.
 
-## Memory (hidden-to-tray RSS)
+## Memory (tray-resident RSS)
 
 Roxy cycle 4 reported ~340 MB shell RSS with the window hidden to
 tray. That number is a report, not re-measured here, and RSS sums
 double-count shared WebKitGTK libraries — measure PSS across
 `omniroute-gui` plus its WebKit web/network processes before quoting
-it. What is true by construction: close-to-tray keeps the single
-webview and the loaded dashboard alive (instant reopen, scroll and
-unsaved input intact), so the WebKit processes stay resident while
-hidden; the gateway is a separate process and not part of that
-figure. Destroying the webview on hide would trim it but lose
-dashboard state and force a reload, so it is deliberately not done;
-the splash animation pauses while hidden, and tray Quit frees
-everything. No RSS reduction is claimed for this change.
+it. Close-to-tray now destroys the window/webview instead of hiding
+it, so the WebKit processes and the loaded dashboard should leave
+RAM while tray-resident, at the cost of dashboard state and a reload
+on reopen; the gateway is a separate process and not part of that
+figure. No PSS/RSS reduction is claimed until it is measured
+before/after on a real desktop.
 
 Not yet: updater, Windows/macOS packaging/signing, WebKitGTK QA pass
 over the dashboard in the real shell.

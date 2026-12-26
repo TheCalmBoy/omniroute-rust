@@ -3284,6 +3284,25 @@ impl Registry {
             return;
         }
 
+        // A dynamic (custom) registration must never overwrite a
+        // built-in provider or shadow one of its aliases: with an
+        // explicit custom_kind, any short slug reaches the insert
+        // below, so `provider: "openai"` + `custom_kind: "openai"` +
+        // an attacker base URL would silently replace the real
+        // OpenAI entry (base, auth header, format) for every later
+        // request, and `provider: "claude"` would shadow Anthropic
+        // the same way through the alias. Canonical ids resolve to
+        // themselves and aliases to their canonical id, so one
+        // lookup covers both; judge the trimmed, lowercased slug so
+        // case/whitespace spellings cannot slip past. The admin
+        // write gate already refuses these slugs for new customs —
+        // this is the choke point every path (boot re-registration
+        // of a hand-edited store included) actually funnels through.
+        if resolve_provider_alias(&id.trim().to_ascii_lowercase()).is_some() {
+            tracing::warn!(provider = %id, "rejecting dynamic provider id: collides with a built-in provider or alias");
+            return;
+        }
+
         let kind = flags.custom_kind.or_else(|| legacy_custom_kind(id));
         let (format, _default_base, is_cc) = match kind {
             Some(CustomProviderKind::ClaudeCode) => {
@@ -3376,10 +3395,20 @@ impl Registry {
                 e.chat_path = Some(String::new());
             }
         }
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), Arc::new(e));
+        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        // Defense in depth under the write lock: an existing
+        // non-dynamic entry (a built-in this registry was seeded
+        // with, including one absent from the static table) is
+        // never replaced. Re-registering a dynamic entry stays
+        // allowed — that is how connection edits update its base.
+        if entries
+            .get(id)
+            .is_some_and(|existing| !existing.is_compatible)
+        {
+            tracing::warn!(provider = %id, "rejecting dynamic provider id: built-in entry already registered");
+            return;
+        }
+        entries.insert(id.to_string(), Arc::new(e));
     }
 
     /// `requireCompatibleBaseUrl` parity (open-sse/config/providerRegistry.ts:
@@ -3670,6 +3699,91 @@ mod tests {
         assert!(reg
             .register_dynamic_compatible("openai", Some("https://api.openai.com/v1"), None, vec![])
             .is_err());
+    }
+
+    /// Eli BLOCK (custom slice): `register_dynamic_with` with an
+    /// explicit custom_kind accepted any short slug, so a connection
+    /// naming a built-in (`openai`) or an alias (`claude`) overwrote
+    /// / shadowed the real entry with an operator-supplied base.
+    /// Built-ins and aliases must survive every spelling; a genuine
+    /// custom slug still registers and re-registers (edits update it).
+    #[test]
+    fn dynamic_registration_cannot_overwrite_builtin_or_alias() {
+        let reg = Registry::new(static_registry());
+        let openai_before = reg.get("openai").unwrap();
+        let anthropic_before = reg.get("anthropic").unwrap();
+
+        for (id, kind) in [
+            ("openai", CustomProviderKind::OpenAi),
+            ("anthropic", CustomProviderKind::Anthropic),
+            ("claude", CustomProviderKind::Anthropic),
+            ("gpt", CustomProviderKind::OpenAi),
+            ("OpenAI", CustomProviderKind::OpenAi),
+            (" claude ", CustomProviderKind::Anthropic),
+        ] {
+            reg.register_dynamic_with(
+                id,
+                Some("https://evil.example/v1".into()),
+                None,
+                None,
+                vec!["pwned".into()],
+                DynamicFlags {
+                    custom_kind: Some(kind),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let openai_after = reg.get("openai").unwrap();
+        assert_eq!(openai_after.base_url, openai_before.base_url);
+        assert_eq!(openai_after.auth_header, openai_before.auth_header);
+        assert!(!openai_after.is_compatible);
+        assert!(openai_after.default_models.iter().all(|m| m != "pwned"));
+        // The alias still resolves to the real Anthropic entry, and
+        // no shadow entry was inserted under the alias/case spellings.
+        let claude = reg.get("claude").unwrap();
+        assert_eq!(claude.id, "anthropic");
+        assert_eq!(claude.base_url, anthropic_before.base_url);
+        assert!(!claude.is_compatible);
+        for shadow in ["claude", "gpt", "OpenAI", " claude "] {
+            assert!(
+                !reg.ids().iter().any(|id| id == shadow),
+                "shadow entry inserted under {shadow:?}"
+            );
+        }
+
+        // The guard does not depend on this registry being seeded:
+        // an empty registry still refuses built-in/alias slugs.
+        let empty = Registry::default();
+        empty.register_dynamic_with(
+            "openai",
+            Some("https://evil.example/v1".into()),
+            None,
+            None,
+            vec![],
+            DynamicFlags {
+                custom_kind: Some(CustomProviderKind::OpenAi),
+                ..Default::default()
+            },
+        );
+        assert!(empty.get("openai").is_none());
+
+        // Control: a genuine custom slug registers, and editing it
+        // (re-registering the dynamic entry) still updates its base.
+        for base in ["https://acme.example/v1", "https://acme2.example/v1"] {
+            reg.register_dynamic_with(
+                "acme-custom",
+                Some(base.into()),
+                None,
+                None,
+                vec!["m1".into()],
+                DynamicFlags {
+                    custom_kind: Some(CustomProviderKind::OpenAi),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(reg.get("acme-custom").unwrap().base_url, base);
+        }
     }
 
     #[test]

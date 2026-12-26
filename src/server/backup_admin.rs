@@ -462,7 +462,14 @@ fn new_snapshot_id(created_at_ms: u128) -> String {
 fn read_backup_capped(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let cap = backup::MAX_UPLOAD_BYTES as u64;
-    if std::fs::metadata(path)?.len() > cap {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "backup path is not a regular file",
+        ));
+    }
+    if meta.len() > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("backup file is over the {cap}-byte limit"),
@@ -544,15 +551,42 @@ fn prune_snapshots(data_dir: &Path, keep: usize) -> Vec<String> {
     // Corrupt/symlink snapshots are reaped by prune: they can never
     // be restored, and leaving them made the store grow invisibly.
     // remove_file on a symlink removes the link, not its target.
+    // Only files this store produced are reaped: a foreign .json
+    // dropped in backups/ is listed, never deleted, and a snapshot
+    // from a newer format_version is kept for the build that can
+    // read it instead of being mistaken for corruption.
     for snap in invalid {
-        if std::fs::remove_file(snapshot_path(data_dir, &snap.id)).is_ok() {
+        if !snap.id.starts_with("omniroute-backup-") {
+            continue;
+        }
+        let path = snapshot_path(data_dir, &snap.id);
+        let future_format = std::fs::symlink_metadata(&path)
+            .map(|meta| {
+                !meta.file_type().is_symlink() && meta.len() <= backup::MAX_UPLOAD_BYTES as u64
+            })
+            .unwrap_or(false)
+            && read_backup_capped(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|value| value.get("format_version").and_then(|v| v.as_u64()))
+                .is_some_and(|version| version > u64::from(FORMAT_VERSION));
+        if future_format {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
             removed.push(snap.id);
         }
     }
-    if snapshots.len() <= keep {
+    // Foreign files that happen to parse as a backup are not this
+    // store's to prune either, and must not consume keep slots.
+    let owned: Vec<Snapshot> = snapshots
+        .into_iter()
+        .filter(|snap| snap.id.starts_with("omniroute-backup-"))
+        .collect();
+    if owned.len() <= keep {
         return removed;
     }
-    for snap in snapshots.into_iter().skip(keep) {
+    for snap in owned.into_iter().skip(keep) {
         if std::fs::remove_file(snapshot_path(data_dir, &snap.id)).is_ok() {
             removed.push(snap.id);
         }
@@ -562,6 +596,33 @@ fn prune_snapshots(data_dir: &Path, keep: usize) -> Vec<String> {
 
 #[allow(clippy::result_large_err)]
 fn write_snapshot(data_dir: &Path, backup: &Backup) -> Result<Snapshot, ApiError> {
+    write_snapshot_with_cap(data_dir, backup, backup::MAX_UPLOAD_BYTES)
+}
+
+/// The snapshot store must never mint a backup its own restore
+/// path refuses: reads are capped at `MAX_UPLOAD_BYTES`, so a
+/// snapshot written over that cap is unrestorable success (and
+/// the create handler would then prune older, good snapshots
+/// behind it). Serialize and judge the exact bytes first;
+/// refusal happens before the directory, file, or any prune.
+#[allow(clippy::result_large_err)]
+fn write_snapshot_with_cap(
+    data_dir: &Path,
+    backup: &Backup,
+    cap: usize,
+) -> Result<Snapshot, ApiError> {
+    let text = serde_json::to_string_pretty(backup)
+        .map_err(|e| ApiError::new(500, format!("serialize backup: {e}")))?;
+    if text.len() > cap {
+        return Err(ApiError::new(
+            413,
+            format!(
+                "backup snapshot is {} bytes, over the {cap}-byte restore limit; \
+                 refusing to write an unrestorable snapshot",
+                text.len()
+            ),
+        ));
+    }
     let dir = snapshot_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| ApiError::new(500, format!("create backups dir: {e}")))?;
     // Snapshots can carry full credentials: the directory itself is
@@ -576,8 +637,6 @@ fn write_snapshot(data_dir: &Path, backup: &Backup) -> Result<Snapshot, ApiError
     }
 
     let id = new_snapshot_id(backup.created_at_ms);
-    let text = serde_json::to_string_pretty(backup)
-        .map_err(|e| ApiError::new(500, format!("serialize backup: {e}")))?;
     let path = snapshot_path(data_dir, &id);
     // Secrets in a full backup are world-sensitive; the helper writes 0600 and
     // renames atomically, matching every other store in the fork.
@@ -620,10 +679,25 @@ fn list_snapshots_detailed(data_dir: &Path) -> (Vec<Snapshot>, Vec<InvalidSnapsh
         let bytes = match read_backup_capped(&path) {
             Ok(bytes) => bytes,
             Err(e) => {
-                invalid.push(InvalidSnapshot { id, bytes: meta.len(), error: format!("unreadable: {e}") });
+                invalid.push(InvalidSnapshot {
+                    id,
+                    bytes: meta.len(),
+                    error: format!("unreadable: {e}"),
+                });
                 continue;
             }
         };
+        if bytes.len() > backup::MAX_UPLOAD_BYTES {
+            invalid.push(InvalidSnapshot {
+                id,
+                bytes: meta.len(),
+                error: format!(
+                    "oversize snapshot: grew past the {}-byte limit while reading",
+                    backup::MAX_UPLOAD_BYTES
+                ),
+            });
+            continue;
+        }
         // Same provenance gate as restore: unknown/duplicate
         // documents, inconsistent present/absent, unknown mode
         // and future format list as invalid, not as restorable
@@ -787,8 +861,28 @@ pub async fn create(
 /// and no cache between here and the operator's disk may keep a copy.
 #[allow(clippy::result_large_err)]
 fn download_response(backup: &Backup) -> Result<Response, ApiError> {
+    download_response_with_cap(backup, backup::MAX_UPLOAD_BYTES)
+}
+
+/// Same honesty gate as `write_snapshot`: every download variant
+/// (current export and snapshot download, full/redacted/filtered)
+/// hands out a restorable-format file, so a download over the
+/// restore cap is an unrestorable backup reported as success.
+/// Serialize and judge the exact bytes; refuse by name instead.
+#[allow(clippy::result_large_err)]
+fn download_response_with_cap(backup: &Backup, cap: usize) -> Result<Response, ApiError> {
     let text = serde_json::to_string_pretty(backup)
         .map_err(|e| ApiError::new(500, format!("serialize backup: {e}")))?;
+    if text.len() > cap {
+        return Err(ApiError::new(
+            413,
+            format!(
+                "backup download is {} bytes, over the {cap}-byte restore limit; \
+                 refusing to download an unrestorable backup",
+                text.len()
+            ),
+        ));
+    }
     let filename = backup::suggested_filename(backup);
     let mut resp = Response::new(axum::body::Body::from(text));
     let h = resp.headers_mut();
@@ -862,9 +956,11 @@ pub async fn export_current(
         .map_err(export_error)?;
     drop(writer_gate);
     // A full export carries every credential: the read itself is
-    // audited, like a key reveal.
+    // audited, like a key reveal. Audit only a download that
+    // actually happens (an over-cap refusal hands out nothing).
+    let resp = download_response(&backup)?;
     state.audit("backup.export", format!("full={full}"), true);
-    download_response(&backup)
+    Ok(resp)
 }
 
 
@@ -1780,11 +1876,12 @@ pub async fn get_snapshot(
         Some(documents) => backup.filtered(&documents).map_err(bad_request)?,
         None => backup,
     };
+    let resp = download_response(&backup)?;
     state.audit("backup.export", format!("snapshot id={id}"), true);
-    download_response(&backup)
+    Ok(resp)
 }
 
-/// `DELETE /v1/backup/{id}?force=1` — delete a snapshot.
+/// `DELETE /v1/backup/{id}` — delete a snapshot (no query options).
 #[allow(clippy::result_large_err)]
 pub async fn delete_snapshot(
     State(state): State<Arc<AppState>>,
@@ -1939,16 +2036,47 @@ mod corrupt_snapshot_tests {
         let backups = dir.path().join("backups");
         std::fs::create_dir_all(&backups).unwrap();
         std::fs::write(backups.join("omniroute-backup-bad.json"), "{nope").unwrap();
+        // Foreign and future-format files are listed, never reaped.
+        std::fs::write(backups.join("foreign.json"), "{nope").unwrap();
+        std::fs::write(
+            backups.join("omniroute-backup-future.json"),
+            r#"{"format_version":999}"#,
+        )
+        .unwrap();
+        // A complete future-format snapshot parses as a Backup but
+        // is not restorable here; a foreign file that parses is
+        // not this store's to prune. Both are older than the one
+        // owned valid snapshot, so keep=1 must still spare them.
+        std::fs::write(
+            backups.join("omniroute-backup-future-full.json"),
+            r#"{"format_version":999,"mode":"full","created_at_ms":1000,"app_version":"99","files":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            backups.join("foreign-valid.json"),
+            r#"{"format_version":2,"mode":"full","created_at_ms":2000,"app_version":"x","files":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            backups.join("omniroute-backup-owned.json"),
+            r#"{"format_version":2,"mode":"full","created_at_ms":3000,"app_version":"x","files":[]}"#,
+        )
+        .unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", backups.join("omniroute-backup-link.json"))
             .unwrap();
         let (valid, invalid) = list_snapshots_detailed(dir.path());
-        assert!(valid.is_empty());
-        assert_eq!(invalid.len(), if cfg!(unix) { 2 } else { 1 }, "{invalid:?}");
+        assert_eq!(valid.len(), 2, "{valid:?}");
+        assert_eq!(invalid.len(), if cfg!(unix) { 5 } else { 4 }, "{invalid:?}");
         assert!(invalid.iter().all(|s| !s.error.is_empty()));
-        let removed = prune_snapshots(dir.path(), 10);
-        assert_eq!(removed.len(), invalid.len());
+        let removed = prune_snapshots(dir.path(), 1);
+        assert_eq!(removed.len(), if cfg!(unix) { 2 } else { 1 }, "{removed:?}");
         assert!(!backups.join("omniroute-backup-bad.json").exists());
+        assert!(backups.join("foreign.json").exists());
+        assert!(backups.join("foreign-valid.json").exists());
+        assert!(backups.join("omniroute-backup-owned.json").exists());
+        assert!(backups.join("omniroute-backup-future.json").exists());
+        assert!(backups.join("omniroute-backup-future-full.json").exists());
         #[cfg(unix)]
         assert!(std::path::Path::new("/etc/passwd").exists(), "symlink target untouched");
     }
@@ -1968,6 +2096,51 @@ mod corrupt_snapshot_tests {
         let err = read_backup_capped(&huge).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("over the"), "{err}");
+    }
+
+    #[test]
+    fn write_snapshot_refuses_over_restore_cap_without_touching_store() {
+        // Eli backup BLOCK: create/pre-restore could mint a
+        // snapshot over the 512 MiB restore cap and report
+        // success; create would then prune good snapshots
+        // behind the unrestorable one. Small injected cap so
+        // the test never allocates the real limit.
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let good = backups.join("omniroute-backup-good.json");
+        std::fs::write(&good, "{}").unwrap();
+        let backup = Backup {
+            format_version: FORMAT_VERSION,
+            mode: "full".into(),
+            created_at_ms: 1_700_000_000_000,
+            app_version: "x".repeat(4096),
+            files: vec![],
+            history_db: None,
+            complete: true,
+            envelope_warnings: Vec::new(),
+        };
+        let err = write_snapshot_with_cap(dir.path(), &backup, 1024).unwrap_err();
+        assert_eq!(err.status, 413, "{}", err.message);
+        assert!(
+            err.message.contains("over the 1024-byte restore limit")
+                && err.message.contains("unrestorable"),
+            "{}",
+            err.message
+        );
+        // No partial/new file, and the pre-existing good
+        // snapshot is untouched (prune is never reached:
+        // create propagates this error before pruning).
+        let names: Vec<String> = std::fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["omniroute-backup-good.json".to_string()]);
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "{}");
+        // At/under the cap the same backup writes normally.
+        let snap = write_snapshot_with_cap(dir.path(), &backup, usize::MAX).unwrap();
+        assert!(backups.join(&snap.id).exists());
+        assert!(snap.bytes > 1024);
     }
 }
 
@@ -2146,6 +2319,37 @@ mod block4_snapshot_provenance_tests {
             .to_str()
             .unwrap()
             .contains("-full.json"));
+    }
+
+    #[test]
+    fn download_refuses_over_restore_cap_by_name() {
+        // Residual of Eli's backup BLOCK: the download choke
+        // point (current export + snapshot download, every
+        // full/redacted/filtered variant) handed out files
+        // over the restore cap as success. Small injected cap
+        // so the test never allocates the real limit.
+        let backup = Backup {
+            format_version: FORMAT_VERSION,
+            mode: "full".into(),
+            created_at_ms: 1_700_000_000_000,
+            app_version: "x".repeat(4096),
+            files: vec![],
+            history_db: None,
+            complete: true,
+            envelope_warnings: Vec::new(),
+        };
+        let err = download_response_with_cap(&backup, 1024)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.status, 413, "{}", err.message);
+        assert!(
+            err.message.contains("over the 1024-byte restore limit")
+                && err.message.contains("unrestorable"),
+            "{}",
+            err.message
+        );
+        // At/under the cap the same backup downloads normally.
+        assert!(download_response_with_cap(&backup, usize::MAX).is_ok());
     }
 }
 
@@ -2934,5 +3138,71 @@ mod block6_tests {
             state.secret_redaction.document()["enabled"],
             serde_json::json!(true)
         );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_read_tests {
+    use super::*;
+
+    #[test]
+    fn oversize_snapshot_is_refused_and_unlisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = snapshot_dir(dir.path());
+        std::fs::create_dir_all(&backups).unwrap();
+        // Sparse: over the cap on stat, without writing 96 MiB of fixture.
+        // Owned name, so prune's future-format check is exercised too.
+        let huge_id = "omniroute-backup-huge.json";
+        let huge = std::fs::File::create(backups.join(huge_id)).unwrap();
+        huge.set_len(backup::MAX_UPLOAD_BYTES as u64 + 1).unwrap();
+        drop(huge);
+
+        let err = load_snapshot(dir.path(), huge_id).unwrap_err();
+        assert_eq!(err.status, 413, "{}", err.message);
+        assert!(err.message.contains("over the"), "{}", err.message);
+
+        // Unlisted as a restorable snapshot; named invalid instead
+        // of invisible, with its true size, like a corrupt entry.
+        let (valid, invalid) = list_snapshots_detailed(dir.path());
+        assert!(valid.is_empty(), "{valid:?}");
+        assert_eq!(invalid.len(), 1, "{invalid:?}");
+        assert_eq!(invalid[0].id, huge_id);
+        assert_eq!(invalid[0].bytes, backup::MAX_UPLOAD_BYTES as u64 + 1);
+        assert!(
+            invalid[0].error.contains("over the"),
+            "{}",
+            invalid[0].error
+        );
+
+        // A normal snapshot still lists and loads (provenance gate
+        // included: load refuses provenance-invalid snapshots).
+        let snap = write_snapshot(
+            dir.path(),
+            &Backup {
+                format_version: FORMAT_VERSION,
+                mode: "redacted".to_string(),
+                created_at_ms: 1,
+                app_version: "test".to_string(),
+                files: vec![],
+                history_db: None,
+                complete: false,
+                envelope_warnings: Vec::new(),
+            },
+        )
+        .unwrap();
+        let (valid, invalid) = list_snapshots_detailed(dir.path());
+        assert_eq!(valid.len(), 1, "{valid:?}");
+        assert_eq!(invalid.len(), 1, "{invalid:?}");
+        assert_eq!(
+            load_snapshot(dir.path(), &snap.id).unwrap().mode,
+            "redacted"
+        );
+
+        // Prune reaps the oversize owned entry through the same
+        // capped read, and spares the valid snapshot.
+        let removed = prune_snapshots(dir.path(), 1);
+        assert_eq!(removed, vec![huge_id.to_string()]);
+        assert!(!backups.join(huge_id).exists());
+        assert!(backups.join(&snap.id).exists());
     }
 }

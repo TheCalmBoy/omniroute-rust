@@ -110,7 +110,7 @@ pub(crate) fn load_onboarding_provenance(
     data_dir: &std::path::Path,
 ) -> (OnboardingProvenance, Option<String>) {
     let path = data_dir.join(ONBOARDING_PROVENANCE_FILE);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match crate::read_regular_file_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (BTreeMap::new(), None),
         Err(e) => {
@@ -122,28 +122,40 @@ pub(crate) fn load_onboarding_provenance(
         }
     };
     let parsed: Result<Value, _> = serde_json::from_str(&text);
-    let mut out = BTreeMap::new();
-    match parsed {
-        Ok(value) if value.get("schemaVersion").and_then(Value::as_u64) == Some(1) => {
-            if let Some(connections) = value.get("connections").and_then(Value::as_object) {
-                for (id, entry) in connections {
-                    if let (Some(catalog), Some(connection)) = (
-                        entry.get("catalogProvider").and_then(Value::as_str),
-                        entry.get("connectionProvider").and_then(Value::as_str),
-                    ) {
-                        out.insert(
-                            id.clone(),
-                            ProvenanceEntry {
-                                catalog_provider: catalog.to_string(),
-                                connection_provider: connection.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-            (out, None)
+    // Shape-strict like the backup validator: a schema-1 document
+    // whose `connections` is missing/not an object, or with an
+    // entry missing its provider strings, is corrupt — it must
+    // not read as empty provenance that the next update silently
+    // overwrites without quarantine. Unknown fields still load,
+    // so the persist guard can name and refuse them.
+    let valid = parsed.ok().and_then(|value| {
+        if value.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
+            return None;
         }
-        _ => {
+        let connections = value.get("connections")?.as_object()?;
+        let mut out = BTreeMap::new();
+        for (id, entry) in connections {
+            let catalog = entry
+                .get("catalogProvider")
+                .and_then(Value::as_str)
+                .filter(|v| !v.trim().is_empty())?;
+            let connection = entry
+                .get("connectionProvider")
+                .and_then(Value::as_str)
+                .filter(|v| !v.trim().is_empty())?;
+            out.insert(
+                id.clone(),
+                ProvenanceEntry {
+                    catalog_provider: catalog.to_string(),
+                    connection_provider: connection.to_string(),
+                },
+            );
+        }
+        Some(out)
+    });
+    match valid {
+        Some(out) => (out, None),
+        None => {
             crate::quarantine_corrupt_state(
                 &path,
                 "onboarding provenance unparsable or unsupported schema",
@@ -166,6 +178,40 @@ pub(crate) fn save_onboarding_provenance(
     data_dir: &std::path::Path,
     provenance: &OnboardingProvenance,
 ) -> Result<(), String> {
+    // Unknown/future fields on disk (top level or inside a
+    // connection entry) would be dropped by this typed rewrite;
+    // refuse instead, like the sibling stores (GAP6 G2). The
+    // onboarding caller rolls the connection back on this error,
+    // and the load-modify-save map is discarded unpublished.
+    let unknown = crate::unknown_object_fields(
+        &data_dir.join(ONBOARDING_PROVENANCE_FILE),
+        |document, report| {
+            crate::report_unknown_keys(
+                document,
+                "",
+                &["schemaVersion", "connections"],
+                &mut *report,
+            );
+            if let Some(connections) = document.get("connections").and_then(|v| v.as_object()) {
+                for entry in connections.values() {
+                    if let Some(entry) = entry.as_object() {
+                        crate::report_unknown_keys(
+                            entry,
+                            "connections",
+                            &["catalogProvider", "connectionProvider"],
+                            &mut *report,
+                        );
+                    }
+                }
+            }
+        },
+    );
+    if !unknown.is_empty() {
+        return Err(crate::unknown_fields_persist_error(
+            ONBOARDING_PROVENANCE_FILE,
+            &unknown,
+        ));
+    }
     let connections: Map<String, Value> = provenance
         .iter()
         .map(|(id, entry)| {
@@ -879,6 +925,120 @@ mod tests {
         provenance.get_mut("c1").unwrap().catalog_provider = "other".to_string();
         assert!(!owned_connection_match(&provider, &fallback, &provenance));
     }
+
+    #[test]
+    fn provenance_persist_preserves_unknown_fields_instead_of_dropping_them() {
+        // Unknown/future fields (top level or inside an entry): a
+        // save must refuse and leave the file byte-identical,
+        // like the sibling stores.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ONBOARDING_PROVENANCE_FILE);
+        let stored = r#"{"schemaVersion":1,"connections":{"c1":{"catalogProvider":"seek","connectionProvider":"seek-free","future_entry":1}},"future_top_field":1}"#;
+        std::fs::write(&path, stored).unwrap();
+        let err = update_onboarding_provenance(dir.path(), |provenance| {
+            provenance.insert(
+                "c2".to_string(),
+                ProvenanceEntry {
+                    catalog_provider: "other".to_string(),
+                    connection_provider: "other-free".to_string(),
+                },
+            );
+            (true, ())
+        })
+        .unwrap_err();
+        for label in ["future_top_field", "connections.future_entry"] {
+            assert!(err.contains(label), "{label} missing from {err}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        let (provenance, warning) = load_onboarding_provenance(dir.path());
+        assert!(warning.is_none());
+        assert_eq!(provenance.len(), 1, "refused add unpublished");
+        // A known-only document persists.
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"connections":{"c1":{"catalogProvider":"seek","connectionProvider":"seek-free"}}}"#,
+        )
+        .unwrap();
+        update_onboarding_provenance(dir.path(), |provenance| {
+            provenance.insert(
+                "c2".to_string(),
+                ProvenanceEntry {
+                    catalog_provider: "other".to_string(),
+                    connection_provider: "other-free".to_string(),
+                },
+            );
+            (true, ())
+        })
+        .unwrap();
+        let (provenance, warning) = load_onboarding_provenance(dir.path());
+        assert!(warning.is_none());
+        assert_eq!(provenance.len(), 2);
+    }
+
+    #[test]
+    fn malformed_provenance_shapes_are_quarantined_not_overwritten() {
+        // A schema-1 document with a malformed `connections`
+        // shape is corrupt, like the backup validator treats it:
+        // it must not read as empty provenance that the next
+        // update silently overwrites. The update is refused, the
+        // original is quarantined byte-for-byte, and only then
+        // can a fresh document be written.
+        for stored in [
+            r#"{"schemaVersion":1,"connections":[]}"#,
+            r#"{"schemaVersion":1}"#,
+            r#"{"schemaVersion":1,"connections":{"c1":"seek"}}"#,
+            r#"{"schemaVersion":1,"connections":{"c1":{"catalogProvider":"seek"}}}"#,
+            r#"{"schemaVersion":1,"connections":{"c1":{"catalogProvider":"","connectionProvider":"seek-free"}}}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(ONBOARDING_PROVENANCE_FILE);
+            std::fs::write(&path, stored).unwrap();
+            let err = update_onboarding_provenance(dir.path(), |provenance| {
+                provenance.insert(
+                    "c2".to_string(),
+                    ProvenanceEntry {
+                        catalog_provider: "other".to_string(),
+                        connection_provider: "other-free".to_string(),
+                    },
+                );
+                (true, ())
+            })
+            .unwrap_err();
+            assert!(err.contains("ignored"), "{stored}: {err}");
+            assert!(!path.exists(), "{stored}: original quarantined, not overwritten");
+            let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".corrupt-")
+                })
+                .collect();
+            assert_eq!(quarantined.len(), 1, "{stored}");
+            assert_eq!(
+                std::fs::read_to_string(quarantined[0].path()).unwrap(),
+                stored,
+                "{stored}: quarantine preserves the original bytes"
+            );
+            update_onboarding_provenance(dir.path(), |provenance| {
+                provenance.insert(
+                    "c2".to_string(),
+                    ProvenanceEntry {
+                        catalog_provider: "other".to_string(),
+                        connection_provider: "other-free".to_string(),
+                    },
+                );
+                (true, ())
+            })
+            .unwrap();
+            let (provenance, warning) = load_onboarding_provenance(dir.path());
+            assert!(warning.is_none());
+            assert_eq!(provenance.len(), 1);
+        }
+    }
+
     #[test]
     fn concurrent_provenance_adds_all_survive() {
         let dir = tempfile::tempdir().unwrap();

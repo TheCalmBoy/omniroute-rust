@@ -122,6 +122,24 @@ fn derived_default(provider: &str) -> String {
     crate::registry::short_provider_slug(provider).to_string()
 }
 
+/// [`ProviderPrefixStore::default_prefix`] without the store: the
+/// derivation reads only catalogue/alias tables, so a snapshot
+/// index can judge a provider outside its known set identically.
+fn default_prefix_of(provider: &str) -> String {
+    let derived = derived_default(provider);
+    let collides = is_reserved(&derived)
+        || (catalogue_defaults().contains_key(&derived) && derived != provider)
+        || catalogue_by_prefix()
+            .get(&derived)
+            .is_some_and(|owner| owner != provider)
+        || crate::registry::resolve_provider_alias(&derived)
+            .is_some_and(|canonical| canonical != provider);
+    if derived != provider && collides {
+        return provider.to_string();
+    }
+    derived
+}
+
 /// A prefix is one model-string token: alphanumerics (either case; TS
 /// prefixes like `DPSK` are uppercase) plus
 /// `.`/`_`/`-` inside, never a slash (that is the separator), never
@@ -215,7 +233,7 @@ impl ProviderPrefixStore {
     }
 
     pub fn reload(&self) {
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => match serde_json::from_str::<BTreeMap<String, String>>(&text) {
                 Ok(value) => {
                     *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = value;
@@ -249,18 +267,7 @@ impl ProviderPrefixStore {
     /// static alias, or a reserved name cannot route to this provider,
     /// so the honest default is the full id (customisable as usual).
     pub fn default_prefix(&self, provider: &str) -> String {
-        let derived = derived_default(provider);
-        let collides = is_reserved(&derived)
-            || (catalogue_defaults().contains_key(&derived) && derived != provider)
-            || catalogue_by_prefix()
-                .get(&derived)
-                .is_some_and(|owner| owner != provider)
-            || crate::registry::resolve_provider_alias(&derived)
-                .is_some_and(|canonical| canonical != provider);
-        if derived != provider && collides {
-            return provider.to_string();
-        }
-        derived
+        default_prefix_of(provider)
     }
 
     /// Default prefix taking the live provider set into account: when
@@ -343,6 +350,16 @@ impl ProviderPrefixStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(provider)
+    }
+
+    /// Snapshot index for a batch of prefix queries against one
+    /// known-provider set (the provider catalog asks prefix +
+    /// default + custom per row; each answer rescanned `known`
+    /// re-deriving every other provider's default, and re-locked
+    /// the overrides map). Overrides and known defaults are read
+    /// once here; verdicts match the per-query methods exactly.
+    pub fn prefix_index(&self, known: &[String]) -> ProviderPrefixIndex {
+        ProviderPrefixIndex::new(self.overrides(), known)
     }
 
     /// Resolve a model-string prefix token to a provider id, in the
@@ -525,6 +542,76 @@ impl ProviderPrefixStore {
                 })
             })
             .collect()
+    }
+}
+
+/// Batch view built by [`ProviderPrefixStore::prefix_index`].
+pub struct ProviderPrefixIndex {
+    overrides: BTreeMap<String, String>,
+    /// Known provider -> its derived default, derived once.
+    defaults: HashMap<String, String>,
+    /// Derived default -> (first known owner, another distinct
+    /// known owner also derives it). Ambiguity in
+    /// `default_prefix_known` is "some other known provider
+    /// derives the same slug", which is exactly: an owner other
+    /// than the queried provider exists.
+    owners: HashMap<String, (String, bool)>,
+}
+
+impl ProviderPrefixIndex {
+    fn new(overrides: BTreeMap<String, String>, known: &[String]) -> Self {
+        let mut defaults: HashMap<String, String> = HashMap::new();
+        let mut owners: HashMap<String, (String, bool)> = HashMap::new();
+        for provider in known {
+            if defaults.contains_key(provider) {
+                continue;
+            }
+            let derived = default_prefix_of(provider);
+            match owners.get_mut(&derived) {
+                Some((_, multiple)) => *multiple = true,
+                None => {
+                    owners.insert(derived.clone(), (provider.clone(), false));
+                }
+            }
+            defaults.insert(provider.clone(), derived);
+        }
+        Self {
+            overrides,
+            defaults,
+            owners,
+        }
+    }
+
+    /// [`ProviderPrefixStore::default_prefix_known`] against the
+    /// snapshot. A provider outside the known set derives on the
+    /// spot (catalogue tables only) and is judged against the
+    /// known owners, exactly as the per-query scan judged it.
+    pub fn default_prefix(&self, provider: &str) -> String {
+        let derived = match self.defaults.get(provider) {
+            Some(derived) => derived.clone(),
+            None => default_prefix_of(provider),
+        };
+        if derived != provider {
+            if let Some((owner, multiple)) = self.owners.get(&derived) {
+                if *multiple || owner != provider {
+                    return provider.to_string();
+                }
+            }
+        }
+        derived
+    }
+
+    /// [`ProviderPrefixStore::prefix_for_known`] against the snapshot.
+    pub fn prefix_for(&self, provider: &str) -> String {
+        self.overrides
+            .get(provider)
+            .cloned()
+            .unwrap_or_else(|| self.default_prefix(provider))
+    }
+
+    /// [`ProviderPrefixStore::is_custom`] against the snapshot.
+    pub fn is_custom(&self, provider: &str) -> bool {
+        self.overrides.contains_key(provider)
     }
 }
 

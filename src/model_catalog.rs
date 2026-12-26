@@ -937,7 +937,7 @@ pub fn cache_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 /// Load the on-disk cache. Returns the index and its fetch timestamp.
 pub fn load_disk(path: &std::path::Path) -> Option<(Index, u128)> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::read_regular_file_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {

@@ -585,6 +585,17 @@ pub struct ProviderCredentials {
         alias = "requiresPlainStringContent"
     )]
     pub requires_plain_string_content: bool,
+    /// Explicit opt-in to dial an internal/loopback `base_url` on the
+    /// config/env credential lane, mirroring the managed connection's
+    /// `allowInternal`. Absent/false keeps the literal-internal dial
+    /// gate closed; without this field a config-lane loopback base
+    /// could never be probed deliberately.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "allowInternal"
+    )]
+    pub allow_internal: Option<bool>,
 }
 
 impl std::fmt::Debug for ProviderTuning {

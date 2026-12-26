@@ -184,12 +184,26 @@
   // actually reported. A learned ceiling or observed floor is real
   // information but it is not a remaining reading, so it gets its own
   // bucket — "8 reporting · 8 unknown" was self-contradictory.
-  const acctHasRemaining = (r) => r.windows.some((w) => w.remaining != null || w.pct != null)
-    || r.balance != null || r.sharedBalance != null;
-  const acctLearnedOnly = (r) => !acctHasRemaining(r) && r.windows.length > 0;
   const acctExcluded = (r) => r.enabled === false || r.hasKey === false
     || ['disabled', 'no-credential', 'not-connected'].includes(r.providerVerdict)
     || ['disabled', 'no-credential', 'not-connected'].includes(r.verdict);
+  // Disabled/keyless accounts cannot spend: like the cutoff sums and
+  // the backend severity, their stale windows/balance must not paint
+  // health or add capacity to provider totals. Rows with no
+  // provider-quotas entry (upstream-only, synthetic) stay eligible.
+  const rowEligible = (row) => !acctExcluded(row);
+  // A window whose reset instant already passed is history, not a
+  // current reading: its percent must not paint health or sum. The
+  // anchor trust rule only covers upstream readings (same UTC day,
+  // reset at next midnight); subscription/account windows pass
+  // through with whatever reset upstream reported. No reset
+  // reported = unknown expiry, stays eligible — never invented.
+  const windowCurrent = (w) => !(w.resetsAtMs > 0 && w.resetsAtMs <= Date.now());
+  const acctHasRemaining = (r) => r.windows.some((w) => windowCurrent(w)
+      && (w.remaining != null || w.pct != null))
+    || r.balance != null || r.sharedBalance != null;
+  const acctLearnedOnly = (r) => !acctHasRemaining(r)
+    && r.windows.some(windowCurrent);
 
   function quotaCounts() {
     const counts = { total: 0, critical: 0, warning: 0, healthy: 0, unknown: 0,
@@ -577,7 +591,7 @@
     // they are excluded from severity entirely — no critical/healthy
     // chip from a stale window, no severity-filter match, no worst-%
     // driving the tile. Their own chip says why.
-    if (acctExcluded(row) || row.severity === 'disabled') {
+    if (!rowEligible(row) || row.severity === 'disabled') {
       row.worst = null;
       row.health = 'disabled';
       return row.health;
@@ -590,7 +604,7 @@
     }
     // Learned windows are estimates with possibly no ceiling: they
     // never mint critical/warning/healthy on their own.
-    const pcts = row.windows.filter((w) => !w.learned).map((w) => w.pct != null ? w.pct
+    const pcts = row.windows.filter((w) => !w.learned && windowCurrent(w)).map((w) => w.pct != null ? w.pct
       : w.remaining === 0 ? 0 : null).filter((v) => v != null);
     row.worst = pcts.length ? Math.min(...pcts) : null;
     let sev = row.severity && row.severity !== 'unknown' ? row.severity : null;
@@ -599,7 +613,7 @@
     // "unknown" just because they report no windows.
     const bal = row.balance != null ? Number(row.balance)
       : row.sharedBalance != null ? Number(row.sharedBalance) : null;
-    if (sev === 'healthy' && !row.windows.length && !(Number(row.cutoff) > 0)
+    if (sev === 'healthy' && !row.windows.some(windowCurrent) && !(Number(row.cutoff) > 0)
       && !(bal != null && Number.isFinite(bal))) sev = null;
     if (!sev && bal != null && Number.isFinite(bal)) {
       sev = bal <= 0 ? 'critical' : 'healthy';
@@ -766,7 +780,7 @@
             .join(', ') : null });
       }
     }
-    const balanceCredSeen = new Set();
+    const balanceCredOwner = new Map();
     for (const a of upstream) {
       const providers = Array.isArray(a.providers) ? a.providers.filter(Boolean) : [];
       const provider = providers[0] || 'other';
@@ -859,11 +873,23 @@
         if (a.balance != null) {
           // Sum-owner gets balance; other rows on the same credential
           // get sharedBalance for display only, so the provider sum
-          // counts the money once.
-          const credSeen = a.credential && balanceCredSeen.has(a.credential);
-          if ((!shared || row === rows[0]) && !credSeen) row.balance = a.balance;
-          else row.sharedBalance = a.balance;
-          if (a.credential) balanceCredSeen.add(a.credential);
+          // counts the money once. The owner must be an account that
+          // can spend it: a disabled/keyless owner would drop shared
+          // money from the sum while an enabled sibling can use it,
+          // so ownership moves to an eligible row when one appears.
+          const owner = rows.find(rowEligible) || rows[0];
+          const prevOwner = a.credential
+            ? balanceCredOwner.get(a.credential) : null;
+          if (row === owner && !prevOwner) {
+            row.balance = a.balance;
+            if (a.credential) balanceCredOwner.set(a.credential, row);
+          } else if (row === owner && prevOwner && prevOwner !== row
+              && !rowEligible(prevOwner) && rowEligible(row)) {
+            prevOwner.sharedBalance = prevOwner.balance;
+            delete prevOwner.balance;
+            row.balance = a.balance;
+            balanceCredOwner.set(a.credential, row);
+          } else row.sharedBalance = a.balance;
         }
         if (a.manualBalance != null) row.manualBalance = a.manualBalance;
         if (a.currency) row.currency = a.currency;
@@ -925,7 +951,10 @@
           g.cooling++;
           g.maxCooldown = Math.max(g.maxCooldown, Number(row.cooldownMs));
         }
-        for (const w of row.windows) {
+        // Disabled/keyless windows are not spendable capacity; a
+        // shared credential still sums once via its eligible rows.
+        if (!rowEligible(row)) continue;
+        for (const w of row.windows.filter(windowCurrent)) {
           // Free and paid never sum together: the bucket is part of the
           // combined key, so a free lane and a paid balance/window on the
           // same provider stay separate lines. Bucket is per window,
@@ -1126,7 +1155,7 @@
     // Upstream readings name only reporting accounts; the rest of the
     // provider is no-reading, not zero (Cloudflare: 6 of 30 reporting).
     if (g && c.source === 'upstream reading') {
-      noReading += Math.max(0, g.rows.filter((r) => !r.synthetic).length - c.accounts);
+      noReading += Math.max(0, g.rows.filter((r) => !r.synthetic && rowEligible(r)).length - c.accounts);
     }
     const notes = [
       c.accounts > 1 && c.lowest != null && numeric && Math.round(c.lowest) !== Math.round(pct ?? -1)
@@ -1186,7 +1215,7 @@
 
   // A money cap window already shows the balance beside it (balance
   // is the cap's remaining): showing both doubles the same money.
-  const rowCapCovers = (r, cur) => r.windows.some((w) => isMoneyUnit(w.unit, w.name)
+  const rowCapCovers = (r, cur) => r.windows.some((w) => windowCurrent(w) && isMoneyUnit(w.unit, w.name)
     && (String(w.unit).toUpperCase() === cur
       || (['CREDITS', 'CREDIT'].includes(String(w.unit).toUpperCase())
         && cur === 'USD')));
@@ -1223,20 +1252,23 @@
     const balances = new Map();
     let balanceRows = 0;
     for (const r of g.rows) {
+      if (!rowEligible(r)) continue;
       if (r.balance == null || !Number.isFinite(Number(r.balance))) continue;
       const cur = String(r.currency || 'USD').toUpperCase();
       if (rowCapCovers(r, cur)) continue;
       balances.set(cur, (balances.get(cur) || 0) + Number(r.balance));
       balanceRows++;
     }
-    const tier = (g.rows.find((r) => r.tier === 'free' || r.tier === 'paid') || {}).tier || '';
+    const tier = (g.rows.find((r) => rowEligible(r)
+      && (r.tier === 'free' || r.tier === 'paid')) || {}).tier || '';
     for (const [cur, total] of balances) {
       lines.push({ label: 'Balance', sub: 'reporting · no total',
         left: fmtMoney(total, cur),
         tail: 'left' + (balanceRows > 1 ? ' · sum of ' + balanceRows + ' accounts' : ''),
         pct: null, order: 35, bucket: tier === 'free' ? 'free' : 'paid', balance: true });
     }
-    const manualRow = g.rows.find((r) => (r.manualBalance != null ? r.manualBalance : r.overrideBalance) != null);
+    const manualRow = g.rows.find((r) => rowEligible(r)
+      && (r.manualBalance != null ? r.manualBalance : r.overrideBalance) != null);
     const manualVal = manualRow
       ? Number(manualRow.manualBalance != null ? manualRow.manualBalance : manualRow.overrideBalance) : null;
     const upstreamTotal = [...balances.values()].reduce((a, b) => a + b, 0)
@@ -1251,7 +1283,7 @@
         pct: null, order: 36, bucket: tier === 'free' ? 'free' : 'paid', balance: true });
     }
     if (balances.size) {
-      const unknownBal = g.rows.filter((r) => r.balance == null
+      const unknownBal = g.rows.filter((r) => rowEligible(r) && r.balance == null
         && r.sharedBalance == null && !r.windows.length && !r.synthetic).length;
       if (unknownBal) {
         lines.push({ label: 'Balance unknown', sub: 'no reading',
@@ -1362,7 +1394,7 @@
       r.hasKey === false ? 'no key' : null,
       r.enabled === false ? 'disabled' : null,
       r.note || null].filter(Boolean).join(' · ');
-    const lines = r.windows.map(acctLine);
+    const lines = r.windows.filter(windowCurrent).map(acctLine);
     const balShown = r.balance != null ? r.balance : r.sharedBalance;
     if (balShown != null && Number.isFinite(Number(balShown))
         && !rowCapCovers(r, String(r.currency || 'USD').toUpperCase())) {
@@ -1373,7 +1405,7 @@
         left: fmtMoney(balShown, r.currency), tail: 'left', pct: null, order: 35, bucket: '' });
     }
     const manualVal = r.manualBalance != null ? r.manualBalance : r.overrideBalance;
-    const capRem = r.windows.find((w) => isMoneyUnit(w.unit, w.name)
+    const capRem = r.windows.find((w) => windowCurrent(w) && isMoneyUnit(w.unit, w.name)
       && w.remaining != null);
     if (manualVal != null && manualVal !== balShown
         && (!capRem || Number(manualVal) !== capRem.remaining)) {

@@ -11,11 +11,12 @@ use super::schema_guard::{
     inject_empty_reasoning_content_in_place, inject_omission_sentinel_in_place,
     inject_optional_enum_omission_for_tools_in_place,
     inject_optional_string_omission_for_tools_in_place,
-    normalize_claude_request_tool_schemas_in_place, normalize_claude_tool_input_schema,
+    normalize_claude_request_tool_schemas_in_place,
+    normalize_claude_tool_input_schema_in_place,
     normalize_request_for_wire_in_place, normalize_request_tool_schemas_in_place,
     sanitize_tool_description_in_place, sanitize_tool_id, should_inject_null_omission,
-    should_inject_string_null_omission, widen_property_for_null_omission,
-    widen_string_property_for_null_omission,
+    should_inject_string_null_omission, widen_property_for_null_omission_in_place,
+    widen_string_property_for_null_omission_in_place,
 };
 use serde_json::{json, Value};
 
@@ -46,6 +47,11 @@ fn sanitize_tool_descriptions(tools: &Value) -> Value {
     }
     out
 }
+fn normalize_claude_tool_input_schema(schema: &Value) -> Value {
+    let mut out = schema.clone();
+    normalize_claude_tool_input_schema_in_place(&mut out);
+    out
+}
 fn normalize_request_tool_schemas(body: &Value) -> Value {
     let mut out = body.clone();
     normalize_request_tool_schemas_in_place(&mut out);
@@ -56,7 +62,7 @@ fn inject_optional_enum_omission_sentinel(schema: &Value) -> Value {
     inject_omission_sentinel_in_place(
         &mut out,
         should_inject_null_omission,
-        widen_property_for_null_omission,
+        widen_property_for_null_omission_in_place,
     );
     out
 }
@@ -65,7 +71,7 @@ fn inject_optional_string_omission_sentinel(schema: &Value) -> Value {
     inject_omission_sentinel_in_place(
         &mut out,
         should_inject_string_null_omission,
-        widen_string_property_for_null_omission,
+        widen_string_property_for_null_omission_in_place,
     );
     out
 }
@@ -129,6 +135,46 @@ fn oversized_size_limits_keep_the_string() {
     let schema = json!({"maxItems": "9007199254740992"});
     let result = coerce_schema_numeric_fields(&schema);
     assert_eq!(result["maxItems"], json!("9007199254740992"));
+}
+
+/// `minProperties`/`maxProperties` are in `SIZE_LIMIT_FIELDS` and coerce
+/// like their `minItems`/`maxItems` siblings, safe-integer guard included.
+#[test]
+fn property_count_limits_coerce_like_other_size_limits() {
+    let schema = json!({
+        "type": "object",
+        "minProperties": "1",
+        "maxProperties": "4",
+        "properties": {
+            "nested": {"type": "object", "minProperties": "0", "maxProperties": "2"}
+        }
+    });
+    let result = coerce_schema_numeric_fields(&schema);
+    assert_eq!(result["minProperties"], json!(1));
+    assert_eq!(result["maxProperties"], json!(4));
+    assert_eq!(result["properties"]["nested"]["minProperties"], json!(0));
+    assert_eq!(result["properties"]["nested"]["maxProperties"], json!(2));
+
+    for field in ["minProperties", "maxProperties"] {
+        let oversized = json!({field: "9007199254740992"});
+        assert_eq!(
+            coerce_schema_numeric_fields(&oversized),
+            oversized,
+            "{field} beyond MAX_SAFE_INTEGER must keep its string"
+        );
+        let non_numeric = json!({field: "many"});
+        assert_eq!(
+            coerce_schema_numeric_fields(&non_numeric),
+            non_numeric,
+            "non-numeric {field} must pass through unchanged"
+        );
+        let already_numeric = json!({field: 3});
+        assert_eq!(
+            coerce_schema_numeric_fields(&already_numeric),
+            already_numeric,
+            "numeric {field} must pass through unchanged"
+        );
+    }
 }
 
 /// `translated Codex tools coerce contains counts and strip defaults`.
@@ -448,6 +494,56 @@ fn claude_all_of_merges_required_first_occurrence_wins() {
     assert_eq!(out["properties"]["c"], json!({}));
 }
 
+/// Wide `required` lists merge in first-occurrence order with duplicates
+/// dropped — the dedup is a hash lookup now, not a rescan of everything
+/// emitted so far (quadratic at this width before).
+#[test]
+fn claude_all_of_wide_required_merge_keeps_order_and_dedups() {
+    let names = |range: std::ops::Range<usize>| -> Vec<Value> {
+        range.map(|i| json!(format!("r{i}"))).collect()
+    };
+    let schema = json!({
+        "allOf": [
+            {"type": "object", "properties": {}, "required": names(0..20_000)},
+            {"type": "object", "properties": {}, "required": names(10_000..30_000)}
+        ],
+        "required": ["root"]
+    });
+    let out = normalize_claude_tool_input_schema(&schema);
+    let required = out["required"].as_array().unwrap();
+    assert_eq!(required.len(), 30_001);
+    assert_eq!(required[0], json!("root"));
+    assert_eq!(required[1], json!("r0"));
+    assert_eq!(required[20_000], json!("r19999"));
+    assert_eq!(required[30_000], json!("r29999"));
+}
+
+/// A required name at the very end of a wide `required` list still blocks
+/// omission widening, and optional siblings still widen — membership is
+/// a set built once per schema, not a per-property rescan.
+#[test]
+fn omission_wide_required_membership_still_exact() {
+    let mut properties = serde_json::Map::new();
+    for i in 0..20_000 {
+        properties.insert(format!("p{i}"), json!({"type": "string"}));
+    }
+    properties.insert("needed".into(), json!({"type": "string"}));
+    let mut required: Vec<Value> = (0..20_000).map(|i| json!(format!("junk{i}"))).collect();
+    required.push(json!("needed"));
+    let schema = json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": required
+    });
+    let out = inject_optional_string_omission_sentinel(&schema);
+    assert_eq!(out["properties"]["needed"], json!({"type": "string"}));
+    assert_eq!(out["properties"]["p0"]["type"], json!(["string", "null"]));
+    assert_eq!(
+        out["properties"]["p19999"]["type"],
+        json!(["string", "null"])
+    );
+}
+
 /// Non-object branches cannot contribute properties; a nested union is left
 /// alone, and a union-free schema is returned untouched.
 #[test]
@@ -467,6 +563,100 @@ fn claude_flatten_skips_non_object_branches_and_nested_unions() {
 
     let plain = json!({"type": "object", "properties": {"x": {}}});
     assert_eq!(normalize_claude_tool_input_schema(&plain), plain);
+}
+
+/// In-place flatten: root properties win collisions, branch properties
+/// move in, a non-object root `properties` is replaced, and a root
+/// `required` with no string names survives when nothing merges into
+/// it. A union-free schema reports no change and is left untouched.
+#[test]
+fn claude_flatten_in_place_preserves_root_wins_and_odd_shapes() {
+    let mut schema = json!({
+        "properties": {"a": {"type": "string"}},
+        "allOf": [
+            {"type": "object", "properties": {"a": {"type": "integer"}, "b": {}}, "required": ["b"]}
+        ],
+        "required": ["a", "b"]
+    });
+    assert!(normalize_claude_tool_input_schema_in_place(&mut schema));
+    assert_eq!(
+        schema,
+        json!({
+            "properties": {"a": {"type": "string"}, "b": {}},
+            "required": ["a", "b"],
+            "type": "object"
+        })
+    );
+
+    let mut odd = json!({
+        "oneOf": [{"type": "object", "properties": {"x": {}}}],
+        "properties": "nope",
+        "required": [3]
+    });
+    assert!(normalize_claude_tool_input_schema_in_place(&mut odd));
+    assert_eq!(
+        odd,
+        json!({
+            "properties": {"x": {}},
+            "required": [3],
+            "type": "object"
+        })
+    );
+
+    let mut plain = json!({"type": "object", "properties": {"x": {}}});
+    assert!(!normalize_claude_tool_input_schema_in_place(&mut plain));
+    assert_eq!(plain, json!({"type": "object", "properties": {"x": {}}}));
+}
+
+/// Root flatten merges more than branch `properties`:
+/// `patternProperties` and `dependentSchemas` are name-to-schema
+/// maps like `properties` (root and earlier branches win), and
+/// `dependentRequired` follows `required` — only `allOf`, whose
+/// branches all apply, contributes it. Dropping them silently
+/// widened the flattened schema past the branch constraints.
+#[test]
+fn claude_flatten_merges_pattern_and_dependent_maps() {
+    let schema = json!({
+        "patternProperties": {"^root_": {"type": "string"}},
+        "dependentSchemas": {"a": {"required": ["root_dep"]}},
+        "dependentRequired": {"a": ["root_req"]},
+        "allOf": [
+            {"type": "object",
+             "properties": {"a": {"type": "string"}},
+             "patternProperties": {"^root_": {"type": "integer"},
+                                   "^x_": {"type": "boolean"}},
+             "dependentSchemas": {"a": {"required": ["other"]},
+                                  "b": {"required": ["c"]}},
+             "dependentRequired": {"a": ["root_req", "b"], "b": ["c"]}},
+            {"type": "object",
+             "patternProperties": {"^x_": {"type": "null"}},
+             "dependentRequired": {"a": ["d"]}}
+        ]
+    });
+    let out = normalize_claude_tool_input_schema(&schema);
+    assert!(out.get("allOf").is_none(), "{out}");
+    assert_eq!(out["patternProperties"]["^root_"], json!({"type": "string"}), "{out}");
+    assert_eq!(out["patternProperties"]["^x_"], json!({"type": "boolean"}), "{out}");
+    assert_eq!(out["dependentSchemas"]["a"], json!({"required": ["root_dep"]}), "{out}");
+    assert_eq!(out["dependentSchemas"]["b"], json!({"required": ["c"]}), "{out}");
+    assert_eq!(out["dependentRequired"]["a"], json!(["root_req", "b", "d"]), "{out}");
+    assert_eq!(out["dependentRequired"]["b"], json!(["c"]), "{out}");
+
+    // anyOf branches contribute the schema maps (like
+    // `properties`) but not `dependentRequired`: an alternative's
+    // dependency must not reject calls the other branch accepts.
+    let schema = json!({
+        "anyOf": [
+            {"type": "object",
+             "patternProperties": {"^x_": {"type": "boolean"}},
+             "dependentSchemas": {"b": {"required": ["c"]}},
+             "dependentRequired": {"b": ["c"]}}
+        ]
+    });
+    let out = normalize_claude_tool_input_schema(&schema);
+    assert_eq!(out["patternProperties"]["^x_"], json!({"type": "boolean"}), "{out}");
+    assert_eq!(out["dependentSchemas"]["b"], json!({"required": ["c"]}), "{out}");
+    assert!(out.get("dependentRequired").is_none(), "{out}");
 }
 
 /// The wire-in only rewrites Claude bodies; a body without tools is a no-op.
@@ -632,6 +822,127 @@ fn string_omission_for_tools_maps_each_tool_schema() {
         out[1]["parameters"]["properties"]["sessionID"]["type"],
         json!(["string", "null"])
     );
+}
+
+/// A sibling `$ref`/`const`/composition keyword is evaluated alongside the
+/// widened `type`/`enum` and can still forbid `null`, and a composed root
+/// can require a property outside the plain `required` list. Widening
+/// either shape advertises a sentinel the schema itself rejects, so both
+/// passes leave them byte-identical; a plain sibling still widens.
+#[test]
+fn omission_sentinel_skips_ref_const_and_composed_schemas() {
+    for blocker in [
+        json!({"$ref": "#/$defs/mode"}),
+        json!({"const": "a"}),
+        json!({"allOf": [{"enum": ["a"]}]}),
+        json!({"anyOf": [{"enum": ["a"]}]}),
+        json!({"oneOf": [{"enum": ["a"]}]}),
+        json!({"not": {"type": "null"}}),
+        json!({"if": {"type": "null"}, "then": false}),
+    ] {
+        let mut prop = json!({"type": "string", "enum": ["a"]});
+        prop.as_object_mut()
+            .unwrap()
+            .extend(blocker.as_object().unwrap().clone());
+        let schema = json!({
+            "type": "object",
+            "properties": {"mode": prop},
+            "$defs": {"mode": {"enum": ["a"]}}
+        });
+        assert_eq!(
+            inject_optional_enum_omission_sentinel(&schema),
+            schema,
+            "enum blocker {blocker}"
+        );
+
+        let mut prop = json!({"type": "string"});
+        prop.as_object_mut()
+            .unwrap()
+            .extend(blocker.as_object().unwrap().clone());
+        let schema = json!({
+            "type": "object",
+            "properties": {"mode": prop},
+            "$defs": {"mode": {"type": "string"}}
+        });
+        assert_eq!(
+            inject_optional_string_omission_sentinel(&schema),
+            schema,
+            "string blocker {blocker}"
+        );
+    }
+
+    // Required only through a root `allOf`, or constrained by a root
+    // `$ref`: not optional, whatever the plain `required` list says.
+    for root in [
+        json!({"allOf": [{"required": ["mode"]}]}),
+        json!({"$ref": "#/$defs/tool"}),
+        json!({"enum": [{"mode": "a"}]}),
+    ] {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"mode": {"type": "string", "enum": ["a"]}},
+            "$defs": {"tool": {"required": ["mode"]}}
+        });
+        schema
+            .as_object_mut()
+            .unwrap()
+            .extend(root.as_object().unwrap().clone());
+        assert_eq!(
+            inject_optional_enum_omission_sentinel(&schema),
+            schema,
+            "root blocker {root}"
+        );
+    }
+
+    // A plain optional property in the same shape still widens.
+    let plain = json!({
+        "type": "object",
+        "properties": {"mode": {"type": "string", "enum": ["a"], "pattern": "^a$"}}
+    });
+    assert_eq!(
+        inject_optional_enum_omission_sentinel(&plain)["properties"]["mode"]["enum"],
+        json!(["a", null])
+    );
+}
+
+/// Widening mutates in place and reports whether it changed anything:
+/// the first pass changes, a second pass over the widened property is a
+/// no-op reporting `false` (no duplicate `null`, no repeated note), and
+/// an already-widened property reports `false` from the start.
+#[test]
+fn widening_in_place_reports_change_and_is_idempotent() {
+    let mut prop = json!({
+        "type": "string",
+        "enum": ["local", "remote"],
+        "description": "Where",
+        "nested": {"deep": [1, 2, 3]}
+    });
+    let map = prop.as_object_mut().unwrap();
+    assert!(widen_property_for_null_omission_in_place(map));
+    assert_eq!(prop["enum"], json!(["local", "remote", null]));
+    assert_eq!(prop["type"], json!(["string", "null"]));
+    assert_eq!(
+        prop["description"],
+        json!("Where (null = omit this parameter)")
+    );
+    assert_eq!(prop["nested"], json!({"deep": [1, 2, 3]}));
+
+    let widened = prop.clone();
+    assert!(!widen_property_for_null_omission_in_place(
+        prop.as_object_mut().unwrap()
+    ));
+    assert_eq!(prop, widened);
+
+    let mut string_prop = json!({"type": ["string"]});
+    assert!(widen_string_property_for_null_omission_in_place(
+        string_prop.as_object_mut().unwrap()
+    ));
+    assert_eq!(string_prop["type"], json!(["string", "null"]));
+    let widened = string_prop.clone();
+    assert!(!widen_string_property_for_null_omission_in_place(
+        string_prop.as_object_mut().unwrap()
+    ));
+    assert_eq!(string_prop, widened);
 }
 
 /// `tool_id_replaces_illegal_chars_and_keeps_them_all` — one `_` per

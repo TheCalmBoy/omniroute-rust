@@ -10,7 +10,7 @@
 //! `image`, `video`, `voice`, `embedding`, `search`, `fetch`,
 //! `tools`, `reasoning`, `pdf`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::state::AppState;
 
@@ -81,6 +81,143 @@ pub fn capability_tags_visible(
     api_type: Option<&str>,
     visible_only: bool,
 ) -> Vec<String> {
+    capability_tags_with(
+        provider,
+        catalog_row,
+        models,
+        api_type,
+        visible_only,
+        |model| state.capabilities_for_model(provider, model),
+        || {
+            let slug = crate::registry::short_provider_slug(provider);
+            crate::free_catalog::baseline()
+                .providers
+                .iter()
+                .find(|p| p.id == provider || p.id == slug)
+        },
+    )
+}
+
+/// Snapshot index for a batch of tag queries (the provider catalog
+/// asks per row): per model, `capabilities_for_model` rescanned
+/// every connection for discovered metadata and the whole override
+/// list (twice: exact, then wildcard), and each unconnected row
+/// rescanned the free-catalog baseline for its entry. The index
+/// reads the caller's connection snapshot, the override list and
+/// the baseline once; application order (connection order for
+/// metadata, exact override beats wildcard, first free-catalog
+/// entry matching id-or-slug) and therefore tags are identical.
+pub struct CapabilityTagsIndex {
+    /// (provider, model) -> discovered metadata in connection order.
+    metadata: HashMap<(String, String), Vec<crate::registry::ModelMetadata>>,
+    /// (provider, model) -> first override row for that pair.
+    overrides: HashMap<(String, String), crate::registry::ModelMetadata>,
+    /// Free-catalog provider id -> (baseline position, first entry).
+    free: HashMap<&'static str, (usize, &'static crate::free_catalog::CatalogProvider)>,
+}
+
+impl CapabilityTagsIndex {
+    pub fn new(
+        state: &AppState,
+        connections: &[crate::server::providers_admin::ProviderConnection],
+    ) -> Self {
+        let mut metadata: HashMap<(String, String), Vec<crate::registry::ModelMetadata>> =
+            HashMap::new();
+        for connection in connections.iter().filter(|c| c.enabled) {
+            for (model, meta) in &connection.model_metadata {
+                metadata
+                    .entry((connection.provider.clone(), model.clone()))
+                    .or_default()
+                    .push(meta.clone());
+            }
+        }
+        let mut overrides: HashMap<(String, String), crate::registry::ModelMetadata> =
+            HashMap::new();
+        for row in state.capability_overrides.list() {
+            overrides
+                .entry((row.provider, row.model))
+                .or_insert(row.capabilities);
+        }
+        let mut free: HashMap<
+            &'static str,
+            (usize, &'static crate::free_catalog::CatalogProvider),
+        > = HashMap::new();
+        for (position, entry) in crate::free_catalog::baseline().providers.iter().enumerate() {
+            free.entry(entry.id.as_str()).or_insert((position, entry));
+        }
+        Self {
+            metadata,
+            overrides,
+            free,
+        }
+    }
+
+    pub(crate) fn capabilities_for_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> crate::registry::ModelCapabilities {
+        let mut capabilities = crate::registry::capabilities(provider, model);
+        if let Some(metas) = self
+            .metadata
+            .get(&(provider.to_string(), model.to_string()))
+        {
+            for meta in metas {
+                capabilities.apply_metadata(meta);
+            }
+        }
+        // Operator override wins over inference and discovery alike;
+        // exact provider beats wildcard, as in the store lookup.
+        if let Some(meta) = self
+            .overrides
+            .get(&(provider.to_string(), model.to_string()))
+            .or_else(|| self.overrides.get(&("*".to_string(), model.to_string())))
+        {
+            capabilities.apply_metadata(meta);
+        }
+        capabilities
+    }
+
+    /// [`capability_tags_visible`] judged against this snapshot.
+    pub fn tags_visible(
+        &self,
+        provider: &str,
+        catalog_row: Option<&serde_json::Value>,
+        models: &[String],
+        api_type: Option<&str>,
+        visible_only: bool,
+    ) -> Vec<String> {
+        capability_tags_with(
+            provider,
+            catalog_row,
+            models,
+            api_type,
+            visible_only,
+            |model| self.capabilities_for_model(provider, model),
+            || {
+                // First baseline entry matching id OR slug: the
+                // earlier of the two first-match positions.
+                let slug = crate::registry::short_provider_slug(provider);
+                match (self.free.get(provider), self.free.get(slug)) {
+                    (Some(a), Some(b)) => Some(if a.0 <= b.0 { a.1 } else { b.1 }),
+                    (Some(a), None) => Some(a.1),
+                    (None, Some(b)) => Some(b.1),
+                    (None, None) => None,
+                }
+            },
+        )
+    }
+}
+
+fn capability_tags_with(
+    provider: &str,
+    catalog_row: Option<&serde_json::Value>,
+    models: &[String],
+    api_type: Option<&str>,
+    visible_only: bool,
+    capabilities_for_model: impl Fn(&str) -> crate::registry::ModelCapabilities,
+    free_entry: impl Fn() -> Option<&'static crate::free_catalog::CatalogProvider>,
+) -> Vec<String> {
     let mut tags: BTreeSet<&'static str> = BTreeSet::new();
     tags.extend(curated_tags(provider));
 
@@ -124,7 +261,7 @@ pub fn capability_tags_visible(
     };
 
     for model in models {
-        let caps = state.capabilities_for_model(provider, model);
+        let caps = capabilities_for_model(model);
         if caps.supports_vision {
             tags.insert("vision");
         }
@@ -148,13 +285,8 @@ pub fn capability_tags_visible(
     // Free-provider catalog: active models' stated modalities/flags.
     // Its `image` modality is input-side (vision), matching how the
     // catalog records multimodal chat models.
-    let slug = crate::registry::short_provider_slug(provider);
     if !visible_only {
-    if let Some(entry) = crate::free_catalog::baseline()
-        .providers
-        .iter()
-        .find(|p| p.id == provider || p.id == slug)
-    {
+    if let Some(entry) = free_entry() {
         for model in entry.models.iter().filter(|m| m.status == "active") {
             for modality in &model.modalities {
                 add_modality(&mut tags, modality, false);
