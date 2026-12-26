@@ -1211,6 +1211,7 @@ async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
                 base_url: Some(format!("{mock_base}/subquota/v1")),
                 model_list: vec!["deepseek-v4.1-flash".into()],
                 enabled: true,
+                allow_internal: Some(true),
                 ..Default::default()
             })
             .unwrap();
@@ -1502,6 +1503,7 @@ fn zen_state(mock_base: &str) -> AppState {
             provider.into(),
             ProviderCredentials {
                 base_url: Some(format!("{mock_base}/zen/v1")),
+                allow_internal: Some(true),
                 ..Default::default()
             },
         );
@@ -2659,6 +2661,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         ProviderCredentials {
             api_key: Some("k-alpha".into()),
             base_url: Some(format!("{mock_base}/alpha/v1")),
+            allow_internal: Some(true),
             ..Default::default()
         },
     );
@@ -2667,6 +2670,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         ProviderCredentials {
             api_key: Some("k-beta".into()),
             base_url: Some(format!("{mock_base}/beta/v1")),
+            allow_internal: Some(true),
             model_list: vec!["mock-model".into()],
             ..Default::default()
         },
@@ -2676,6 +2680,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         ProviderCredentials {
             api_key: Some("k-zai".into()),
             base_url: Some(format!("{mock_base}/claude/v1")),
+            allow_internal: Some(true),
             ..Default::default()
         },
     );

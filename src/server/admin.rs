@@ -3848,6 +3848,7 @@ pub fn apply_connection(
             model_list: [conn.model_list.clone(), conn.synced_models.clone()].concat(),
             enabled: Some(conn.enabled),
             requires_plain_string_content: conn.requires_plain_string_content,
+            allow_internal: conn.allow_internal,
         };
         state
             .credentials_overlay

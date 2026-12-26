@@ -365,7 +365,14 @@ pub async fn combos_test(
                     priority: None,
                     created_at_ms: 0,
                     requires_plain_string_content: false,
-                    allow_internal: None,
+                    // Inherit the config credential's explicit opt-in;
+                    // absent stays gated (synthetic probes never
+                    // self-authorize an internal dial).
+                    allow_internal: state
+                        .config
+                        .credentials
+                        .get(&candidate.provider)
+                        .and_then(|c| c.allow_internal),
                     allow_internal_inferred: false,
                     allow_internal_token_url: false,
                 });

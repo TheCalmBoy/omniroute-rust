@@ -850,6 +850,7 @@ impl AppState {
                 model_list,
                 enabled: Some(true),
                 requires_plain_string_content: false,
+                allow_internal: c.allow_internal,
             };
             // First account wins: managed_connections is in priority/file
             // order, and refresh_account_pool likewise overlays accounts[0].
