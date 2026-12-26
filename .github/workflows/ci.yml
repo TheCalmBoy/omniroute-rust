@@ -42,12 +42,38 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  test:
-    name: Test suite
+  # Test suite via cargo-nextest: one build job archives the
+  # compiled test binaries, three shard jobs run partitions of
+  # the archive in parallel, an aggregator named "Test suite"
+  # (the check name consumers already know) verifies every
+  # shard passed and the executed count matches the archive.
+  # Doctests are not run by nextest, so they run explicitly in
+  # the build job. Retries are 0 (.config/nextest.toml).
+  test_build:
+    name: Test build (nextest archive)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      archive_sha256: ${{ steps.archive.outputs.sha256 }}
+      test_total: ${{ steps.archive.outputs.test_total }}
+    env:
+      NEXTEST_VERSION: "0.9.154"
+      NEXTEST_SHA256: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
     steps:
+      # Pinned prebuilt nextest, checksum hardcoded here (never
+      # fetched from the same release), installed before checkout
+      # outside the workspace, invoked by absolute path.
+      - name: Install pinned cargo-nextest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
+          "$RUNNER_TEMP/nextest/cargo-nextest" --version
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
@@ -59,50 +85,110 @@ jobs:
           # Shared dev-profile entry; this job is the only writer.
           shared-key: linux-dev
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
-      # Examples are not shipped, but they must keep compiling: a broken
-      # example is dead code nobody notices. (cargo test also builds
-      # them; this step names the failure instead of burying it.)
       - name: Check examples compile
         run: cargo check --locked --examples
-      # Capture the full output to test.log (pipefail so a test
-      # failure still fails the step through tee): on failure the
-      # steps below annotate each failing test by name and upload
-      # the log, so a red run is diagnosable from the checks page
-      # and the artifact without re-running.
-      - name: Run test suite
+      - name: Run doctests (nextest does not run them)
+        run: cargo test --locked --doc
+      - name: Archive test binaries
+        id: archive
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nextest/cargo-nextest" nextest archive --locked \
+            --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst"
+          total="$("$RUNNER_TEMP/nextest/cargo-nextest" nextest list \
+            --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst" | wc -l)"
+          echo "test_total=$total" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/nextest-archive.tar.zst" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "archived tests: $total"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive-${{ github.sha }}
+          path: ${{ runner.temp }}/nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+  test_shard:
+    name: Test shard ${{ matrix.shard }}/3
+    if: github.event_name != 'schedule'
+    needs: test_build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      NEXTEST_VERSION: "0.9.154"
+      NEXTEST_SHA256: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
+    steps:
+      - name: Install pinned cargo-nextest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
+      # Same-revision checkout: tests read fixtures/source paths.
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - name: Verify archive hash from build job outputs
+        env:
+          EXPECTED_SHA256: ${{ needs.test_build.outputs.archive_sha256 }}
+        run: echo "${EXPECTED_SHA256}  $RUNNER_TEMP/nextest-archive.tar.zst" | sha256sum -c -
+      - name: Run test partition
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked 2>&1 | tee test.log
-      - name: Annotate failing tests
-        if: failure()
-        shell: bash
-        run: |
-          if [[ ! -f test.log ]]; then
-            echo "::error title=Test suite failed::no test.log captured (an earlier step failed before the test suite ran)"
-            exit 0
-          fi
-          # Strip ANSI colour (CARGO_TERM_COLOR=always) before
-          # matching libtest's "test <name> ... FAILED" lines.
-          names="$(sed $'s/\033\\[[0-9;]*[A-Za-z]//g' test.log \
-            | grep -E '^test .+ \.\.\. FAILED$' \
-            | sed -E 's/^test (.+) \.\.\. FAILED$/\1/' \
-            | sort -u || true)"
-          if [[ -z "$names" ]]; then
-            echo "::error title=Test suite failed::cargo test failed with no FAILED test lines (compile error or harness failure); see the test-log artifact"
-          else
-            while IFS= read -r name; do
-              echo "::error title=Test failed::$name"
-            done <<< "$names"
-          fi
-      - name: Upload test log
-        if: failure()
+          "$RUNNER_TEMP/nextest/cargo-nextest" nextest run \
+            --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst" \
+            --profile ci --partition slice:${{ matrix.shard }}/3 \
+            --no-fail-fast 2>&1 | tee "test-shard-${{ matrix.shard }}.log"
+      - name: Upload shard log
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-log
-          path: test.log
+          name: test-shard-log-${{ matrix.shard }}
+          path: test-shard-${{ matrix.shard }}.log
           if-no-files-found: ignore
           retention-days: 30
+
+  test:
+    name: Test suite
+    if: ${{ always() && github.event_name != 'schedule' }}
+    needs: [test_build, test_shard]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: test-shard-log-*
+          path: shard-logs
+          merge-multiple: true
+      - name: Verify shards passed and counts add up
+        env:
+          BUILD_RESULT: ${{ needs.test_build.result }}
+          SHARD_RESULT: ${{ needs.test_shard.result }}
+          TEST_TOTAL: ${{ needs.test_build.outputs.test_total }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RESULT" == "success" && "$SHARD_RESULT" == "success" ]] || {
+            echo "::error title=Test suite failed::build=$BUILD_RESULT shards=$SHARD_RESULT; see shard logs"
+            grep -hE 'FAIL|failed' shard-logs/*.log | head -50 || true
+            exit 1
+          }
+          ran="$(grep -hoE '[0-9]+ tests run' shard-logs/*.log | grep -oE '^[0-9]+' | awk '{s+=$1} END {print s+0}')"
+          echo "tests run across shards: $ran (archive total: $TEST_TOTAL)"
+          [[ "$ran" == "$TEST_TOTAL" ]] || {
+            echo "::error title=Test count mismatch::ran $ran of $TEST_TOTAL archived tests"
+            exit 1
+          }
 
   # Diff-scoped fmt/clippy ratchet (tools/lint_changed.py): the tree
   # is not rustfmt-clean and clippy has pre-existing warnings, so

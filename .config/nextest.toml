@@ -1,0 +1,6 @@
+# CI profile: retries stay 0 so flakes surface as failures,
+# never silently green. Local runs use the default profile.
+[profile.ci]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "120s", terminate-after = 2 }
