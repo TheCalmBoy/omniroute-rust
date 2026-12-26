@@ -49,24 +49,41 @@ jobs:
   # rename show as delete+add, so the source path is classified
   # too (src/foo.rs -> docs/foo.md is not docs-only), and an
   # empty diff is never docs-only.
+  # This job must RUN (not skip) on every non-schedule event:
+  # jobs whose if: has no status-check function get an implicit
+  # success() &&, which is false when a needed job was skipped --
+  # directly (perf_gate needs changes) or transitively (test_shard
+  # needs test_build, which ran via !cancelled() while changes was
+  # skipped). PR-only classification therefore skipped shards and
+  # perf on every main push/dispatch/tag and the Test suite gate
+  # failed with shards=skipped (runs 51977589490, 51976131754).
+  # Off-PR there is no diff to classify: docs_only=false, run all.
+  # Wiring per event is pinned by tools/test_ci_event_wiring.py.
   changes:
     name: Changes (docs-only?)
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        if: github.event_name == 'pull_request'
         with:
           persist-credentials: false
           fetch-depth: 0
       - name: Classify changed files
         id: classify
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false (not a pull request; run everything)"
+            exit 0
+          fi
           [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]
           docs_only=true
           changed=0
@@ -842,6 +859,7 @@ jobs:
         run: |
           python3 tools/test_generate_sbom.py
           python3 tools/test_verify_package_pair.py
+          python3 tools/test_ci_event_wiring.py
       - name: Generate and lockfile-verify SBOMs from both lockfiles
         run: |
           version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
