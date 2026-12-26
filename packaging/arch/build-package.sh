@@ -21,6 +21,13 @@ bin_sha256="${OMNIROUTE_BIN_SHA256:?OMNIROUTE_BIN_SHA256 is required}"
 bin_source="${OMNIROUTE_BIN_SOURCE:?OMNIROUTE_BIN_SOURCE is required}"
 arch_dir="$workspace/dist/arch"
 
+# The archlinux container image sets NoExtract for usr/share/doc/*
+# (and man pages), so pacman would silently skip extracting the
+# SBOM/README this script later compares at their installed paths
+# — the file is in the package and in pacman -Ql, just never on
+# disk (CI run 51970530258). A real user system has no such
+# NoExtract; strip it so the container install matches one.
+sed -i '/^NoExtract/d' /etc/pacman.conf
 pacman -Syu --noconfirm --needed namcap python
 mkdir -p "$arch_dir"
 # Fresh artifacts only: a stale package from a previous run must
@@ -41,6 +48,8 @@ runuser -u builder -- bash -c 'cd "$1" && env HOME=/home/builder OMNIROUTE_BIN_S
 
 pkgfile="$(find "$arch_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
+# Exactly one package (see build-gui-package.sh).
+[[ "$(find "$arch_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' | wc -l)" == "1" ]]
 # Exactly one provides line and it is the exact pin: an extra
 # provided version beside it would let a mismatched GUI install.
 provides_lines="$(bsdtar -xOf "$pkgfile" .PKGINFO | grep -c '^provides = ' || true)"
