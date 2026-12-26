@@ -462,6 +462,14 @@ class ProofContainerContract(unittest.TestCase):
             self.assertGreater(strip, -1, f"{rel}: no NoExtract strip")
             self.assertLess(strip, install, f"{rel}: strip after install")
 
+    def test_gui_pkgbuild_disables_debug_split(self):
+        # Dispatch run 51972830232: namcap passed, then Collect
+        # failed its exactly-one-package assert because makepkg
+        # also emitted omniroute-rust-gui-debug (debug split is
+        # on by default; the gateway recipe's !strip avoids it).
+        text = (ROOT / "packaging/arch/gui/PKGBUILD").read_text()
+        self.assertIn("'!debug'", text)
+
     def test_gui_pkgbuild_has_no_startdir_reference(self):
         text = (ROOT / "packaging/arch/gui/PKGBUILD").read_text()
         self.assertNotIn("$startdir", text)

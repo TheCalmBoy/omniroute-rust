@@ -48,6 +48,8 @@ runuser -u builder -- bash -c 'cd "$1" && env HOME=/home/builder OMNIROUTE_BIN_S
 
 pkgfile="$(find "$arch_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
+# Exactly one package (see build-gui-package.sh).
+[[ "$(find "$arch_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' | wc -l)" == "1" ]]
 # Exactly one provides line and it is the exact pin: an extra
 # provided version beside it would let a mismatched GUI install.
 provides_lines="$(bsdtar -xOf "$pkgfile" .PKGINFO | grep -c '^provides = ' || true)"

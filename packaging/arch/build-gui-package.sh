@@ -68,6 +68,9 @@ runuser -u builder -- bash -c \
 
 pkgfile="$(find "$gui_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
+# Exactly one package: a split -debug package beside the GUI
+# would be silently ignored here and fail Collect later.
+[[ "$(find "$gui_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' | wc -l)" == "1" ]]
 # Exactly one omniroute depend line and it is the exact pin
 # (a floor/second version beside it defeats the pair contract).
 omniroute_depends="$(bsdtar -xOf "$pkgfile" .PKGINFO | grep -c '^depend = omniroute' || true)"

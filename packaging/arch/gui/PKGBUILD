@@ -30,7 +30,9 @@ install=omniroute-rust-gui.install
 # with this exact toolchain, installing it via rustup if absent.
 _rust_toolchain=1.100.1
 makedepends=('rustup')
-options=('!lto')
+# !debug: no split -debug package; the release set is exactly
+# one GUI package (Collect asserts it, pair proof installs it).
+options=('!lto' '!debug')
 
 _repo_root() {
   # CI builds from a copied PKGBUILD and passes the checkout explicitly;
