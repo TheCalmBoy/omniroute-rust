@@ -2206,8 +2206,9 @@ pub async fn logs_export(
         );
         for r in &rows {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 csv_cell(&r.id),
+                csv_cell(&r.request_id),
                 r.ts_ms,
                 csv_cell(&r.model),
                 csv_cell(r.combo.as_deref().unwrap_or("")),
@@ -7863,6 +7864,7 @@ mod asset_response_tests {
         assert_eq!(group_acc.weekly_tokens, row_acc.weekly_tokens);
         assert_eq!(group_acc.weekly_counts, row_acc.weekly_counts);
         assert_eq!(group_acc.providers, row_acc.providers);
+        assert_eq!(group_acc.models, row_acc.models);
         assert_eq!(group_acc.by_provider.len(), row_acc.by_provider.len());
         assert_eq!(
             group_acc.by_model["alpha"]["shared"].0,
@@ -7916,6 +7918,7 @@ mod asset_response_tests {
         assert_eq!(summary["failedEstimatedPromptTokens"], 30);
         assert_eq!(success_rate_pct(3, 1), 66.7);
         assert_eq!(summary["uniqueModels"], 3, "provider+model pairs");
+        assert_eq!(body["modelNames"], serde_json::json!(["other", "shared"]));
         assert_eq!(summary["errorCount"], 3);
         assert!(
             summary.get("fallbackCount").is_none(),

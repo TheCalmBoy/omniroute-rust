@@ -79,9 +79,15 @@ fn key_and_message_tests_are_distinct_and_models_auto_hide_permanent_only() {
     // the same run the badge/bar read, so a pass after a batch failure
     // flips the tag and counts; an auto-hidden model that now passes
     // is shown again instead of staying hidden behind a pass toast.
-    assert!(PROVIDERS_JS.contains("const recordModelResult = (m, result, accountName) =>"));
+    assert!(PROVIDERS_JS.contains("const recordModelResult = (m, result, accountName, restore) =>"));
     assert!(PROVIDERS_JS.contains("recordModelResult(m, result, c.name || c.id);"));
     assert!(PROVIDERS_JS.contains("shown again (was auto-hidden)"));
+    // The single test is running:'single' from before preflight, so
+    // Test-all/Dismiss/Undo cannot race it; a failed preflight
+    // restores the prior verdict instead of a stuck 'testing'.
+    assert!(PROVIDERS_JS.contains("phase:testing ? 'single' : 'done'"));
+    assert!(PROVIDERS_JS.contains("recordModelResult(m, { state:'testing' }, null);"));
+    assert!(PROVIDERS_JS.contains("recordModelResult(m, priorResult, priorAccount || null,"));
     assert!(PROVIDERS_JS.contains("pv2-mtestslot"));
     // No-reading cards surface the upstream reason, not a bare red label.
     assert!(PROVIDERS_JS.contains("const readingError = (c) => {"));

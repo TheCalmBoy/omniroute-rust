@@ -1347,19 +1347,28 @@ fn resolve_base_url(base: Option<String>, port: Option<u16>) -> anyhow::Result<(
     }
 }
 
+fn plaintext_http_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let hostport = authority.rsplit('@').next().unwrap_or_default();
+    let host = match hostport.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => hostport.split(':').next().unwrap_or_default(),
+    };
+    Some(host.to_string())
+}
+
 fn warn_plaintext_key_target(url: &str, has_key: bool) {
     if !has_key {
         return;
     }
-    let Some(rest) = url.strip_prefix("http://") else {
+    let Some(host) = plaintext_http_host(url) else {
         return;
     };
-    let host = rest
-        .split(['/', ':', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim_matches(['[', ']']);
-    if !crate::is_loopback_bind_host(host) {
+    if !crate::is_loopback_bind_host(&host) {
         eprintln!(
             "warning: sending the API key over plaintext http to non-loopback host {host}; use https or a loopback base URL"
         );
@@ -2470,8 +2479,12 @@ pub fn argv_has_api_key(args: impl IntoIterator<Item = String>) -> bool {
 }
 
 fn inference_auth_detail(no_key: bool, env_key_unusable: bool) -> String {
-    if env_key_unusable {
+    if env_key_unusable && no_key {
         "OMNIROUTE_API_KEY is set but too short or a placeholder (<16 random chars), so it is treated as unset: inference is refused until a dashboard API key is created or a real OMNIROUTE_API_KEY is set".into()
+    } else if env_key_unusable {
+        // Dashboard keys are configured, so inference is not refused;
+        // only the env master key itself does nothing.
+        "OMNIROUTE_API_KEY is set but too short or a placeholder (<16 random chars), so it is treated as unset; inference requires a dashboard API key or a real OMNIROUTE_API_KEY".into()
     } else if no_key {
         "api key required, but none configured: inference is refused until a dashboard API key is created or OMNIROUTE_API_KEY is set".into()
     } else {
@@ -2552,8 +2565,43 @@ mod r30f_tests {
     }
 
     #[test]
+    fn plaintext_http_host_parses_scheme_case_ipv6_and_userinfo() {
+        assert_eq!(
+            super::plaintext_http_host("HTTP://gw.example:20129/v1/models").as_deref(),
+            Some("gw.example")
+        );
+        assert_eq!(
+            super::plaintext_http_host("http://[::1]:20129/v1/models").as_deref(),
+            Some("::1")
+        );
+        assert_eq!(
+            super::plaintext_http_host("http://user@localhost/v1/models").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            super::plaintext_http_host("http://localhost@gw.example/v1/models").as_deref(),
+            Some("gw.example")
+        );
+        assert_eq!(
+            super::plaintext_http_host("https://gw.example/v1/models"),
+            None
+        );
+    }
+
+    #[test]
     fn doctor_names_too_short_env_key() {
         assert!(inference_auth_detail(true, true).contains("too short"));
+        // Dashboard keys configured: name the dead env key without
+        // claiming inference is refused.
+        let with_dashboard_keys = inference_auth_detail(false, true);
+        assert!(
+            with_dashboard_keys.contains("too short"),
+            "{with_dashboard_keys}"
+        );
+        assert!(
+            !with_dashboard_keys.contains("refused"),
+            "{with_dashboard_keys}"
+        );
         assert!(inference_auth_detail(true, false).contains("none configured"));
         assert_eq!(inference_auth_detail(false, false), "api key required");
     }

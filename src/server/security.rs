@@ -1812,7 +1812,16 @@ impl AuthStore {
         for _ in 0..3 {
             let tag = generation.unwrap_or_else(|| self.record_generation());
             if self.record_generation() != tag {
-                return Ok(None);
+                // Conditional mint: the proof went stale, refuse.
+                // Unconditional mint captured `tag` itself, so a
+                // bump landing between capture and check is not a
+                // refusal — retry with a fresh capture (bounded by
+                // the loop), never Ok(None): new_session treats
+                // that as unreachable.
+                if generation.is_some() {
+                    return Ok(None);
+                }
+                continue;
             }
             let now = now_ms();
             // Bounded: a login loop must not grow sessions without limit.

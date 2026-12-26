@@ -2784,13 +2784,23 @@
         // into the same run the card badge and summary bar read, so a
         // pass after a batch failure flips the tag (and the counts)
         // instead of leaving the stale fail beside an ok toast.
-        const recordModelResult = (m, result, accountName) =>
+        // A null result removes the entry (restoring "no verdict").
+        // While the single test runs the run stays running:'single',
+        // so Test-all (which bypasses doAct and only checks running),
+        // Dismiss and Undo cannot race or discard it mid-flight.
+        const recordModelResult = (m, result, accountName, restore) =>
           setMtestRun((prev) => {
-            const results = { ...((prev && prev.results) || {}), [m]:result };
+            const results = { ...((prev && prev.results) || {}) };
+            if (result) results[m] = result; else delete results[m];
             const vals = Object.values(results);
-            return { ...(prev || {}), running:false, phase:'done',
-              cancelled:false, accountName:accountName || (prev && prev.accountName) || '',
-              total:Math.max((prev && prev.total) || 0, Object.keys(results).length),
+            const testing = !!(result && result.state === 'testing');
+            return { ...(prev || {}), running:testing,
+              phase:testing ? 'single' : 'done',
+              cancelled:restore ? !!restore.cancelled : false,
+              accountName:accountName === null ? ''
+                : accountName || (prev && prev.accountName) || '',
+              total:restore ? restore.total
+                : Math.max((prev && prev.total) || 0, Object.keys(results).length),
               done:vals.filter((r) => r.state === 'pass' || r.state === 'fail').length,
               passed:vals.filter((r) => r.state === 'pass').length,
               failed:vals.filter((r) => r.state === 'fail').length,
@@ -2798,15 +2808,26 @@
               results }; });
         const testModel = (m) => doAct('mtest', async () => {
           mtestCancel.current = false;
+          const priorResult = (mtestRun && mtestRun.results[m]) || null;
+          const priorAccount = (mtestRun && mtestRun.accountName) || '';
+          const wasAutoHidden = !!(priorResult && priorResult.hiddenNow);
+          // Mark running before preflight, not after: the whole
+          // single test is one critical section over the run state.
+          // Null account clears the stale batch account from the bar.
+          recordModelResult(m, { state:'testing' }, null);
           const pre = await preflightAccount();
-          if (!pre.conn) { say('No working account to test ' + m + ' with — '
+          if (!pre.conn) {
+            // No test happened: restore the prior verdict (or no
+            // run at all) instead of leaving a stuck 'testing'.
+            if (mtestRun) recordModelResult(m, priorResult, priorAccount || null,
+              { cancelled:!!mtestRun.cancelled, total:mtestRun.total || 0 });
+            else setMtestRun(null);
+            say('No working account to test ' + m + ' with — '
             + pre.tried.length + ' enabled account'
             + (pre.tried.length === 1 ? '' : 's') + ' failed preflight'
             + (pre.tried.length ? ' (' + pre.tried.map((t) => t.name + ': ' + t.detail).join('; ') + ')' : ''),
             false); reload(); return; }
           const c = pre.conn;
-          const wasAutoHidden = !!(mtestRun && mtestRun.results[m]
-            && mtestRun.results[m].hiddenNow);
           recordModelResult(m, { state:'testing' }, c.name || c.id);
           let v = null;
           try {
@@ -2834,7 +2855,7 @@
               if (u && u.prior.has(m))
                 await restoreHidden(new Map([[m, u.prior.get(m)]]));
               else await batchVisibility('show', [m], { provider:g.id }, () => reload());
-              if (u) { u.names = u.names.filter((n) => n !== m);
+              if (u && u.prior.has(m)) { u.names = u.names.filter((n) => n !== m);
                 u.prior.delete(m);
                 if (!u.names.length) mtestUndo.current = null; }
               unhideNote = ' · shown again (was auto-hidden)';
@@ -3266,7 +3287,9 @@
                   hidden models leave <span class="ui-mono">/v1/models</span> and routing</span>
               <//>
               <div class="pv2-bulk" role="toolbar" aria-label="Model test actions">
-                ${mtestRun && mtestRun.running
+                ${mtestRun && mtestRun.running && mtestRun.phase === 'single'
+                  ? html`<${Button} variant="ghost" sm icon="play_arrow" disabled=${true}>Testing one model…<//>`
+                  : mtestRun && mtestRun.running
                   ? html`<${Button} variant="ghost" sm icon="stop"
                       onClick=${() => { mtestCancel.current = true; }}>Cancel model tests<//>`
                   : html`<${Button} variant="ghost" sm icon="play_arrow"
@@ -3286,6 +3309,9 @@
                       + '/' + (mtestRun.preflightTotal || '?') + ': ' + mtestRun.accountName
                       + (mtestRun.preflightTried && mtestRun.preflightTried.length
                         ? ' · ' + mtestRun.preflightTried.length + ' failed so far' : '')
+                    : mtestRun.running && mtestRun.phase === 'single'
+                      ? 'Testing one model' + (mtestRun.accountName
+                          ? ' via ' + mtestRun.accountName : ' (checking accounts)')
                     : mtestRun.running ? 'Testing models via ' + mtestRun.accountName
                       + (mtestRun.preflightTried && mtestRun.preflightTried.length
                         ? ' (' + mtestRun.preflightTried.length + ' account'

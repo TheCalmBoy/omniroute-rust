@@ -5310,6 +5310,71 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         csv.starts_with("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens"),
         "csv header: {csv:.90}"
     );
+    // Every data row must carry exactly as many fields as the header,
+    // with request_id in column 2: rows once omitted it, shifting every
+    // later column (including is_fallback) under the wrong header.
+    let csv_fields = |line: &str| -> Vec<String> {
+        let mut fields = Vec::new();
+        let mut field = String::new();
+        let mut chars = line.chars().peekable();
+        let mut quoted = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => quoted = !quoted,
+                ',' if !quoted => fields.push(std::mem::take(&mut field)),
+                _ => field.push(c),
+            }
+        }
+        fields.push(field);
+        fields
+    };
+    let mut csv_lines = csv.lines();
+    let header = csv_fields(csv_lines.next().expect("csv header line"));
+    assert_eq!(header.len(), 15, "csv header columns: {header:?}");
+    assert_eq!(header[1], "request_id", "csv header column 2");
+    let data_rows: Vec<Vec<String>> = csv_lines
+        .filter(|line| !line.is_empty())
+        .map(csv_fields)
+        .collect();
+    assert!(
+        !data_rows.is_empty(),
+        "csv export has data rows (probe chat above is logged)"
+    );
+    for row in &data_rows {
+        assert_eq!(row.len(), header.len(), "csv row column count: {row:?}");
+        assert!(
+            row[2].parse::<u128>().is_ok(),
+            "ts_ms in csv column 3: {row:?}"
+        );
+    }
+    // Column 2 is the row's request_id, matching the JSON export of the
+    // same row (absent in JSON when empty, per skip_serializing_if).
+    let r = client
+        .get(format!("{gw}/v1/logs/export?format=json"))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let json_rows: Value = r.json().await.unwrap();
+    for row in &data_rows {
+        let json_row = json_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"].as_str() == Some(row[0].as_str()))
+            .unwrap_or_else(|| panic!("csv row id {} in json export", row[0]));
+        assert_eq!(
+            row[1],
+            json_row["request_id"].as_str().unwrap_or(""),
+            "request_id in csv column 2 for row {}",
+            row[0]
+        );
+    }
     let r = client
         .get(format!("{gw}/v1/logs/export?format=json&errors=true"))
         .header("authorization", format!("Bearer {token}"))
