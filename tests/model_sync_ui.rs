@@ -124,3 +124,14 @@ fn cf_model_tags_and_local_base_url_ui() {
     assert!(PROVIDERS_JS.contains("base URL not set"));
     assert!(PROVIDERS_JS.contains("API key (optional)"));
 }
+
+#[test]
+fn preflight_rejection_cannot_wedge_model_tests() {
+    // A rejected preflight (paint throw, malformed verdict) must
+    // land in the no-working-account path that resets run state,
+    // never leave running:'single'/phase:'preflight' stuck.
+    assert!(PROVIDERS_JS.contains("const preflightOrNone = async (onTry) => {"));
+    assert!(PROVIDERS_JS.contains("const pre = await preflightOrNone();"));
+    assert!(PROVIDERS_JS.contains("const pre = await preflightOrNone((name, i, total) => {"));
+    assert!(!PROVIDERS_JS.contains("const pre = await preflightAccount"));
+}

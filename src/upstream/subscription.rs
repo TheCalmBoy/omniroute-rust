@@ -220,13 +220,24 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
             _ => a == b,
         }
     };
-    let allowed_agree = allowed_obs
-        .windows(2)
-        .all(|pair| match (&pair[0], &pair[1]) {
-            (None, None) => true,
-            (Some(a), Some(b)) => lists_agree(a, b),
-            _ => false,
-        });
+    // Cap the name list before any scan of it: agreement sorting
+    // and the declaration retain below must not be quadratic (or
+    // even linearithmic) in an attacker-sized list. Past the cap
+    // the restriction is malformed and fails closed.
+    const MAX_ALLOWED_NAMES: usize = 1024;
+    let oversized_names = allowed_obs.iter().flatten().any(|names| {
+        names
+            .as_array()
+            .is_some_and(|names| names.len() > MAX_ALLOWED_NAMES)
+    });
+    let allowed_agree = !oversized_names
+        && allowed_obs
+            .windows(2)
+            .all(|pair| match (&pair[0], &pair[1]) {
+                (None, None) => true,
+                (Some(a), Some(b)) => lists_agree(a, b),
+                _ => false,
+            });
     let restriction = allowed_obs.iter().find_map(|obs| obs.as_ref());
     let allowed_names: Option<Vec<String>> = restriction.map(|names| {
         names
@@ -265,6 +276,10 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
         }
         request["toolConfig"] = json!({"functionCallingConfig":{"mode":"NONE"}});
     } else {
+        // Hashed once: a linear scan of the subset per declaration
+        // is quadratic in (declarations x allowed names).
+        let allowed_set: std::collections::HashSet<&str> =
+            allowed_names.iter().map(String::as_str).collect();
         if let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) {
             for tool in tools.iter_mut() {
                 // Prune/sanitize BOTH declaration spellings: an
@@ -274,9 +289,10 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
                     if let Some(declarations) = tool.get_mut(key).and_then(Value::as_array_mut) {
                         if !allowed_names.is_empty() {
                             declarations.retain(|declaration| {
-                                declaration.get("name").and_then(Value::as_str).is_some_and(
-                                    |name| allowed_names.iter().any(|allowed| allowed == name),
-                                )
+                                declaration
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|name| allowed_set.contains(name))
                             });
                         }
                         for declaration in declarations {
@@ -788,6 +804,27 @@ mod antigravity_tool_config_tests {
                 request["toolConfig"]["functionCallingConfig"]["mode"],
                 "VALIDATED", "mode {mode}");
         }
+    }
+
+    /// An oversized allowedFunctionNames list is a restriction
+    /// this lane will not scan quadratically per declaration:
+    /// past the cap it fails closed like a malformed list.
+    #[test]
+    fn oversized_allowed_names_fail_closed() {
+        let names: Vec<String> = (0..1025).map(|i| format!("tool{i}")).collect();
+        let request = shaped(json!({"functionCallingConfig": {
+            "mode": "ANY", "allowedFunctionNames": names}}));
+        assert!(request.get("tools").is_none(), "{request}");
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["mode"], "NONE",
+            "{request}"
+        );
+        // At the cap the subset still works.
+        let mut names: Vec<String> = (0..1023).map(|i| format!("tool{i}")).collect();
+        names.push("read".into());
+        let request = shaped(json!({"functionCallingConfig": {
+            "mode": "ANY", "allowedFunctionNames": names}}));
+        assert_eq!(declared(&request), ["read"], "{request}");
     }
 
     #[test]

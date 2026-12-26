@@ -3457,6 +3457,24 @@ fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Resu
     Ok(deleted)
 }
 
+/// COMMIT, rolling back on failure. A failed COMMIT (deferred
+/// constraint, busy snapshot) leaves the transaction open in
+/// SQLite; returning the error with the transaction still open
+/// wedges every later batch on this connection behind
+/// "cannot start a transaction within a transaction" (and holds
+/// the write lock meanwhile). The writer also drops/reopens the
+/// connection on error, but the rollback must not depend on
+/// that drop happening.
+fn commit_or_rollback(conn: &Connection) -> rusqlite::Result<()> {
+    match conn.execute_batch("COMMIT") {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
 /// SQLite writer thread: batch channel records into one transaction per
 /// flush (64 rows or 250 ms), run retention when the UTC day rolls over,
 /// drain on disconnect. A failed commit is counted and logged; the next
@@ -3562,7 +3580,7 @@ fn run_sqlite_writer(
             })();
             let inserted = match inserted {
                 Ok(n) => {
-                    c.execute_batch("COMMIT")?;
+                    commit_or_rollback(c)?;
                     n
                 }
                 Err(e) => {
@@ -4732,6 +4750,31 @@ mod tests {
         assert_eq!(back.total_tokens(), 30);
         assert!(back.is_ok());
         assert_eq!(back.requester.as_deref(), Some("key-1"));
+    }
+
+    /// A COMMIT that fails (deferred FK violation surfaces only
+    /// at COMMIT) must not leave the transaction open: the next
+    /// batch on the same connection has to be able to BEGIN.
+    #[test]
+    fn failed_commit_rolls_back_instead_of_wedging() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (pid INTEGER REFERENCES parent(id)
+                 DEFERRABLE INITIALLY DEFERRED);",
+        )
+        .unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.execute("INSERT INTO child VALUES (999)", []).unwrap();
+        assert!(commit_or_rollback(&conn).is_err());
+        assert!(conn.is_autocommit(), "transaction left open after failed COMMIT");
+        // The connection is usable for the next batch.
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.execute("INSERT INTO parent VALUES (999)", []).unwrap();
+        conn.execute("INSERT INTO child VALUES (999)", []).unwrap();
+        commit_or_rollback(&conn).unwrap();
+        assert!(conn.is_autocommit());
     }
 
     #[test]

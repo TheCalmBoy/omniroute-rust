@@ -2759,7 +2759,10 @@
           for (let i = 0; i < enabled.length; i++) {
             if (mtestCancel.current) return { conn:null, tried, cancelled:true };
             const c = enabled[i];
-            if (onTry) onTry(c.name || c.id, i, enabled.length);
+            // Progress painting must never reject preflight: a
+            // throw here wedged the run in 'preflight' forever.
+            if (onTry) { try { onTry(c.name || c.id, i, enabled.length); }
+              catch (e) { /* paint failure is not an account verdict */ } }
             const call = (body) => api('/v1/provider-connections/'
               + encodeURIComponent(c.id) + '/test',
               { method:'POST', headers:{ 'content-type':'application/json' },
@@ -2777,9 +2780,22 @@
             tried.push({ name:c.name || c.id,
               failureClass:(v && v.failureClass) || 'unknown',
               httpStatus:(v && v.httpStatus) || null,
-              detail:(v && v.detail) || 'no reason given' });
+              detail:typeof (v && v.detail) === 'string' && v.detail
+                ? v.detail : 'no reason given' });
           }
           return { conn:null, tried }; };
+        // Preflight must never reject into its callers: both set
+        // running state before awaiting it, so a rejection left
+        // the run wedged ('testing'/'preflight') with Test-all
+        // refusing to start again. Any unexpected throw becomes
+        // the ordinary no-working-account result, which resets
+        // that state.
+        const preflightOrNone = async (onTry) => {
+          try { return await preflightAccount(onTry); }
+          catch (e) {
+            return { conn:null, tried:[{ name:'preflight',
+              failureClass:'unknown', httpStatus:null,
+              detail:(e && e.message) || 'account preflight failed' }] }; } };
         // One verdict per model, newest wins: a single retest writes
         // into the same run the card badge and summary bar read, so a
         // pass after a batch failure flips the tag (and the counts)
@@ -2815,7 +2831,7 @@
           // single test is one critical section over the run state.
           // Null account clears the stale batch account from the bar.
           recordModelResult(m, { state:'testing' }, null);
-          const pre = await preflightAccount();
+          const pre = await preflightOrNone();
           if (!pre.conn) {
             // No test happened: restore the prior verdict (or no
             // run at all) instead of leaving a stuck 'testing'.
@@ -2932,7 +2948,7 @@
           paint(true);
           // Sequential preflight: first working account wins; dead
           // accounts are named in the bar and never test a model.
-          const pre = await preflightAccount((name, i, total) => {
+          const pre = await preflightOrNone((name, i, total) => {
             run.accountName = name; run.preflightIndex = i;
             run.preflightTotal = total; paint(true); });
           run.preflightTried = pre.tried;

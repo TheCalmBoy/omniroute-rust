@@ -1857,9 +1857,29 @@ pub fn scrub_credentials(text: &str) -> String {
                 | "example" | "examples" | "address" | "mismatch"
                 | "failure" | "error" | "check" | "algorithm" | "process"
                 | "protocol" | "oauth" | "oauth2" | "bearer" | "basic"
+                // An already-redacted placeholder (`Bearer:
+                // [redacted] <canary>`, where the assignment pass
+                // ate the prose word) must not disarm the scheme.
+                | "redacted"
         )
     }
+    // A prose follower (`Bearer authentication …`) does not
+    // disarm the scheme: the credential can ride behind the
+    // prose word, so one more token stays in scheme context
+    // and is scrubbed unless it is itself plain English
+    // (`basic authentication is enabled`).
+    fn common_word(segment: &str) -> bool {
+        prose_follower(segment)
+            || matches!(
+                segment,
+                "is" | "was" | "are" | "be" | "been" | "for" | "the"
+                    | "this" | "that" | "with" | "from" | "and" | "or"
+                    | "to" | "of" | "in" | "on" | "at" | "by" | "not"
+                    | "no" | "failed" | "fails" | "a" | "an"
+            )
+    }
     let mut pending_scheme = false;
+    let mut pending_after_prose = false;
     let mut out_tokens: Vec<String> = Vec::new();
     for token in assigned.split_whitespace() {
         let trimmed = token.trim_matches(|c: char| {
@@ -1873,13 +1893,29 @@ pub fn scrub_credentials(text: &str) -> String {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|segment| !segment.is_empty())
             .collect();
-        if pending_scheme && segments.is_empty() {
+        if (pending_scheme || pending_after_prose) && segments.is_empty() {
             out_tokens.push(token.to_string());
             continue;
+        }
+        if pending_after_prose && !segments.is_empty() {
+            pending_after_prose = false;
+            if segments.iter().any(|segment| !common_word(segment)) {
+                pending_scheme = false;
+                out_tokens.push("[redacted]".to_string());
+                continue;
+            }
         }
         if pending_scheme && segments.iter().any(|segment| !prose_follower(segment)) {
             pending_scheme = false;
             out_tokens.push("[redacted]".to_string());
+            continue;
+        }
+        if pending_scheme && !segments.is_empty() {
+            // All-prose follower: keep the scheme armed for one
+            // more token instead of disarming on the prose word.
+            pending_scheme = false;
+            pending_after_prose = true;
+            out_tokens.push(token.to_string());
             continue;
         }
         let scheme_at = segments
@@ -1893,6 +1929,12 @@ pub fn scrub_credentials(text: &str) -> String {
                 pending_scheme = false;
                 out_tokens.push("[redacted]".to_string());
                 continue;
+            }
+            if at + 1 < segments.len() {
+                // Scheme with an attached prose follower
+                // (`Bearer:authentication …`): same one-more-token
+                // arming as the spaced spelling.
+                pending_after_prose = true;
             }
         }
         pending_scheme = matches!(segments.last(), Some(&"bearer" | &"basic"));
@@ -2543,6 +2585,20 @@ mod tests {
         assert!(scrub_credentials("basic authentication is enabled")
             .contains("authentication"));
         assert!(scrub_credentials("Bearer required for this route").contains("required"));
+        // A prose follower must not disarm the scheme for the
+        // token after it: the credential rides behind the prose
+        // word and leaked verbatim.
+        for (text, leaked) in [
+            ("Bearer authentication canary9f8e rejected", "canary9f8e"),
+            ("basic authentication canary9f8e rejected", "canary9f8e"),
+            ("Bearer: authentication canary9f8e rejected", "canary9f8e"),
+            ("Bearer required canary9f8e rejected", "canary9f8e"),
+        ] {
+            let scrubbed = scrub_credentials(text);
+            assert!(!scrubbed.contains(leaked), "{text} -> {scrubbed}");
+        }
+        assert!(scrub_credentials("basic authentication is enabled")
+            .contains("enabled"));
         // Structured details: credential-shaped keys drop by the
         // shared predicate, non-secret identifiers survive.
         let details = scrub_error_details(
