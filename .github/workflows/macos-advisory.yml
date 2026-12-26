@@ -1,0 +1,55 @@
+name: Advisory compile checks
+
+# macOS and ARM64 compile checks, advisory by Pedro's rule
+# (2026-12-25): queued/cancelled = not run, never blocks;
+# a completed failure blocks merge unless waived by name.
+# They live in their own workflow so the scarce macOS runner
+# queue cannot cancel or redden the blocking Rust CI run.
+# No continue-on-error: a completed failure must stay visible.
+on:
+  push:
+    branches: [catchup/main, main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "43 5 * * 1"
+
+concurrency:
+  group: advisory-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  advisory_check:
+    name: Compile check (${{ matrix.os }}) advisory
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          # Scheduled runs execute the default branch's workflow;
+          # check out the integration branch explicitly so the
+          # weekly run tests current code, not stale main.
+          ref: ${{ github.event_name == 'schedule' && 'catchup/main' || '' }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: advisory-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
+      - name: Check gateway compiles (all targets)
+        run: cargo check --locked --all-targets
