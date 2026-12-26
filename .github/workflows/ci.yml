@@ -56,6 +56,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Shared dev-profile entry; this job is the only writer.
+          shared-key: linux-dev
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
       # Examples are not shipped, but they must keep compiling: a broken
       # example is dead code nobody notices. (cargo test also builds
@@ -124,7 +126,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
+          # Restore-only consumer of the test job's dev entry.
+          shared-key: linux-dev
+          save-if: false
       - name: Determine diff base
         id: base
         shell: bash
@@ -158,18 +162,20 @@ jobs:
           DIFF_BASE: ${{ steps.base.outputs.base }}
         run: python3 tools/lint_changed.py --base "$DIFF_BASE" --clippy-json clippy.json
 
-  # Compile-check only: no Windows/macOS artifacts are shipped
+  # Compile-check only: no Windows artifacts are shipped
   # (multi-platform release prep was explicitly rejected), but the
-  # #[cfg(windows)] / non-unix branches must not rot uncompiled.
-  # Not a release gate: a Windows-only break must not block the
-  # Arch package, it must just be visible here.
+  # #[cfg(windows)] branches must not rot uncompiled. Windows is
+  # blocking. macOS/ARM64 advisory checks live in
+  # macos-advisory.yml so their runner queue cannot cancel or
+  # redden this workflow; a completed advisory failure still
+  # blocks merge by PR-watch rule.
   cross_check:
     name: Compile check (${{ matrix.os }})
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -199,6 +205,9 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Release-profile entry, separate from linux-dev: dev
+          # artifacts do not serve a release build. This job writes.
+          shared-key: linux-release
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
       - name: Build release binary
         run: cargo build --release --locked
