@@ -1015,6 +1015,7 @@ pub(crate) fn scope_target(state: &AppState, model_str: &str) -> (String, bool) 
 pub(crate) fn nested_model_scope_denied(
     state: &AppState,
     entry: &crate::server::security::ApiKeyEntry,
+    dispatch_provider: &str,
     body: &Value,
 ) -> Option<String> {
     if let Some(models) = body.get("models") {
@@ -1027,7 +1028,7 @@ pub(crate) fn nested_model_scope_denied(
                 else {
                     return Some("models".to_string());
                 };
-                if !state.api_keys.admits_candidate(entry, "openrouter", model) {
+                if !state.api_keys.admits_candidate(entry, dispatch_provider, model) {
                     return Some(model.to_string());
                 }
             }
@@ -1058,12 +1059,12 @@ pub(crate) fn nested_model_scope_denied(
                 }
                 // Provider-only scope (mode "all" plus a provider
                 // list) is not widened by an upstream slug: dispatch
-                // still leaves through OpenRouter. A model-restricted
-                // key needs provider-wide OpenRouter access before a
+                // still leaves through that provider. A model-restricted
+                // key needs provider-wide dispatch-provider access before a
                 // slug list is provably inside its scope.
                 let model_restricted =
                     entry.model_access_mode == "restricted" && entry.role != "admin";
-                if model_restricted && !state.api_keys.admits_provider(entry, "openrouter") {
+                if model_restricted && !state.api_keys.admits_provider(entry, dispatch_provider) {
                     return Some(format!("provider.{key}"));
                 }
             }
@@ -1074,9 +1075,9 @@ pub(crate) fn nested_model_scope_denied(
     // request executes beyond the judged top-level model:
     // fallback routing, prompt transforms, paid plugins. Empty
     // spellings are no-ops; anything meaningful needs the same
-    // provider-wide OpenRouter scope as a provider slug list.
+    // provider-wide dispatch-provider scope as a provider slug list.
     let model_restricted = entry.model_access_mode == "restricted" && entry.role != "admin";
-    if model_restricted && !state.api_keys.admits_provider(entry, "openrouter") {
+    if model_restricted && !state.api_keys.admits_provider(entry, dispatch_provider) {
         for key in ["route", "transforms", "plugins"] {
             let meaningful = match body.get(key) {
                 None | Some(Value::Null) => false,
@@ -2963,7 +2964,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // `provider.order`/`only`/`ignore`): the top-level model
         // must not act as a cheap decoy for an expensive nested
         // target forwarded verbatim to OpenRouter.
-        if let Some(denied) = nested_model_scope_denied(&state, entry, &req.body) {
+        if let Some(denied) = nested_model_scope_denied(
+            &state,
+            entry,
+            // Bare/combo targets can still resolve to an OpenRouter
+            // candidate, the only chat lane honouring nested fields;
+            // judge that worst case until dispatch names a provider.
+            explicit_provider.as_deref().unwrap_or("openrouter"),
+            &req.body,
+        ) {
             let e = crate::errors::ApiError::model_not_allowed(&entry.name, &denied);
             return e.into_response_for(req.inbound_format);
         }
@@ -3536,7 +3545,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // fresh scope for the same reason.
                     if scoped {
                         if let Some(denied) =
-                            nested_model_scope_denied(&state, &fresh, &req.body)
+                            nested_model_scope_denied(&state, &fresh, &cand.provider, &req.body)
                         {
                             let e = crate::errors::ApiError::model_not_allowed(
                                 &fresh.name,

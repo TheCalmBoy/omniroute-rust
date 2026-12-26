@@ -1018,6 +1018,26 @@ async fn restricted_key_nested_and_batch_decoys_cannot_widen_scope() {
         assert_ne!(r.status(), 403, "provider-wide key refused {extra} by scope");
     }
 
+    // Nested scope judges the dispatch provider, not hardcoded
+    // OpenRouter: a provider-wide mock key may carry routing fields
+    // on the mock lane (unsupported-param may still refuse later),
+    // while the same fields on a model-restricted mock key refuse.
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&wildcard.key)
+        .json(&json!({"model": "openai-compatible-mock/cheap", "route": "fallback",
+            "models": ["anything"], "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_ne!(r.status(), 403, "dispatch-provider scope judged as openrouter");
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&restricted.key)
+        .json(&json!({"model": "openai-compatible-mock/cheap", "route": "fallback",
+            "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 403, "model-restricted dispatch lane widened by route");
+
     // S3: batch params hide behind a cheap decoy (header and body).
     let batch = |model: &str| json!({"model": "openai-compatible-mock/cheap",
         "requests": [{"custom_id": "a", "params": {"model": model, "max_tokens": 8,

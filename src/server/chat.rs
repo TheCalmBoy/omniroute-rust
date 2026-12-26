@@ -1221,7 +1221,7 @@ fn batch_scope_denied(
 ) -> Option<String> {
     let entry = crate::server::auth::model_access_entry(state, headers)?;
     if let Some(denied) =
-        crate::core::chat_core::nested_model_scope_denied(state, &entry, body)
+        crate::core::chat_core::nested_model_scope_denied(state, &entry, provider, body)
     {
         return Some(denied);
     }
@@ -1248,7 +1248,7 @@ fn batch_scope_denied(
                 return Some(model.to_string());
             }
             if let Some(denied) =
-                crate::core::chat_core::nested_model_scope_denied(state, &entry, params)
+                crate::core::chat_core::nested_model_scope_denied(state, &entry, provider, params)
             {
                 return Some(denied);
             }
@@ -1703,7 +1703,7 @@ async fn passthrough(
         if let Ok(body) = parse_body(&bytes) {
             let denied = crate::server::auth::model_access_entry(&state, &headers)
                 .and_then(|entry| {
-                    crate::core::chat_core::nested_model_scope_denied(&state, &entry, &body)
+                    crate::core::chat_core::nested_model_scope_denied(&state, &entry, &provider, &body)
                 })
                 .or_else(|| {
                     (sub == "batches")
@@ -1921,7 +1921,7 @@ async fn passthrough(
     {
         let denied = crate::server::auth::model_access_entry(&state, &headers)
             .and_then(|entry| {
-                crate::core::chat_core::nested_model_scope_denied(&state, &entry, &body)
+                crate::core::chat_core::nested_model_scope_denied(&state, &entry, &provider, &body)
             })
             .or_else(|| {
                 (sub == "batches")
@@ -3490,7 +3490,7 @@ async fn passthrough_raw(
     if let Some(body) = &json_body {
         if let Some(denied) = crate::server::auth::model_access_entry(&state, &headers)
             .and_then(|entry| {
-                crate::core::chat_core::nested_model_scope_denied(&state, &entry, body)
+                crate::core::chat_core::nested_model_scope_denied(&state, &entry, &provider, body)
             })
         {
             return scope_denied_error(&state, &headers, &provider, &denied).into();

@@ -6556,6 +6556,17 @@ mod tests {
     fn grouped_provider_loops_still_exclude_hidden_models() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Isolate the fixture from the built-in free lane and the
+        // registry seeds: `for_tests` pins the lane on, and its
+        // catalogued free models (plus groq/openai seed models)
+        // outrank the unknown-context `zz-` ids, so the capped
+        // free pool filled its 12 slots before groq's copy was
+        // reached and the presence assertion below judged catalog
+        // contents, not hidden-model exclusion. A synced list is
+        // authoritative, so each provider fields exactly its two
+        // declared ids.
+        *state.free_lane_opt_in.write().unwrap() =
+            crate::opencode_free::FreeLaneOptIn::disabled();
         for (provider, hidden) in [
             ("openai", vec!["zz-shared-hidden-free".to_string()]),
             ("groq", Vec::new()),
@@ -6570,6 +6581,7 @@ mod tests {
                         "zz-shared-visible".into(),
                         "zz-shared-hidden-free".into(),
                     ],
+                    synced_at_ms: 1,
                     hidden_models: hidden,
                     enabled: true,
                     ..Default::default()
@@ -6586,11 +6598,18 @@ mod tests {
         let hidden_providers: Vec<&str> =
             hidden.iter().map(|c| c.provider.as_str()).collect();
         assert_eq!(hidden_providers, vec!["groq"], "{hidden:?}");
-        // Auto roster: one candidate per keyed provider, never the
-        // hidden id.
+        // Auto roster: one candidate per keyed provider. The hide
+        // is openai-local, so openai must field its visible id;
+        // groq, which does not hide the `-free` id, may field it.
         let auto = resolve_candidates(&state, "auto/best");
         assert!(
-            auto.iter().all(|c| c.model != "zz-shared-hidden-free"),
+            auto.iter().any(|c| c.provider == "openai"
+                && c.model == "zz-shared-visible"),
+            "{auto:?}"
+        );
+        assert!(
+            !auto.iter().any(|c| c.provider == "openai"
+                && c.model == "zz-shared-hidden-free"),
             "{auto:?}"
         );
         for provider in ["groq", "openai"] {
