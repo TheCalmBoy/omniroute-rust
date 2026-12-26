@@ -42,12 +42,80 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  test:
-    name: Test suite
-    if: github.event_name != 'schedule'
+  # Docs-only PRs skip heavy jobs. Deny-by-default allowlist:
+  # every changed file must be under docs/ or a root *.md.
+  # Anything else (src, workflows, Cargo, tools, packaging,
+  # dashboard assets) runs everything. --no-renames makes a
+  # rename show as delete+add, so the source path is classified
+  # too (src/foo.rs -> docs/foo.md is not docs-only), and an
+  # empty diff is never docs-only.
+  changes:
+    name: Changes (docs-only?)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify changed files
+        id: classify
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]
+          docs_only=true
+          changed=0
+          while IFS= read -r f; do
+            [[ -n "$f" ]] || continue
+            changed=$((changed + 1))
+            case "$f" in
+              docs/*) ;;
+              *.md) [[ "$f" != */* ]] || docs_only=false ;;
+              *) docs_only=false ;;
+            esac
+          done < <(git diff --no-renames --name-only "$PR_BASE...HEAD")
+          [[ "$changed" -ge 1 ]] || docs_only=false
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "docs_only=$docs_only"
+
+  # Test suite via cargo-nextest: one build job archives the
+  # compiled test binaries, three shard jobs run partitions of
+  # the archive in parallel, an aggregator named "Test suite"
+  # (the check name consumers already know) verifies every
+  # shard passed and the executed count matches the archive.
+  # Doctests are not run by nextest, so they run explicitly in
+  # the build job. Retries are 0 (.config/nextest.toml).
+  test_build:
+    name: Test build (nextest archive)
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      archive_sha256: ${{ steps.archive.outputs.sha256 }}
+      test_total: ${{ steps.archive.outputs.test_total }}
+    env:
+      NEXTEST_VERSION: "0.9.154"
+      NEXTEST_SHA256: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
     steps:
+      # Pinned prebuilt nextest, checksum hardcoded here (never
+      # fetched from the same release), installed before checkout
+      # outside the workspace, invoked by absolute path.
+      - name: Install pinned cargo-nextest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
+          "$RUNNER_TEMP/nextest/cargo-nextest" --version
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
@@ -59,50 +127,133 @@ jobs:
           # Shared dev-profile entry; this job is the only writer.
           shared-key: linux-dev
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
-      # Examples are not shipped, but they must keep compiling: a broken
-      # example is dead code nobody notices. (cargo test also builds
-      # them; this step names the failure instead of burying it.)
       - name: Check examples compile
         run: cargo check --locked --examples
-      # Capture the full output to test.log (pipefail so a test
-      # failure still fails the step through tee): on failure the
-      # steps below annotate each failing test by name and upload
-      # the log, so a red run is diagnosable from the checks page
-      # and the artifact without re-running.
-      - name: Run test suite
+      - name: Run doctests (nextest does not run them)
+        run: cargo test --locked --doc
+      - name: Archive test binaries
+        id: archive
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nextest/cargo-nextest" nextest archive --locked \
+            --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst"
+          total="$("$RUNNER_TEMP/nextest/cargo-nextest" nextest list \
+            --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst" | wc -l)"
+          echo "test_total=$total" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/nextest-archive.tar.zst" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "archived tests: $total"
+      # Tests spawning the gateway use CARGO_BIN_EXE_omniroute,
+      # which points at target/debug/omniroute on the build
+      # machine; ship that binary with the archive.
+      - name: Build gateway binary for spawn tests
+        run: cargo build --locked --bin omniroute
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive-${{ github.sha }}
+          path: ${{ runner.temp }}/nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-binary-${{ github.sha }}
+          path: target/debug/omniroute
+          if-no-files-found: error
+          retention-days: 1
+
+  test_shard:
+    name: Test shard ${{ matrix.shard }}/3
+    if: github.event_name != 'schedule'
+    needs: test_build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      NEXTEST_VERSION: "0.9.154"
+      NEXTEST_SHA256: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
+    steps:
+      - name: Install pinned cargo-nextest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
+      # Same-revision checkout: tests read fixtures/source paths.
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debug-binary-${{ github.sha }}
+          path: target/debug
+      - name: Place gateway binary for spawn tests
+        run: chmod +x target/debug/omniroute
+      - name: Verify archive hash from build job outputs
+        env:
+          EXPECTED_SHA256: ${{ needs.test_build.outputs.archive_sha256 }}
+        run: echo "${EXPECTED_SHA256}  $RUNNER_TEMP/nextest-archive.tar.zst" | sha256sum -c -
+      - name: Run test partition
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked 2>&1 | tee test.log
-      - name: Annotate failing tests
-        if: failure()
-        shell: bash
-        run: |
-          if [[ ! -f test.log ]]; then
-            echo "::error title=Test suite failed::no test.log captured (an earlier step failed before the test suite ran)"
-            exit 0
-          fi
-          # Strip ANSI colour (CARGO_TERM_COLOR=always) before
-          # matching libtest's "test <name> ... FAILED" lines.
-          names="$(sed $'s/\033\\[[0-9;]*[A-Za-z]//g' test.log \
-            | grep -E '^test .+ \.\.\. FAILED$' \
-            | sed -E 's/^test (.+) \.\.\. FAILED$/\1/' \
-            | sort -u || true)"
-          if [[ -z "$names" ]]; then
-            echo "::error title=Test suite failed::cargo test failed with no FAILED test lines (compile error or harness failure); see the test-log artifact"
-          else
-            while IFS= read -r name; do
-              echo "::error title=Test failed::$name"
-            done <<< "$names"
-          fi
-      - name: Upload test log
-        if: failure()
+          "$RUNNER_TEMP/nextest/cargo-nextest" nextest run \
+            --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst" \
+            --profile ci --partition slice:${{ matrix.shard }}/3 \
+            --no-fail-fast 2>&1 | tee "test-shard-${{ matrix.shard }}.log"
+      - name: Upload shard log
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-log
-          path: test.log
+          name: test-shard-log-${{ matrix.shard }}
+          path: test-shard-${{ matrix.shard }}.log
           if-no-files-found: ignore
           retention-days: 30
+
+  test:
+    name: Test suite
+    if: ${{ always() && github.event_name != 'schedule' }}
+    needs: [test_build, test_shard, changes]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          pattern: test-shard-log-*
+          path: shard-logs
+          merge-multiple: true
+      - name: Verify shards passed and counts add up
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          BUILD_RESULT: ${{ needs.test_build.result }}
+          SHARD_RESULT: ${{ needs.test_shard.result }}
+          TEST_TOTAL: ${{ needs.test_build.outputs.test_total }}
+        run: |
+          set -euo pipefail
+          if [[ "$DOCS_ONLY" == "true" ]]; then
+            echo "docs-only PR: heavy test jobs skipped by classification"
+            exit 0
+          fi
+          [[ "$BUILD_RESULT" == "success" && "$SHARD_RESULT" == "success" ]] || {
+            echo "::error title=Test suite failed::build=$BUILD_RESULT shards=$SHARD_RESULT; see shard logs"
+            grep -hE 'FAIL|failed' shard-logs/*.log | head -50 || true
+            exit 1
+          }
+          ran="$(sed -e 's/\x1b\[[0-9;]*m//g' shard-logs/*.log | grep -hoE '[0-9]+ tests run' | grep -oE '^[0-9]+' | awk '{s+=$1} END {print s+0}')"
+          echo "tests run across shards: $ran (archive total: $TEST_TOTAL)"
+          [[ "$ran" == "$TEST_TOTAL" ]] || {
+            echo "::error title=Test count mismatch::ran $ran of $TEST_TOTAL archived tests"
+            exit 1
+          }
 
   # Diff-scoped fmt/clippy ratchet (tools/lint_changed.py): the tree
   # is not rustfmt-clean and clippy has pre-existing warnings, so
@@ -112,7 +263,8 @@ jobs:
   # lands on a changed line. Compile errors fail anywhere.
   lint:
     name: Lint (fmt/clippy ratchet)
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -171,7 +323,8 @@ jobs:
   # blocks merge by PR-watch rule.
   cross_check:
     name: Compile check (${{ matrix.os }})
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -191,11 +344,19 @@ jobs:
       - name: Check gateway compiles (all targets)
         run: cargo check --locked --all-targets
 
-  perf_gate:
-    name: Heavy-load perf gate
-    if: github.event_name != 'schedule'
+  # Dedicated release build: exact package env baked in
+  # (build-id + pkgrel), hashed immediately, nothing from the
+  # repo executed after the build. perf_gate and arch_bin
+  # consume this artifact same-run; neither rebuilds, and the
+  # shipped binary is never one a test/perf step ran first.
+  release_build:
+    name: Release build (shared artifact)
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    outputs:
+      binary_sha256: ${{ steps.build.outputs.sha256 }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -205,12 +366,50 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Release-profile entry, separate from linux-dev: dev
-          # artifacts do not serve a release build. This job writes.
           shared-key: linux-release
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Validate pkgrel input
+        env:
+          PKGREL_INPUT: ${{ inputs.pkgrel || '1' }}
+        run: |
+          if [[ ! "$PKGREL_INPUT" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]]; then
+            echo "invalid pkgrel input: $PKGREL_INPUT" >&2
+            exit 1
+          fi
+          echo "PKGREL=$PKGREL_INPUT" >> "$GITHUB_ENV"
+      - name: Build release binary with package identity
+        id: build
+        run: |
+          set -euo pipefail
+          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" OMNIROUTE_PKGREL="$PKGREL" cargo build --release --locked
+          echo "sha256=$(sha256sum target/release/omniroute | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binary-${{ github.sha }}
+          path: target/release/omniroute
+          if-no-files-found: error
+          retention-days: 1
+
+  perf_gate:
+    name: Heavy-load perf gate
+    if: github.event_name != 'schedule'
+    needs: [release_build, changes]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binary-${{ github.sha }}
+          path: target/release
+      - name: Verify shared binary hash
+        env:
+          EXPECTED_SHA256: ${{ needs.release_build.outputs.binary_sha256 }}
+        run: |
+          echo "${EXPECTED_SHA256}  target/release/omniroute" | sha256sum -c -
+          chmod +x target/release/omniroute
       # Pedro mandate 2026-12-19: every feature tested under heavy
       # load before release, on barely any resources. Seeds 250
       # accounts / 10k models / 35 combos / 400k history rows,
@@ -232,7 +431,7 @@ jobs:
   arch_bin:
     name: Build Arch Linux binary package
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [test, supply_chain, cargo_audit, perf_gate]
+    needs: [test, supply_chain, cargo_audit, perf_gate, release_build]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Least privilege: read-only; no attestation/provenance
@@ -280,13 +479,20 @@ jobs:
           # text.
           [[ "$pkgver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binary-${{ github.sha }}
+          path: target/release
       - name: Build release binary archive
         id: archive
         env:
           PKGVER: ${{ steps.version.outputs.pkgver }}
+          EXPECTED_SHA256: ${{ needs.release_build.outputs.binary_sha256 }}
         run: |
-          # Bake the exact commit into --version (build.rs).
-          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" OMNIROUTE_PKGREL="$PKGREL" cargo build --release --locked
+          # Shared artifact from release_build, built with the
+          # exact commit/pkgrel baked into --version (build.rs);
+          # verify against the hash from that job's outputs.
+          echo "${EXPECTED_SHA256}  target/release/omniroute" | sha256sum -c -
           mkdir -p dist/root dist/release
           install -m 755 target/release/omniroute dist/root/omniroute
           # CycloneDX SBOM from the committed lockfile (stdlib-only
@@ -618,7 +824,8 @@ jobs:
 
   supply_chain:
     name: Supply chain (SBOM contents + vendored hashes)
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -676,7 +883,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Exact-key cache only, no restore-keys fallback: the
+      # saving job never executes PR code, and only trusted
+      # refs save. A miss builds from pinned source as before.
+      - name: Restore cached cargo-audit
+        id: audit-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cargo-audit-build/bin
+          key: cargo-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ env.CARGO_AUDIT_SOURCE_SHA256 }}-${{ env.RUST_TOOLCHAIN }}-ubuntu-24.04
       - name: Build pinned cargo-audit before checkout
+        if: steps.audit-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/cargo-audit-build"
@@ -697,6 +914,18 @@ jobs:
           [[ "$("$work/bin/cargo-audit" --version)" == "cargo-audit $CARGO_AUDIT_VERSION" ]]
           sha256sum "$work/bin/cargo-audit" > "$work/bin/cargo-audit.sha256"
           cat "$work/bin/cargo-audit.sha256"
+      - name: Save cargo-audit cache (trusted refs only)
+        if: steps.audit-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cargo-audit-build/bin
+          key: cargo-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ env.CARGO_AUDIT_SOURCE_SHA256 }}-${{ env.RUST_TOOLCHAIN }}-ubuntu-24.04
+      - name: Verify cargo-audit binary
+        run: |
+          bin="$RUNNER_TEMP/cargo-audit-build/bin/cargo-audit"
+          test -x "$bin"
+          [[ "$("$bin" --version)" == "cargo-audit $CARGO_AUDIT_VERSION" ]]
+          sha256sum "$bin" > "$RUNNER_TEMP/cargo-audit-build/bin/cargo-audit.sha256"
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
