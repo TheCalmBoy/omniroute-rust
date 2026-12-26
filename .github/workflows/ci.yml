@@ -136,10 +136,21 @@ jobs:
           echo "test_total=$total" >> "$GITHUB_OUTPUT"
           echo "sha256=$(sha256sum "$RUNNER_TEMP/nextest-archive.tar.zst" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "archived tests: $total"
+      # Tests spawning the gateway use CARGO_BIN_EXE_omniroute,
+      # which points at target/debug/omniroute on the build
+      # machine; ship that binary with the archive.
+      - name: Build gateway binary for spawn tests
+        run: cargo build --locked --bin omniroute
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive-${{ github.sha }}
           path: ${{ runner.temp }}/nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-binary-${{ github.sha }}
+          path: target/debug/omniroute
           if-no-files-found: error
           retention-days: 1
 
@@ -174,6 +185,12 @@ jobs:
         with:
           name: nextest-archive-${{ github.sha }}
           path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debug-binary-${{ github.sha }}
+          path: target/debug
+      - name: Place gateway binary for spawn tests
+        run: chmod +x target/debug/omniroute
       - name: Verify archive hash from build job outputs
         env:
           EXPECTED_SHA256: ${{ needs.test_build.outputs.archive_sha256 }}
