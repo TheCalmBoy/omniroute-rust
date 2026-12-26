@@ -219,7 +219,7 @@ pub async fn login(
         )
         .into();
     }
-    if !state.auth.try_begin_verify() {
+    let Some(verify_guard) = state.auth.try_begin_verify_guard() else {
         state.auth.release_login_attempt(client, direct_loopback);
         let mut resp: axum::response::Response =
             crate::errors::ApiError::new(429, "too many concurrent login attempts").into();
@@ -228,9 +228,9 @@ pub async fn login(
             axum::http::HeaderValue::from_static("1"),
         );
         return resp;
-    }
+    };
     let verified = state.auth.login_result(&password);
-    state.auth.end_verify();
+    drop(verify_guard);
     let verified = match verified {
         Ok(v) => v,
         Err(e) => {
@@ -410,8 +410,9 @@ pub async fn change_password(
     // An untouched default password may be replaced without re-verification (the
     // forced-change flow). Any real password must be proved first — otherwise a
     // stale literal "CHANGEME" would let a hijacked session rotate the password.
-    if !state.auth.is_default_password() {
-        let now = crate::server::security::now_ms();
+    let needs_verify = !state.auth.is_default_password();
+    let now = crate::server::security::now_ms();
+    if needs_verify {
         if let Some(wait) = state.auth.reconfirm_retry_after(now) {
             let mut resp: axum::response::Response = crate::errors::ApiError::new(
                 429,
@@ -427,16 +428,6 @@ pub async fn change_password(
             );
             return resp;
         }
-        if !state.auth.try_begin_verify() {
-            return crate::errors::ApiError::new(429, "too many concurrent verifications").into();
-        }
-        let ok = state.auth.verify(current);
-        state.auth.end_verify();
-        if !ok {
-            state.auth.record_failed_reconfirm(now);
-            return crate::errors::ApiError::new(401, "current_password does not match").into();
-        }
-        state.auth.record_successful_reconfirm();
     }
     // One gated composite (Eli BLOCK7 minor): password change,
     // vault force-lock, and admin-key revocation must not let a
@@ -464,10 +455,37 @@ pub async fn change_password(
         )
         .into();
     }
-    let sessions_degraded = match state
+    // One shared-cap slot covers every PBKDF2 run below: verifying the
+    // current password AND hashing the new one cost the same 600k
+    // iterations. Releasing the slot between them (or never taking it
+    // on the default-password path) let a hijacked session fan out
+    // unbounded concurrent hashes past the cap login/reconfirm obey.
+    // Saturation is not a verdict: no failed guess is recorded for a
+    // password that was never checked. The slot is taken after the
+    // writer gate so a change queued behind a restore does not hold
+    // login/reconfirm capacity while it waits.
+    let Some(verify_guard) = state.auth.try_begin_verify_guard() else {
+        let mut resp: axum::response::Response =
+            crate::errors::ApiError::new(429, "too many concurrent verifications").into();
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        return resp;
+    };
+    if needs_verify && !state.auth.verify(current) {
+        drop(verify_guard);
+        state.auth.record_failed_reconfirm(now);
+        return crate::errors::ApiError::new(401, "current_password does not match").into();
+    }
+    if needs_verify {
+        state.auth.record_successful_reconfirm();
+    }
+    let change = state
         .auth
-        .change_password(new_password, session.as_deref(), generation)
-    {
+        .change_password(new_password, session.as_deref(), generation);
+    drop(verify_guard);
+    let sessions_degraded = match change {
         Ok(degraded) => degraded,
         Err(crate::server::security::ChangePasswordError::Stale) => {
             state.audit(
@@ -1083,6 +1101,7 @@ pub async fn api_keys_create(
     );
     (
         axum::http::StatusCode::CREATED,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
         axum::Json(json!({ "api_key": key_json(&entry, &entry.key) })),
     )
         .into_response()
@@ -1775,6 +1794,13 @@ pub(crate) fn spawn_connection_sync(
     if internal_connection_probe_gate(state, headers, &conn).is_err() {
         return false;
     }
+    // A literal internal base without the per-connection opt-in is
+    // not dialled for any caller, operator included — the same
+    // refusal manual sync-models returns, applied at spawn so a
+    // create/edit/import cannot convert into a background dial.
+    if literal_internal_base_dial_gate(state, &conn).is_err() {
+        return false;
+    }
     let admin_triggered = crate::server::auth::is_admin_key_credential(state, headers);
     // OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE=false means no dialing without
     // being asked: the immediate create/edit sync honours it too, not
@@ -2223,11 +2249,15 @@ fn model_spec_touches_internal_seen(
     // seeds + config credential/tuning models + synced/declared
     // connection models. Checking connection lists only let an
     // alias/combo naming a seed model reroute internal traffic.
-    internal_provider_ids(state).iter().any(|provider| {
-        state
-            .models_for_provider(provider)
-            .iter()
-            .any(|m| m == bare || m == model)
+    // One grouped connection scan for every internal provider, not
+    // a whole-store rescan per provider; the grouped lists are
+    // identical to models_for_provider per provider.
+    let internal_providers = internal_provider_ids(state);
+    let models_by_provider = state.models_for_providers(&internal_providers);
+    internal_providers.iter().any(|provider| {
+        models_by_provider
+            .get(provider)
+            .is_some_and(|models| models.iter().any(|m| m == bare || m == model))
             || state
                 .registry
                 .models_for(provider)
@@ -2581,6 +2611,40 @@ pub(crate) fn internal_connection_probe_gate(
             headers,
             "probing an internal or free-lane provider connection",
         )?;
+    }
+    Ok(())
+}
+
+/// Literal internal base dials need the per-connection opt-in on
+/// every manual and background dial surface, operator included:
+/// `/probe` already rejects such a base through
+/// `validate_base_url_resolved` under `conn.ssrf_policy()`
+/// (PublicOnly without `allowInternal`), while `/test`,
+/// sync-models, test-all/test-batch, the combo probe, and the
+/// immediate/background provider sync only ran the admin-tier
+/// mutation gate, so an operator session (or the sync cadence)
+/// dialled a stored/imported internal base the row never opted
+/// into. Judge the same effective base the dial paths use
+/// (`connection_probe_creds`: own base, else the config/registry
+/// default — a bare ollama row dials loopback). Scope is the base
+/// only; proxy/token/egress internality keeps its existing gates.
+#[allow(clippy::result_large_err)]
+pub(crate) fn literal_internal_base_dial_gate(
+    state: &Arc<AppState>,
+    conn: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    if conn.allow_internal_effective() {
+        return Ok(());
+    }
+    let base = connection_probe_creds(state, conn).1;
+    if base
+        .as_deref()
+        .is_some_and(crate::server::providers_admin::url_host_is_internal)
+    {
+        return Err(crate::errors::ApiError::new(
+            403,
+            "base URL host is an internal/loopback address; set allowInternal to reach it deliberately",
+        ));
     }
     Ok(())
 }
@@ -3045,7 +3109,11 @@ pub async fn provider_connections_update(
         conn.custom_kind = kind.as_str().map(str::to_string);
     }
     if let Some(account) = body.get("account_id").or_else(|| body.get("accountId")) {
-        conn.account_id = account.as_str().map(str::to_string);
+        conn.account_id = account
+            .as_str()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string);
     }
     if let Some(f) = body
         .get("free_lane_account")
@@ -3054,12 +3122,15 @@ pub async fn provider_connections_update(
     {
         conn.free_lane_account = f;
     }
-    if let Some(a) = body
-        .get("api_type")
-        .or_else(|| body.get("apiType"))
-        .and_then(|x| x.as_str())
-    {
-        conn.api_type = Some(a.to_string());
+    // `null` (or a blank string) clears the api type override; a valid
+    // value sets it, trimmed like chat_path/proxy_url below.
+    if let Some(a) = body.get("api_type").or_else(|| body.get("apiType")) {
+        if a.is_null() {
+            conn.api_type = None;
+        } else if let Some(a) = a.as_str() {
+            let a = a.trim();
+            conn.api_type = (!a.is_empty()).then(|| a.to_string());
+        }
     }
     // `null` (or an empty string) clears a custom chat path and returns the
     // provider to its apiType-derived default; a valid path sets it.
@@ -3357,8 +3428,10 @@ pub(crate) fn inherit_sibling_endpoint(state: &Arc<AppState>, conn: &mut Provide
 }
 
 /// Register/refresh a connection in the live registry + credential overlay.
-/// Blank key/base URLs are normalized to `None` so an empty form field can
-/// never shadow the registry defaults (e.g. openrouter without a base URL).
+/// Blank key/base URL/api type/chat path/account id and blank OAuth
+/// token/project fields are normalized to `None` so an empty form field
+/// can never shadow the registry defaults (e.g. openrouter without a
+/// base URL) or read as a stored credential downstream.
 ///
 /// For a compatible (`*-compatible-*`) connection the stored `baseUrl` IS the
 /// endpoint, so a placeholder / template value (`your-`, `example.`, or
@@ -3371,7 +3444,17 @@ pub fn apply_connection(
     state: &Arc<AppState>,
     conn: &mut ProviderConnection,
 ) -> Result<(), String> {
-    for field in [&mut conn.api_key, &mut conn.base_url, &mut conn.api_type] {
+    for field in [
+        &mut conn.api_key,
+        &mut conn.base_url,
+        &mut conn.api_type,
+        &mut conn.chat_path,
+        &mut conn.account_id,
+        &mut conn.oauth.access_token,
+        &mut conn.oauth.refresh_token,
+        &mut conn.oauth.id_token,
+        &mut conn.oauth.project_id,
+    ] {
         if field
             .as_deref()
             .map(str::trim)
@@ -5845,6 +5928,9 @@ pub async fn provider_connections_test(
     if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
         return e.into();
     }
+    if let Err(e) = literal_internal_base_dial_gate(&state, &conn) {
+        return e.into();
+    }
     let test_body: Value = match crate::parse_json_object_body(&bytes) {
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -6134,6 +6220,9 @@ pub async fn provider_connections_sync_models(
     if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
         return e.into();
     }
+    if let Err(e) = literal_internal_base_dial_gate(&state, &conn) {
+        return e.into();
+    }
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
             404,
@@ -6261,6 +6350,9 @@ pub async fn provider_connections_sync_models(
     if let Err(e) = designated_connection_mutation_gate(&state, &headers, &reloaded) {
         return e.into();
     }
+    if let Err(e) = literal_internal_base_dial_gate(&state, &reloaded) {
+        return e.into();
+    }
     conn = reloaded.clone();
     conn.synced_models = models.clone();
     conn.model_metadata = metadata.clone();
@@ -6364,6 +6456,14 @@ fn connection_models_view(
             .cloned()
             .collect()
     };
+    // An alias-spelled hide disables the search surface for this
+    // connection too; the effective (routable) list must not keep
+    // `search` just because this connection did not hide it itself.
+    if crate::search::SearchKind::for_provider(&conn.provider).is_some()
+        && state.model_is_hidden(&conn.provider, "search")
+    {
+        effective.retain(|m| !m.eq_ignore_ascii_case("search"));
+    }
     effective.sort();
     effective.dedup();
     let mut chosen: std::collections::HashMap<String, (usize, String)> =
@@ -6421,7 +6521,9 @@ fn connection_models_view(
             "model": model,
             "source": source,
             "free": crate::router::combo::is_free_model_with(&merged_free, &conn.provider, &model),
-            "hidden": hidden.contains(model.as_str()),
+            "hidden": hidden.contains(model.as_str())
+                || (model.eq_ignore_ascii_case("search")
+                    && state.model_is_hidden(&conn.provider, "search")),
             "capabilities": capability,
         }));
     }
@@ -7008,6 +7110,257 @@ mod tests {
                 .status,
             403
         );
+    }
+
+    #[test]
+    fn literal_internal_base_dial_needs_allow_internal_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        // Every literal-internal spelling, flag absent or explicitly
+        // off: rejected, naming the opt-in. Flag on: allowed.
+        for base in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://192.168.1.10:8000/v1",
+            "http://10.0.0.5:8000/v1",
+            "http://models.internal:8000/v1",
+        ] {
+            for flag in [None, Some(false)] {
+                let conn = ProviderConnection {
+                    id: "c1".into(),
+                    provider: "openai".into(),
+                    base_url: Some(base.into()),
+                    allow_internal: flag,
+                    enabled: true,
+                    ..Default::default()
+                };
+                let err = literal_internal_base_dial_gate(&state, &conn).unwrap_err();
+                assert_eq!(err.status, 403, "{base} flag={flag:?}");
+                assert!(err.message.contains("allowInternal"), "{base}: {}", err.message);
+            }
+            let opted_in = ProviderConnection {
+                id: "c1".into(),
+                provider: "openai".into(),
+                base_url: Some(base.into()),
+                allow_internal: Some(true),
+                enabled: true,
+                ..Default::default()
+            };
+            assert!(
+                literal_internal_base_dial_gate(&state, &opted_in).is_ok(),
+                "{base}"
+            );
+        }
+        // Public bases need no opt-in.
+        for base in ["https://api.openai.com/v1", "http://8.8.8.8:8000/v1"] {
+            let conn = ProviderConnection {
+                id: "c2".into(),
+                provider: "openai".into(),
+                base_url: Some(base.into()),
+                enabled: true,
+                ..Default::default()
+            };
+            assert!(
+                literal_internal_base_dial_gate(&state, &conn).is_ok(),
+                "{base}"
+            );
+        }
+        // Registry-default loopback (bare ollama, no stored base) is
+        // the same dial /probe rejects without the opt-in.
+        let bare = ProviderConnection {
+            id: "c3".into(),
+            provider: "ollama".into(),
+            base_url: None,
+            allow_internal: Some(false),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            literal_internal_base_dial_gate(&state, &bare)
+                .unwrap_err()
+                .status,
+            403
+        );
+        let mut bare_opted_in = bare.clone();
+        bare_opted_in.allow_internal = Some(true);
+        assert!(literal_internal_base_dial_gate(&state, &bare_opted_in).is_ok());
+    }
+
+    #[tokio::test]
+    async fn operator_test_and_sync_reject_literal_internal_base_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        // Stored internal base, no allowInternal: even the operator
+        // session is refused before any dial, on both surfaces and
+        // both test modes (the /probe alignment).
+        let conn = ProviderConnection {
+            id: "c-local".into(),
+            provider: "openai".into(),
+            api_key: Some("k-test".into()),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            allow_internal: Some(false),
+            enabled: true,
+            ..Default::default()
+        };
+        state.provider_connections.upsert(conn.clone()).unwrap();
+        for body in [r#"{"mode":"key"}"#, r#"{"mode":"message","model":"m1"}"#] {
+            let resp = provider_connections_test(
+                State(state.clone()),
+                op_headers.clone(),
+                Path("c-local".to_string()),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status().as_u16(), 403, "operator test {body}");
+        }
+        let resp = provider_connections_sync_models(
+            State(state.clone()),
+            op_headers.clone(),
+            Path("c-local".to_string()),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 403, "operator sync-models");
+        // With the opt-in the gate passes and the dial is attempted
+        // (nothing listens on port 9, so both report failure in-band
+        // with 200 rather than the 403 refusal).
+        let mut opted_in = conn;
+        opted_in.allow_internal = Some(true);
+        state.provider_connections.upsert(opted_in).unwrap();
+        let resp = provider_connections_test(
+            State(state.clone()),
+            op_headers.clone(),
+            Path("c-local".to_string()),
+            axum::body::Bytes::from(r#"{"mode":"key"}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status().as_u16(), 200, "operator test opted in");
+        let resp = provider_connections_sync_models(
+            State(state.clone()),
+            op_headers,
+            Path("c-local".to_string()),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200, "operator sync-models opted in");
+    }
+
+    #[tokio::test]
+    async fn operator_test_all_and_batch_skip_literal_internal_base_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let conn = ProviderConnection {
+            id: "c-local".into(),
+            provider: "openai".into(),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            allow_internal: Some(false),
+            enabled: true,
+            ..Default::default()
+        };
+        state.provider_connections.upsert(conn).unwrap();
+        // Both bulk surfaces skip the row per item (never dial,
+        // never a whole-batch refusal), naming the opt-in, even
+        // for the operator session.
+        let resp = crate::server::dashboard::provider_connections_test_all(
+            State(state.clone()),
+            op_headers.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status().as_u16(), 200, "operator test-all");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let row = &body["results"][0];
+        assert_eq!(row["skipped"], json!(true), "{body}");
+        assert!(
+            row["detail"].as_str().unwrap_or_default().contains("allowInternal"),
+            "{body}"
+        );
+        let resp = crate::server::dashboard::providers_test_batch(
+            State(state.clone()),
+            op_headers,
+            axum::body::Bytes::from(r#"{"mode":"selected","connectionIds":["c-local"]}"#),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200, "operator test-batch");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let row = &body["results"][0];
+        assert_eq!(row["skipped"], json!(true), "{body}");
+        assert!(
+            row["error"].as_str().unwrap_or_default().contains("allowInternal"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_combo_probe_skips_literal_internal_base_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let conn = ProviderConnection {
+            id: "c-local".into(),
+            provider: "openai".into(),
+            api_key: Some("test-key".into()),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            allow_internal: Some(false),
+            enabled: true,
+            ..Default::default()
+        };
+        state.provider_connections.upsert(conn).unwrap();
+        refresh_account_pool(&state, "openai");
+        // Executed combo probe: the sibling is skipped per attempt
+        // naming the opt-in, no probe budget is spent, even for the
+        // operator session.
+        let resp = crate::server::misc::combos_test(
+            State(state.clone()),
+            op_headers,
+            axum::body::Bytes::from(
+                r#"{"execute":true,"combo":{"name":"local-chain","strategy":"priority","providers":["openai/gpt-4o"]}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200, "operator combo test");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let candidate = &body["candidates"][0];
+        assert_eq!(candidate["skipped"], json!(true), "{body}");
+        assert_eq!(candidate["tested"], json!(false), "{body}");
+        let attempt = &candidate["attempts"][0];
+        assert_eq!(attempt["connectionId"], json!("c-local"), "{body}");
+        assert_eq!(attempt["skipped"], json!(true), "{body}");
+        assert!(
+            attempt["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("allowInternal"),
+            "{body}"
+        );
+        assert_eq!(body["probeBudget"]["probesUsed"], json!(0), "{body}");
     }
 
     #[test]
@@ -8205,7 +8558,13 @@ mod tests {
         let mut blank = ProviderConnection {
             free_lane_account: false,
             custom_kind: None,
-            oauth: Default::default(),
+            oauth: crate::oauth::OAuthCredentials {
+                access_token: Some("".into()),
+                refresh_token: Some("  ".into()),
+                id_token: Some(" ".into()),
+                project_id: Some("".into()),
+                ..Default::default()
+            },
             id: "c-blank".into(),
             provider: "openai-compatible-blank".into(),
             name: "blank".into(),
@@ -8213,9 +8572,9 @@ mod tests {
             base_url: Some("   ".into()),
             api_type: None,
             force_responses_upstream: None,
-            chat_path: None,
+            chat_path: Some("  ".into()),
             search_provider: None,
-            account_id: None,
+            account_id: Some(" ".into()),
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -8232,6 +8591,18 @@ mod tests {
         };
         apply_connection(&state, &mut blank).expect("blank base is normalized, not rejected");
         assert!(blank.base_url.is_none());
+        // Create/import reach apply_connection without the PATCH
+        // handler's blank-clearing, so blank chat_path/account_id
+        // normalize here too instead of storing whitespace.
+        assert!(blank.chat_path.is_none());
+        assert!(blank.account_id.is_none());
+        // Blank OAuth fields clear like their siblings: a stored
+        // Some("")/whitespace token reads as a credential to
+        // is_some() consumers and shadows the metadata project id.
+        assert!(blank.oauth.access_token.is_none());
+        assert!(blank.oauth.refresh_token.is_none());
+        assert!(blank.oauth.id_token.is_none());
+        assert!(blank.oauth.project_id.is_none());
 
         // A legitimate local base still registers with is_local = true,
         // but only with the per-connection allow_internal opt-in:
@@ -8715,5 +9086,120 @@ mod tests {
             assert_eq!(state.api_keys.list().len(), 1, "only the direct key exists");
             assert!(state.auth.is_default_password(), "password unchanged");
         }
+    }
+
+    #[tokio::test]
+    async fn change_password_hash_shares_the_concurrent_verify_cap() {
+        // Hashing the new password costs the same PBKDF2 run as
+        // verifying the current one, but the slot was released before
+        // the hash — and never taken at all on the default-password
+        // path — so a hijacked session could fan out unbounded
+        // concurrent hashes past the shared cap of 4.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let body = axum::body::Bytes::from(
+            serde_json::json!({"new_password": "a-real-password"}).to_string(),
+        );
+        let held: Vec<_> = (0..4)
+            .map(|_| state.auth.try_begin_verify_guard().unwrap())
+            .collect();
+        // Default-password flow (no current-password verify): the hash
+        // alone must still be refused while the cap is saturated, and
+        // the password must stay untouched.
+        let resp = change_password(State(state.clone()), headers.clone(), body.clone()).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert!(state.auth.is_default_password());
+        drop(held);
+        // Slots released: the change succeeds and leaks no slot, so a
+        // saturated cap afterwards is exactly the four taken here.
+        let resp = change_password(State(state.clone()), headers, body).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(!state.auth.is_default_password());
+        let held: Vec<_> = (0..4)
+            .map(|_| state.auth.try_begin_verify_guard().unwrap())
+            .collect();
+        assert!(state.auth.try_begin_verify_guard().is_none());
+        drop(held);
+    }
+
+    /// Grouped-scan characterization: the bare-model internal
+    /// check judges every internal provider from one grouped model
+    /// scan instead of rescanning per provider. A bare model only
+    /// the second internal provider serves still touches internal,
+    /// a model only a public provider serves does not, and a model
+    /// hidden on its internal connection still counts (the
+    /// connection-list fallback, unchanged).
+    #[test]
+    fn grouped_internal_touch_still_finds_bare_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (id, provider, base_url, model, hidden) in [
+            (
+                "c-internal-a",
+                "ollama",
+                "http://127.0.0.1:11434/v1",
+                "zz-internal-a",
+                false,
+            ),
+            (
+                "c-internal-b",
+                "lmstudio",
+                "http://127.0.0.1:1234/v1",
+                "zz-internal-b",
+                false,
+            ),
+            (
+                "c-internal-hidden",
+                "ollama",
+                "http://127.0.0.1:11434/v1",
+                "zz-internal-hidden",
+                true,
+            ),
+            (
+                "c-public",
+                "openai",
+                "https://api.openai.com/v1",
+                "zz-public-only",
+                false,
+            ),
+        ] {
+            state
+                .provider_connections
+                .upsert(ProviderConnection {
+                    id: id.into(),
+                    provider: provider.into(),
+                    base_url: Some(base_url.into()),
+                    allow_internal: Some(true),
+                    model_list: vec![model.into()],
+                    hidden_models: if hidden {
+                        vec![model.into()]
+                    } else {
+                        Vec::new()
+                    },
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(model_spec_touches_internal(&state, "zz-internal-a"));
+        assert!(model_spec_touches_internal(&state, "zz-internal-b"));
+        assert!(model_spec_touches_internal(&state, "zz-internal-hidden"));
+        assert!(!model_spec_touches_internal(&state, "zz-public-only"));
+        assert!(!model_spec_touches_internal(&state, "zz-no-such-model"));
     }
 }

@@ -64,7 +64,7 @@ fn parse_pid_record(text: &str) -> Option<PidRecord> {
 }
 
 fn read_pid_record() -> Option<PidRecord> {
-    parse_pid_record(&std::fs::read_to_string(pid_file()).ok()?)
+    parse_pid_record(&crate::read_regular_file_to_string(&pid_file()).ok()?)
 }
 
 fn proc_start_ticks(pid: i32) -> Option<u64> {

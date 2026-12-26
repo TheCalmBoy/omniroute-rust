@@ -1108,6 +1108,55 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
     );
 }
 
+/// A config/env credential (`account == None`) that was dispatched and
+/// refused must not be redrawn inside the same candidate rotation: it
+/// is the whole pool, so a second draw is the same credential answering
+/// the same refusal again. The rotation budget counts lane ids, so
+/// duplicate lanes (egress variants of one credential) must not turn
+/// into duplicate dispatches either.
+#[tokio::test]
+async fn config_credential_is_not_redrawn_after_a_dispatched_refusal() {
+    // Counting mock upstream that always refuses with a retryable 500.
+    let hits = Arc::new(AtomicU64::new(0));
+    let hits_clone = hits.clone();
+    let app = Router::new().route(
+        "/alpha/v1/chat/completions",
+        post(move || {
+            let hits = hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"error": {"message": "alpha exploded", "type": "server_error"}})),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // No managed accounts: the config credential is the only lane.
+    let cfg = test_config(&mock_base, vec![]);
+    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "openai-compatible-alpha/mock-model", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert!(status.is_server_error(), "status {status}: {text}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the config credential must be dispatched exactly once, not redrawn after its refusal"
+    );
+}
+
 /// The dashboard "Test combo" button must probe a provider's sibling accounts,
 /// not just its first one. One exhausted subscription is not a broken provider:
 /// the Combo page reported the combo as failing while a healthy sibling still
@@ -5758,6 +5807,23 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         .filter_map(|m| m["id"].as_str()).collect();
     assert!(!ids.contains(&"openai-compatible-sync/sync-model-a"), "hidden model filtered");
     assert!(ids.contains(&"openai-compatible-sync/sync-model-b"), "sibling still listed");
+    // api type patch: set (either spelling, trimmed), blank clears, null clears
+    for (patch, want) in [
+        (json!({"api_type": "responses"}), json!("responses")),
+        (json!({"api_type": ""}), Value::Null),
+        (json!({"apiType": "  chat  "}), json!("chat")),
+        (json!({"api_type": null}), Value::Null),
+        (json!({"apiType": "chat"}), json!("chat")),
+        (json!({"apiType": null}), Value::Null),
+    ] {
+        let r = client
+            .patch(format!("{gw}/v1/provider-connections/sync-conn"))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&patch)
+            .send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<Value>().await.unwrap()["connection"]["apiType"], want);
+    }
     // the compatible node surfaces in the catalog for the Compatible section
     let r = client
         .get(format!("{gw}/v1/provider-catalog"))

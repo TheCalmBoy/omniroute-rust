@@ -32,6 +32,8 @@
 //!
 //! Pure functions only. No `AppState`, no logging, no I/O.
 
+use std::collections::HashSet;
+
 use fancy_regex::Regex;
 use once_cell::sync::Lazy;
 use serde_json::{Map, Value};
@@ -222,16 +224,19 @@ fn claude_union_branch_can_be_object(branch: &Map<String, Value>) -> bool {
 
 /// `mergeClaudeRequired` — append unseen string names from a branch's
 /// `required` list.
-fn merge_claude_required(target: &mut Vec<Value>, seen: &mut Vec<String>, branch: &Value) {
+fn merge_claude_required(target: &mut Vec<Value>, seen: &mut HashSet<String>, branch: &Value) {
     let Some(names) = branch.as_array() else {
         return;
     };
     for name in names {
         let Some(name) = name.as_str() else { continue };
-        if seen.iter().any(|known| known == name) {
+        // Hash lookup, not a scan of everything emitted so far: a wide
+        // `required` list (root plus every `allOf` branch) made the
+        // dedup quadratic in attacker-controlled width.
+        if seen.contains(name) {
             continue;
         }
-        seen.push(name.to_string());
+        seen.insert(name.to_string());
         target.push(Value::String(name.to_string()));
     }
 }
@@ -257,59 +262,72 @@ fn has_root_level_schema_union(schema: &Value) -> bool {
 /// branches all apply at once — contributes `required`; `anyOf`/`oneOf`
 /// requirements are alternatives, so promoting them would reject calls the
 /// original schema accepts.
-pub(crate) fn normalize_claude_tool_input_schema(schema: &Value) -> Value {
+/// In-place form: the copying form cloned the whole schema, then its
+/// `properties` map again, then every contributed branch property, and
+/// the caller deep-compared the result against the original to learn
+/// what the union check already knew. Here the union branches are
+/// removed (owned) and their property schemas moved into the root map;
+/// a union-free schema is not touched at all. Field order matches the
+/// copying form: `type` is inserted before a missing `properties`, and
+/// a merged `required` last.
+pub(crate) fn normalize_claude_tool_input_schema_in_place(schema: &mut Value) -> bool {
     if !has_root_level_schema_union(schema) {
-        return schema.clone();
+        return false;
     }
-    let Some(source) = schema.as_object() else {
-        return schema.clone();
-    };
-    let mut result = source.clone();
-    let mut properties = match source.get("properties") {
-        Some(Value::Object(map)) => map.clone(),
-        _ => Map::new(),
+    let Some(source) = schema.as_object_mut() else {
+        return false;
     };
     let mut required: Vec<Value> = Vec::new();
-    let mut required_seen: Vec<String> = Vec::new();
+    let mut required_seen: HashSet<String> = HashSet::new();
     if let Some(names) = source.get("required") {
         merge_claude_required(&mut required, &mut required_seen, names);
     }
 
+    // Remove the unions first (in keyword order, which decides
+    // first-branch-wins) so branch properties can be moved while the
+    // root `properties` map is borrowed mutably.
+    let mut unions: Vec<(&str, Value)> = Vec::new();
     for keyword in CLAUDE_ROOT_UNION_KEYWORDS {
-        let Some(branches) = result.remove(keyword) else {
-            continue;
-        };
-        let Some(branches) = branches.as_array() else {
-            continue;
-        };
-        for branch in branches {
-            let Some(branch) = branch.as_object() else {
+        if let Some(branches) = source.remove(keyword) {
+            unions.push((keyword, branches));
+        }
+    }
+
+    source.insert("type".into(), Value::String("object".into()));
+    if !matches!(source.get("properties"), Some(Value::Object(_))) {
+        source.insert("properties".into(), Value::Object(Map::new()));
+    }
+    if let Some(Value::Object(properties)) = source.get_mut("properties") {
+        for (keyword, branches) in unions {
+            let Value::Array(branches) = branches else {
                 continue;
             };
-            if !claude_union_branch_can_be_object(branch) {
-                continue;
-            }
-            if let Some(Value::Object(branch_properties)) = branch.get("properties") {
-                for (name, property_schema) in branch_properties {
-                    if !properties.contains_key(name) {
-                        properties.insert(name.clone(), property_schema.clone());
+            for branch in branches {
+                let Value::Object(mut branch) = branch else {
+                    continue;
+                };
+                if !claude_union_branch_can_be_object(&branch) {
+                    continue;
+                }
+                if keyword == "allOf" {
+                    if let Some(names) = branch.get("required") {
+                        merge_claude_required(&mut required, &mut required_seen, names);
                     }
                 }
-            }
-            if keyword == "allOf" {
-                if let Some(names) = branch.get("required") {
-                    merge_claude_required(&mut required, &mut required_seen, names);
+                if let Some(Value::Object(branch_properties)) = branch.remove("properties") {
+                    for (name, property_schema) in branch_properties {
+                        // Root and earlier branches win a name collision.
+                        properties.entry(name).or_insert(property_schema);
+                    }
                 }
             }
         }
     }
 
-    result.insert("type".into(), Value::String("object".into()));
-    result.insert("properties".into(), Value::Object(properties));
     if !required.is_empty() {
-        result.insert("required".into(), Value::Array(required));
+        source.insert("required".into(), Value::Array(required));
     }
-    Value::Object(result)
+    true
 }
 
 /// Coerce schema numeric fields in place: mutates only the
@@ -333,7 +351,7 @@ pub(crate) fn coerce_schema_numeric_fields_in_place(schema: &mut Value) -> bool 
             }
             // One pass over the entries, dispatching on the key. The
             // previous form probed the map ~35 times per schema node
-            // (9 numeric + 2 contains + 5 object-map + 12 single-schema +
+            // (11 numeric + 2 contains + 5 object-map + 12 single-schema +
             // 4 array fields, each a hash lookup, most of them misses);
             // a clean 20-tool catalogue paid that at every node.
             // `type`/`properties`/`additionalProperties` state for the
@@ -388,7 +406,8 @@ pub(crate) fn coerce_schema_numeric_fields_in_place(schema: &mut Value) -> bool 
                         }
                     }
                     "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
-                    | "minLength" | "maxLength" | "minItems" | "maxItems" | "multipleOf" => {
+                    | "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
+                    | "maxProperties" | "multipleOf" => {
                         changed |= coerce_numeric_string_in_place(key, value);
                     }
                     "minContains" | "maxContains" => {
@@ -506,17 +525,10 @@ fn sanitize_claude_tool_schemas_in_place(tools: &mut Value) -> bool {
         let Some(map) = tool.as_object_mut() else {
             continue;
         };
-        let Some(input_schema) = map.get("input_schema") else {
+        let Some(input_schema) = map.get_mut("input_schema") else {
             continue;
         };
-        if !has_root_level_schema_union(input_schema) {
-            continue;
-        }
-        let normalized = normalize_claude_tool_input_schema(input_schema);
-        if normalized != *input_schema {
-            map.insert("input_schema".into(), normalized);
-            changed = true;
-        }
+        changed |= normalize_claude_tool_input_schema_in_place(input_schema);
     }
     changed
 }
@@ -576,120 +588,178 @@ fn is_plain_string_type(type_value: Option<&Value>) -> bool {
     }
 }
 
-fn schema_requires(required: Option<&Value>, key: &str) -> bool {
+/// The schema's `required` names as a set, built once per schema.
+/// Looking each property up in the raw array instead re-scanned the
+/// whole list per property — quadratic when both `properties` and
+/// `required` are wide, which the request body alone controls.
+fn required_name_set(required: Option<&Value>) -> HashSet<&str> {
     required
         .and_then(Value::as_array)
-        .map(|keys| keys.iter().any(|k| k.as_str() == Some(key)))
-        .unwrap_or(false)
+        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
 }
 
-fn append_null_omission_marker(description: Option<&Value>) -> String {
-    match description.and_then(Value::as_str) {
-        Some(text) if !text.is_empty() => {
+/// Append the omission note to `description` in place; `true` iff it
+/// changed (a description already carrying the note is left alone).
+fn append_null_omission_marker_in_place(prop: &mut Map<String, Value>) -> bool {
+    match prop.get_mut("description") {
+        Some(Value::String(text)) if !text.is_empty() => {
             if text.contains(NULL_OMISSION_NOTE) {
-                text.to_string()
+                false
             } else {
-                format!("{text} ({NULL_OMISSION_NOTE})")
+                text.push_str(" (");
+                text.push_str(NULL_OMISSION_NOTE);
+                text.push(')');
+                true
             }
         }
-        _ => NULL_OMISSION_NOTE.to_string(),
+        Some(value) => {
+            *value = Value::String(NULL_OMISSION_NOTE.to_string());
+            true
+        }
+        None => {
+            prop.insert(
+                "description".into(),
+                Value::String(NULL_OMISSION_NOTE.to_string()),
+            );
+            true
+        }
     }
 }
 
-/// `widenTypeWithNull` — `None` when there is no `type` to widen, so a
-/// property keeps its original shape instead of gaining `"type": null`.
-fn widen_type_with_null(type_value: Option<&Value>) -> Option<Value> {
-    match type_value {
-        Some(Value::String(tag)) => Some(Value::Array(vec![
-            Value::String(tag.clone()),
-            Value::String("null".into()),
-        ])),
+/// `widenTypeWithNull`, in place — no change when there is no `type` to
+/// widen, so a property keeps its original shape instead of gaining
+/// `"type": null`, and none when the type already admits `null`.
+fn widen_type_with_null_in_place(prop: &mut Map<String, Value>) -> bool {
+    match prop.get_mut("type") {
+        Some(value @ Value::String(_)) => {
+            let Value::String(tag) = std::mem::replace(value, Value::Null) else {
+                unreachable!("matched a string type above")
+            };
+            *value = Value::Array(vec![Value::String(tag), Value::String("null".into())]);
+            true
+        }
         Some(Value::Array(tags)) => {
             if tags.iter().any(|tag| tag.as_str() == Some("null")) {
-                return Some(Value::Array(tags.clone()));
+                false
+            } else {
+                tags.push(Value::String("null".into()));
+                true
             }
-            let mut next = tags.clone();
-            next.push(Value::String("null".into()));
-            Some(Value::Array(next))
         }
-        _ => None,
+        _ => false,
     }
+}
+
+/// Sibling keywords that can still forbid `null` after `type`/`enum` are
+/// widened: a `$ref` target, a `const`, or a composition/conditional branch
+/// is evaluated alongside the widened keywords, so advertising the sentinel
+/// there hands the model a value the schema itself rejects. Keywords that
+/// only constrain strings/objects/arrays (`pattern`, `minLength`,
+/// `properties`, `items`, …) pass `null` untouched and do not block.
+fn has_null_blocking_sibling(map: &Map<String, Value>) -> bool {
+    [
+        "$ref",
+        "$dynamicRef",
+        "const",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+        "if",
+    ]
+    .iter()
+    .any(|keyword| map.contains_key(*keyword))
 }
 
 /// `shouldInjectNullOmission` — optional, default-less, enum-valued.
-pub(crate) fn should_inject_null_omission(key: &str, prop: &Value, required: Option<&Value>) -> bool {
+pub(crate) fn should_inject_null_omission(
+    key: &str,
+    prop: &Value,
+    required: &HashSet<&str>,
+) -> bool {
     let Some(map) = prop.as_object() else {
         return false;
     };
     map.get("enum").map(Value::is_array).unwrap_or(false)
-        && !schema_requires(required, key)
+        && !required.contains(key)
         && !map.contains_key("default")
+        && !has_null_blocking_sibling(map)
 }
 
 /// `shouldInjectStringNullOmission` — optional, default-less, plain string,
 /// and not an enum (enums belong to the helper above).
-pub(crate) fn should_inject_string_null_omission(key: &str, prop: &Value, required: Option<&Value>) -> bool {
+pub(crate) fn should_inject_string_null_omission(
+    key: &str,
+    prop: &Value,
+    required: &HashSet<&str>,
+) -> bool {
     let Some(map) = prop.as_object() else {
         return false;
     };
-    !map.get("enum").map(Value::is_array).unwrap_or(false)
+    // Any `enum` key belongs to the enum helper above: widening only the
+    // type would leave the enum itself forbidding the sentinel.
+    !map.contains_key("enum")
         && is_plain_string_type(map.get("type"))
         && !schema_type_includes(map.get("type"), "null")
-        && !schema_requires(required, key)
+        && !required.contains(key)
         && !map.contains_key("default")
+        && !has_null_blocking_sibling(map)
 }
 
-pub(crate) fn widen_property_for_null_omission(prop: &Map<String, Value>) -> Value {
-    let mut widened = prop.clone();
-    if let Some(Value::Array(values)) = prop.get("enum") {
-        let mut next = values.clone();
-        if !next.iter().any(Value::is_null) {
-            next.push(Value::Null);
+/// Widen one enum property in place; `true` iff anything changed, so a
+/// second pass over an already-widened property reports no change
+/// without cloning the property (nested schema included) to compare.
+pub(crate) fn widen_property_for_null_omission_in_place(prop: &mut Map<String, Value>) -> bool {
+    let mut changed = false;
+    if let Some(Value::Array(values)) = prop.get_mut("enum") {
+        if !values.iter().any(Value::is_null) {
+            values.push(Value::Null);
+            changed = true;
         }
-        widened.insert("enum".into(), Value::Array(next));
     }
-    if let Some(type_value) = widen_type_with_null(prop.get("type")) {
-        widened.insert("type".into(), type_value);
-    }
-    widened.insert(
-        "description".into(),
-        Value::String(append_null_omission_marker(prop.get("description"))),
-    );
-    Value::Object(widened)
+    changed |= widen_type_with_null_in_place(prop);
+    changed |= append_null_omission_marker_in_place(prop);
+    changed
 }
 
-pub(crate) fn widen_string_property_for_null_omission(prop: &Map<String, Value>) -> Value {
-    let mut widened = prop.clone();
-    if let Some(type_value) = widen_type_with_null(prop.get("type")) {
-        widened.insert("type".into(), type_value);
-    }
-    widened.insert(
-        "description".into(),
-        Value::String(append_null_omission_marker(prop.get("description"))),
-    );
-    Value::Object(widened)
+/// Widen one plain-string property in place; `true` iff anything changed.
+pub(crate) fn widen_string_property_for_null_omission_in_place(
+    prop: &mut Map<String, Value>,
+) -> bool {
+    let mut changed = widen_type_with_null_in_place(prop);
+    changed |= append_null_omission_marker_in_place(prop);
+    changed
 }
 
 /// Widen the optional, default-less properties of one schema that
 /// `should_inject` selects, in place.
 pub(crate) fn inject_omission_sentinel_in_place(
     schema: &mut Value,
-    should_inject: fn(&str, &Value, Option<&Value>) -> bool,
-    widen: fn(&Map<String, Value>) -> Value,
+    should_inject: fn(&str, &Value, &HashSet<&str>) -> bool,
+    widen: fn(&mut Map<String, Value>) -> bool,
 ) -> bool {
     let Some(map) = schema.as_object_mut() else {
         return false;
     };
+    // A composed/referenced root can require or constrain a property
+    // outside the plain `required` list read below (an `allOf` branch's
+    // `required`, a `$ref` target's `properties`, a root `enum` of whole
+    // objects), so optionality is not decidable from this map alone.
+    // Leave such schemas exactly as the caller wrote them.
+    if has_null_blocking_sibling(map) || map.contains_key("enum") {
+        return false;
+    }
     // Decide first (needs `required` + `properties` borrowed together),
-    // then apply: widening replaces whole property values.
+    // then apply the widening in place.
     let keys: Vec<String> = {
-        let required = map.get("required");
+        let required = required_name_set(map.get("required"));
         let Some(Value::Object(properties)) = map.get("properties") else {
             return false;
         };
         properties
             .iter()
-            .filter(|(key, prop)| should_inject(key, prop, required))
+            .filter(|(key, prop)| should_inject(key, prop, &required))
             .map(|(key, _)| key.clone())
             .collect()
     };
@@ -701,14 +771,8 @@ pub(crate) fn inject_omission_sentinel_in_place(
     };
     let mut changed = false;
     for key in keys {
-        if let Some(prop) = properties.get_mut(&key) {
-            if let Some(prop_map) = prop.as_object() {
-                let widened = widen(prop_map);
-                if widened != *prop {
-                    *prop = widened;
-                    changed = true;
-                }
-            }
+        if let Some(prop_map) = properties.get_mut(&key).and_then(Value::as_object_mut) {
+            changed |= widen(prop_map);
         }
     }
     changed
@@ -733,7 +797,7 @@ pub(crate) fn inject_optional_enum_omission_for_tools_in_place(tools: &mut Value
             changed |= inject_omission_sentinel_in_place(
                 parameters,
                 should_inject_null_omission,
-                widen_property_for_null_omission,
+                widen_property_for_null_omission_in_place,
             );
         }
     }
@@ -755,7 +819,7 @@ pub(crate) fn inject_optional_string_omission_for_tools_in_place(tools: &mut Val
                 changed |= inject_omission_sentinel_in_place(
                     parameters,
                     should_inject_string_null_omission,
-                    widen_string_property_for_null_omission,
+                    widen_string_property_for_null_omission_in_place,
                 );
             }
             continue;
@@ -764,7 +828,7 @@ pub(crate) fn inject_optional_string_omission_for_tools_in_place(tools: &mut Val
             changed |= inject_omission_sentinel_in_place(
                 parameters,
                 should_inject_string_null_omission,
-                widen_string_property_for_null_omission,
+                widen_string_property_for_null_omission_in_place,
             );
         }
     }

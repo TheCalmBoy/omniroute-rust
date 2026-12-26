@@ -500,6 +500,129 @@ pub fn is_local_dev_origin(normalized: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Trim sidebar id lists (`hidden_nav`/`shell_pins`) and drop blank
+/// entries: a whitespace-only id passed validation (`is_empty` only
+/// rejects `""`) and a padded id never matches a nav item, so blank
+/// entries clear like blank CORS origins instead of persisting.
+pub(crate) fn normalize_nav_ids(ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// Trim compression preset names in place. Validation already judges
+/// the trimmed name (blank rejected, duplicates compared trimmed +
+/// lowercased), but the padded form was stored: the dashboard's
+/// replace check compares the trimmed input against stored names, so
+/// a padded preset could never be replaced — re-saving its name kept
+/// both entries and failed as a duplicate. Blank names stay blank
+/// here so validation still rejects them instead of silently
+/// dropping the preset's settings.
+pub(crate) fn normalize_preset_names(presets: &mut [CompressionPreset]) {
+    for preset in presets {
+        preset.name = preset.name.trim().to_string();
+    }
+}
+
+/// Built-in compression preset names (dashboard_assets/app.js
+/// PRESETS), compared trimmed + lowercased like duplicate names.
+pub(crate) fn is_builtin_preset_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_lowercase().as_str(),
+        "off" | "safe" | "balanced" | "strong" | "max"
+    )
+}
+
+/// Stored-value repair for custom presets named like a built-in,
+/// created before `validate` rejected them (the dashboard always
+/// blocked them; the API did not). Renaming to `"<name> (custom)"`
+/// — numbered on collision — preserves the preset's settings and
+/// unblocks unrelated saves, mirroring the stored locale/strategy
+/// migrations; dropping it would lose user data, and leaving it
+/// poisons every whole-document save until deleted. Load and
+/// backup-restore migration only: write paths still validate, so
+/// no new built-in-named preset can be created. Returns
+/// `(old, new)` per rename for the caller's warning.
+pub(crate) fn rename_stored_builtin_presets(
+    names: &mut [&mut String],
+) -> Vec<(String, String)> {
+    let mut taken: std::collections::HashSet<String> =
+        names.iter().map(|name| name.trim().to_lowercase()).collect();
+    let mut renames = Vec::new();
+    for name in names.iter_mut() {
+        if !is_builtin_preset_name(name) {
+            continue;
+        }
+        let base = name.trim().to_string();
+        let mut candidate = format!("{base} (custom)");
+        let mut suffix = 2;
+        while taken.contains(&candidate.to_lowercase()) {
+            candidate = format!("{base} (custom {suffix})");
+            suffix += 1;
+        }
+        taken.insert(candidate.to_lowercase());
+        renames.push((base, candidate.clone()));
+        **name = candidate;
+    }
+    renames
+}
+
+/// Trim `selection.cache_groups` connection ids and group labels.
+/// Lookup is exact (`SelectionConfig::group_of` by account key, label
+/// equality for affinity), so a padded id never grouped anything and
+/// a padded label formed its own one-account group instead of
+/// joining the label it names. Blank ids/labels stay blank so
+/// validation still rejects them; two ids that trim to the same
+/// connection with different labels are an error rather than an
+/// arbitrary HashMap-order winner.
+pub(crate) fn normalize_cache_groups(
+    groups: &std::collections::HashMap<String, String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut out = std::collections::HashMap::new();
+    let mut keys: Vec<&String> = groups.keys().collect();
+    keys.sort();
+    for key in keys {
+        let id = key.trim().to_string();
+        let label = groups[key].trim().to_string();
+        match out.get(&id) {
+            Some(existing) if *existing != label => {
+                return Err(format!(
+                    "selection.cache_groups: duplicate connection id \"{id}\" after trimming whitespace"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                out.insert(id, label);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Stored-value variant for load: blank entries drop (a blank label
+/// would group its accounts under `""`), and on a trim collision the
+/// exact unpadded id wins — it is the entry exact lookup actually
+/// applied, the padded twin was inert — with raw-key order breaking
+/// remaining ties deterministically.
+pub(crate) fn normalize_stored_cache_groups(
+    groups: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let mut entries: Vec<(&String, &String)> = groups.iter().collect();
+    entries.sort_by(|a, b| {
+        (a.0.trim() != a.0.as_str(), a.0).cmp(&(b.0.trim() != b.0.as_str(), b.0))
+    });
+    let mut out = std::collections::HashMap::new();
+    for (key, label) in entries {
+        let (id, label) = (key.trim(), label.trim());
+        if !id.is_empty() && !label.is_empty() {
+            out.entry(id.to_string())
+                .or_insert_with(|| label.to_string());
+        }
+    }
+    out
+}
+
 /// Normalize, de-duplicate and sort an origin list; `Err` names the first
 /// invalid entry.
 pub fn normalize_cors_origins(origins: &[String]) -> Result<Vec<String>, String> {
@@ -588,6 +711,19 @@ pub fn validate(settings: &Settings) -> Vec<String> {
             || crate::validate_stored_name("ui.compression_presets name", name, 60).is_err()
         {
             errors.push("ui.compression_presets: name must be 1-60 characters without control characters".into());
+        }
+        // Mirror the dashboard's save-time block: a custom preset may
+        // not reuse a built-in preset's name (Off/Safe/Balanced/
+        // Strong/Max in dashboard_assets/app.js PRESETS). The custom
+        // id is namespaced (`custom:<name>`), so it never overrides
+        // the built-in — it only renders as a second, ambiguous card
+        // with the same label, and the dashboard then refuses to
+        // re-save/replace it. Rejecting here closes the API/import
+        // path the dashboard check cannot see.
+        if is_builtin_preset_name(name) {
+            errors.push(format!(
+                "ui.compression_presets: \"{name}\" is a built-in preset name — pick another"
+            ));
         }
         if !preset_names.insert(name.to_lowercase()) {
             errors.push(format!("ui.compression_presets: duplicate name \"{name}\""));
@@ -960,29 +1096,52 @@ fn require_password_reconfirm(
         );
         return Err(resp);
     }
-    match current_password {
-        Some(pw) if state.auth.verify(pw) => {
-            state.auth.record_successful_reconfirm();
-            Ok(session.map(|t| crate::server::auth::CredentialProof::Session {
-                token: t,
-                generation,
-            }))
+    // Bound concurrent PBKDF2 work like login/change-password: a
+    // hijacked session must not fan out unbounded verifications past
+    // the shared cap. A missing password is the normal first step of
+    // the confirm flow, not a guess — it takes no slot and feeds no
+    // throttle. Saturation is not a verdict either: no failure is
+    // recorded for a password that was never checked.
+    let verified = match current_password {
+        Some(pw) => {
+            let Some(verify_guard) = state.auth.try_begin_verify_guard() else {
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(serde_json::json!({
+                        "error": "too many concurrent verifications",
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("1"),
+                );
+                return Err(resp);
+            };
+            let ok = state.auth.verify(pw);
+            drop(verify_guard);
+            ok
         }
-        _ => {
-            // A missing password is the normal first step of the confirm
-            // flow, not a guess; only a wrong one feeds the throttle.
-            if current_password.is_some() {
-                state.auth.record_failed_reconfirm(now);
-            }
-            Err((
-                StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({
-                    "error": "password confirmation required for this change",
-                    "password_confirmation_required": true,
-                })),
-            )
-                .into_response())
+        None => false,
+    };
+    if verified {
+        state.auth.record_successful_reconfirm();
+        Ok(session.map(|t| crate::server::auth::CredentialProof::Session {
+            token: t,
+            generation,
+        }))
+    } else {
+        if current_password.is_some() {
+            state.auth.record_failed_reconfirm(now);
         }
+        Err((
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "error": "password confirmation required for this change",
+                "password_confirmation_required": true,
+            })),
+        )
+            .into_response())
     }
 }
 
@@ -1753,6 +1912,24 @@ pub async fn replace_settings(
     // so all of them go live with the supplied values.
     incoming.schema_version = 1;
     incoming.mark_all_groups_live();
+    // Blank default_combo normalizes to None, same as PATCH (egress
+    // blank clears in resolve_masked_proxy_url below): a blank is a
+    // clear, not a stored "".
+    incoming.ui.default_combo = incoming
+        .ui
+        .default_combo
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    incoming.ui.hidden_nav = normalize_nav_ids(&incoming.ui.hidden_nav);
+    incoming.ui.shell_pins = normalize_nav_ids(&incoming.ui.shell_pins);
+    normalize_preset_names(&mut incoming.ui.compression_presets);
+    // Before the routing gate below, so it judges the canonical ids/
+    // labels that will actually group, not the padded forms.
+    incoming.selection.cache_groups = match normalize_cache_groups(&incoming.selection.cache_groups)
+    {
+        Ok(groups) => groups,
+        Err(e) => return bad_request(e),
+    };
 
     let _guard = super::settings_store::write_lock().await;
     let _gate = crate::server::admin::gate_apply_lock();
@@ -1877,7 +2054,10 @@ pub async fn replace_settings(
 /// Reject explicit `null` values for patch fields that are not
 /// optional. Absent means "leave unchanged"; null on a typed field
 /// (a cleared numeric input in the dashboard) must not masquerade
-/// as a successful save of the old value.
+/// as a successful save of the old value. The same holds one level
+/// up: a whole group sent as null deserialises to "absent", so a
+/// clear/reset intent for that group would silently keep every
+/// stored value while the save reports success.
 fn reject_null_patch_fields(raw: &serde_json::Value) -> Result<(), String> {
     const NULLABLE: [&str; 4] = [
         "proxy_defaults.egress_proxy_url",
@@ -1885,10 +2065,30 @@ fn reject_null_patch_fields(raw: &serde_json::Value) -> Result<(), String> {
         "runtime_limits.thinking_budget",
         "free_lane.enabled",
     ];
+    const GROUPS: [&str; 10] = [
+        "compression_defaults", "prompt_cache", "proxy_defaults",
+        "provider_defaults", "ui", "log_retention", "selection",
+        "runtime_limits", "security", "free_lane",
+    ];
     let Some(groups) = raw.as_object() else {
         return Ok(());
     };
     for (group, fields) in groups {
+        if fields.is_null() && GROUPS.contains(&group.as_str()) {
+            return Err(format!(
+                "{group}: must not be null (omit the group to leave it unchanged)"
+            ));
+        }
+        // unfreeze_groups is an action, not a round-trip stamp: null
+        // deserialises to absent, so beside a real edit the unfreeze
+        // would be silently dropped while the save reports success
+        // and the group stays frozen. (current_password null fails
+        // closed in the re-confirm gate; meta stamps request nothing.)
+        if group == "unfreeze_groups" && fields.is_null() {
+            return Err(
+                "unfreeze_groups: must not be null (omit it to unfreeze nothing)".into(),
+            );
+        }
         let Some(fields) = fields.as_object() else {
             continue;
         };
@@ -1948,11 +2148,21 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
         if let Some(ref v) = p.theme { c.theme = v.clone(); }
         if let Some(ref v) = p.locale { c.locale = v.clone(); }
         if let Some(v) = p.log_page_size { c.log_page_size = v; }
-        if let Some(v) = p.default_combo.clone() { c.default_combo = v; }
+        // Blank clears like explicit null (api-type-clear family:
+        // a blank form field must not persist as Some("") shadowing
+        // the cleared state); values are trimmed to the combo name.
+        if let Some(v) = p.default_combo.clone() {
+            c.default_combo = v
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+        }
         if let Some(v) = p.show_token_breakdown { c.show_token_breakdown = v; }
-        if let Some(ref v) = p.compression_presets { c.compression_presets = v.clone(); }
-        if let Some(ref v) = p.hidden_nav { c.hidden_nav = v.clone(); }
-        if let Some(ref v) = p.shell_pins { c.shell_pins = v.clone(); }
+        if let Some(ref v) = p.compression_presets {
+            c.compression_presets = v.clone();
+            normalize_preset_names(&mut c.compression_presets);
+        }
+        if let Some(ref v) = p.hidden_nav { c.hidden_nav = normalize_nav_ids(v); }
+        if let Some(ref v) = p.shell_pins { c.shell_pins = normalize_nav_ids(v); }
     }
     if let Some(p) = &patch.log_retention {
         let c = &mut settings.log_retention;
@@ -1999,7 +2209,7 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
         if let Some(v) = p.affinity_ttl_seconds { c.affinity_ttl_seconds = v; }
         if let Some(v) = p.break_headroom_threshold { c.break_headroom_threshold = v; }
         if let Some(v) = p.hysteresis { c.hysteresis = v; }
-        if let Some(ref v) = p.cache_groups { c.cache_groups = v.clone(); }
+        if let Some(ref v) = p.cache_groups { c.cache_groups = normalize_cache_groups(v)?; }
         if let Some(ref v) = p.provider_modes {
             let mut modes = std::collections::HashMap::new();
             for (provider, mode) in v {
@@ -2307,6 +2517,107 @@ mod settings_patch_tests {
         )
         .unwrap();
         assert_eq!(doc.proxy_defaults.egress_proxy_url, None);
+        // Blank clears like null, and a padded value trims.
+        doc.proxy_defaults.egress_proxy_url =
+            Some("http://user:s3cr3t@proxy.internal:8080".into());
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"proxy_defaults": {"egress_proxy_url": "  "}})),
+        )
+        .unwrap();
+        assert_eq!(doc.proxy_defaults.egress_proxy_url, None);
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({
+                "proxy_defaults": {"egress_proxy_url": " http://proxy.internal:8080 "}
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.proxy_defaults.egress_proxy_url.as_deref(),
+            Some("http://proxy.internal:8080")
+        );
+    }
+
+    #[test]
+    fn blank_default_combo_patch_clears_like_null() {
+        let mut doc = Settings::default();
+        doc.ui.default_combo = Some("fast".into());
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"ui": {"default_combo": "  "}})),
+        )
+        .unwrap();
+        assert_eq!(doc.ui.default_combo, None);
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"ui": {"default_combo": " fast "}})),
+        )
+        .unwrap();
+        assert_eq!(doc.ui.default_combo.as_deref(), Some("fast"));
+    }
+
+    #[test]
+    fn blank_nav_ids_patch_drop_and_padded_trim() {
+        let mut doc = Settings::default();
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"ui": {
+                "hidden_nav": ["  ", " docs ", ""],
+                "shell_pins": [" providers", " "]
+            }})),
+        )
+        .unwrap();
+        assert_eq!(doc.ui.hidden_nav, vec!["docs".to_string()]);
+        assert_eq!(doc.ui.shell_pins, vec!["providers".to_string()]);
+        assert!(validate(&doc).is_empty(), "{:?}", validate(&doc));
+    }
+
+    #[test]
+    fn padded_preset_names_and_cache_groups_patch_trim() {
+        let mut doc = Settings::default();
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({
+                "ui": {"compression_presets": [{"name": " Mine ", "settings": {}}]},
+                "selection": {"cache_groups": {" conn-0 ": " org-a ", "conn-1": "org-a"}}
+            })),
+        )
+        .unwrap();
+        assert_eq!(doc.ui.compression_presets[0].name, "Mine");
+        assert_eq!(doc.selection.cache_groups.len(), 2);
+        assert_eq!(doc.selection.cache_groups["conn-0"], "org-a");
+        assert_eq!(doc.selection.cache_groups["conn-1"], "org-a");
+        assert!(validate(&doc).is_empty(), "{:?}", validate(&doc));
+        // Blank stays blank for validation to reject, not dropped.
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({
+                "ui": {"compression_presets": [{"name": "  ", "settings": {}}]},
+                "selection": {"cache_groups": {" ": "org-a"}}
+            })),
+        )
+        .unwrap();
+        assert!(!validate(&doc).is_empty(), "{:?}", validate(&doc));
+        // Same connection, two labels after trimming: error, no
+        // arbitrary winner. Same label dedupes.
+        let err = apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"selection": {"cache_groups": {
+                " conn-0": "org-a", "conn-0 ": "org-b"
+            }}})),
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate connection id"), "{err}");
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"selection": {"cache_groups": {
+                " conn-0": " org-a", "conn-0 ": "org-a "
+            }}})),
+        )
+        .unwrap();
+        assert_eq!(doc.selection.cache_groups.len(), 1);
+        assert_eq!(doc.selection.cache_groups["conn-0"], "org-a");
     }
 
     #[test]
@@ -2409,6 +2720,30 @@ mod settings_patch_tests {
         }))
         .unwrap_err();
         assert!(err.contains("provider_defaults.request_timeout_ms"), "{err}");
+        // A whole group as null is the same silent no-op one level
+        // up: it deserialises to "absent" and keeps every stored
+        // value, even beside a real edit to another group.
+        for group in [
+            "compression_defaults", "prompt_cache", "proxy_defaults",
+            "provider_defaults", "ui", "log_retention", "selection",
+            "runtime_limits", "security", "free_lane",
+        ] {
+            let mut body = serde_json::json!({ group: null });
+            if group == "ui" {
+                body["log_retention"] = serde_json::json!({"max_age_days": 7});
+            } else {
+                body["ui"] = serde_json::json!({"theme": "dark"});
+            }
+            let err = reject_null_patch_fields(&body).unwrap_err();
+            assert!(err.contains(group), "{group}: {err}");
+        }
+        // unfreeze_groups null beside a real edit is the same dropped
+        // intent: the group would stay frozen on a successful save.
+        let err = reject_null_patch_fields(&serde_json::json!({
+            "unfreeze_groups": null, "ui": {"theme": "dark"}
+        }))
+        .unwrap_err();
+        assert!(err.contains("unfreeze_groups"), "{err}");
         // Genuinely optional fields may still be cleared with null.
         for ok in [
             serde_json::json!({"proxy_defaults": {"egress_proxy_url": null}}),
@@ -2433,6 +2768,31 @@ mod settings_patch_tests {
         doc.ui.compression_presets.push(CompressionPreset {
             name: "mine".into(), settings: serde_json::json!({}) });
         assert!(validate(&doc).iter().any(|e| e.contains("duplicate")), "{:?}", validate(&doc));
+    }
+
+    #[test]
+    fn custom_preset_may_not_reuse_a_builtin_preset_name() {
+        // The dashboard blocks these at save time; the API must too,
+        // in any case/padding the dashboard would have trimmed.
+        for name in ["Off", "Safe", "Balanced", "Strong", "Max",
+                     "safe", " SAFE ", "balanced", "MAX"] {
+            let mut doc = Settings::default();
+            apply_patch(&mut doc, &patch(serde_json::json!({"ui": {
+                "compression_presets": [{"name": name, "settings": {}}]
+            }}))).unwrap();
+            assert!(
+                validate(&doc).iter().any(|e| e.contains("built-in preset name")),
+                "{name:?}: {:?}", validate(&doc)
+            );
+        }
+        // Near-misses are ordinary custom names.
+        for name in ["Safe mode", "Maximum", "Off-peak", "Stronger"] {
+            let mut doc = Settings::default();
+            apply_patch(&mut doc, &patch(serde_json::json!({"ui": {
+                "compression_presets": [{"name": name, "settings": {}}]
+            }}))).unwrap();
+            assert!(validate(&doc).is_empty(), "{name:?}: {:?}", validate(&doc));
+        }
     }
 
     #[test]
@@ -2750,6 +3110,56 @@ mod live_group_tests {
         );
     }
 
+    #[test]
+    fn password_reconfirm_shares_the_concurrent_verify_cap() {
+        // Login and change-password bound concurrent PBKDF2 work via
+        // the shared verify cap; reconfirm verified outside the
+        // cap, so a hijacked session could fan out unbounded
+        // verifications. Saturate the cap and reconfirm must refuse
+        // with 429 like its siblings.
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let held: Vec<_> = (0..4)
+            .map(|_| state.auth.try_begin_verify_guard().unwrap())
+            .collect();
+        // Even the right password is refused while saturated, with a
+        // retry hint, and the refusal records no failed guess.
+        let resp = require_password_reconfirm(&state, &headers, Some("CHANGEME"))
+            .err()
+            .expect("saturated verify cap refuses reconfirm");
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // A missing password is the confirm flow's first step: it
+        // needs no verify slot and still answers 401, not 429.
+        let resp = require_password_reconfirm(&state, &headers, None)
+            .err()
+            .expect("missing password needs confirmation");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        drop(held);
+        // Slots released: wrong guesses answer 401 without leaking a
+        // slot each (four in a row stay under the failure throttle),
+        // and the right password then confirms.
+        for _ in 0..4 {
+            let resp =
+                require_password_reconfirm(&state, &headers, Some("wrong-password"))
+                    .err()
+                    .expect("wrong password refused");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(require_password_reconfirm(&state, &headers, Some("CHANGEME")).is_ok());
+    }
+
     fn block9_headers(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2773,7 +3183,8 @@ mod live_group_tests {
             let _ = tx.send(handler());
         });
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            rx.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
             "settings writer must wait out the gated section"
         );
         inside();
@@ -2804,7 +3215,20 @@ mod live_group_tests {
         ));
         let admin = state
             .api_keys
-            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .try_create(
+                "automation",
+                "admin",
+                None,
+                vec![],
+                vec![],
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
             .unwrap();
         let gate = crate::server::backup::restore_writer_gate();
         let queued_state = state.clone();

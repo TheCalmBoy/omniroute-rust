@@ -233,7 +233,7 @@ impl StoreHealth {
 pub fn load_json_or_quarantine<T: serde::de::DeserializeOwned>(
     path: &std::path::Path,
 ) -> (Option<T>, Option<String>, bool) {
-    match std::fs::read_to_string(path) {
+    match read_regular_file_to_string(path) {
         Ok(text) => match serde_json::from_str::<T>(&text) {
             Ok(value) => (Some(value), None, false),
             Err(e) => {
@@ -358,7 +358,7 @@ pub fn unknown_array_record_fields(
     known: &[&str],
     nested: Option<(&str, &[&str])>,
 ) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = read_regular_file_to_string(path) else {
         return Vec::new();
     };
     let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(&text)
@@ -388,6 +388,97 @@ pub fn unknown_array_record_fields(
     unknown
 }
 
+/// Map-document variant of [`unknown_array_record_fields`]: the
+/// document is an object keyed by id, each value a record object.
+/// `nested_array` checks the objects inside one array field per
+/// record (e.g. connection extras `headers`).
+pub fn unknown_map_record_fields(
+    path: &std::path::Path,
+    known: &[&str],
+    nested_array: Option<(&str, &[&str])>,
+) -> Vec<String> {
+    let Ok(text) = read_regular_file_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return Vec::new();
+    };
+    let mut unknown: Vec<String> = Vec::new();
+    for record in entries.values() {
+        let Some(object) = record.as_object() else { continue; };
+        for key in object.keys() {
+            if !known.contains(&key.as_str()) && !unknown.contains(key) {
+                unknown.push(key.clone());
+            }
+        }
+        if let Some((field, nested_known)) = nested_array {
+            if let Some(rows) = object.get(field).and_then(|v| v.as_array()) {
+                for row in rows {
+                    let Some(sub) = row.as_object() else { continue; };
+                    for key in sub.keys() {
+                        let label = format!("{field}.{key}");
+                        if !nested_known.contains(&key.as_str()) && !unknown.contains(&label) {
+                            unknown.push(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unknown.truncate(16);
+    unknown
+}
+
+/// Object-document variant of [`unknown_array_record_fields`]: the
+/// document is one object whose nested shape (sub-objects, maps of
+/// records, arrays of records) only the owning store knows, so the
+/// store walks it and reports each unknown field label through the
+/// sink; labels are deduplicated here. A missing, unreadable, or
+/// non-object document reports nothing, matching the sibling
+/// guards (load/quarantine owns those shapes).
+pub fn unknown_object_fields(
+    path: &std::path::Path,
+    check: impl FnOnce(&serde_json::Map<String, serde_json::Value>, &mut dyn FnMut(String)),
+) -> Vec<String> {
+    let Ok(text) = read_regular_file_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(document)) =
+        serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return Vec::new();
+    };
+    let mut unknown: Vec<String> = Vec::new();
+    check(&document, &mut |label| {
+        if !unknown.contains(&label) {
+            unknown.push(label);
+        }
+    });
+    unknown.truncate(16);
+    unknown
+}
+
+/// Report every key of `object` that is not in `known`, labelled
+/// `prefix.key` (bare `key` when `prefix` is empty), for the
+/// [`unknown_object_fields`] walkers.
+pub fn report_unknown_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+    known: &[&str],
+    report: &mut dyn FnMut(String),
+) {
+    for key in object.keys() {
+        if !known.contains(&key.as_str()) {
+            if prefix.is_empty() {
+                report(key.clone());
+            } else {
+                report(format!("{prefix}.{key}"));
+            }
+        }
+    }
+}
+
 /// Error message for a persist refused by unknown record fields.
 pub fn unknown_fields_persist_error(file: &str, unknown: &[String]) -> String {
     format!(
@@ -408,7 +499,7 @@ where
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let text = match std::fs::read_to_string(path) {
+    let text = match read_regular_file_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None, false),
         Err(e) => {
@@ -453,7 +544,7 @@ where
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let text = match std::fs::read_to_string(path) {
+    let text = match read_regular_file_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return (std::collections::BTreeMap::new(), None, false)
@@ -513,15 +604,11 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Make an untrusted string safe to embed in a log line: control chars
-/// (newlines forge extra log records, ESC injects terminal sequences)
-/// become `?`, and the result is bounded so a 100k model name cannot
-/// flood the log.
-/// Read a state/config file that must be a regular file. A FIFO (or
-/// device/socket) at a state path would block `read_to_string`
-/// forever — doctor hanging on the wedged data dir it was run to
-/// diagnose. Symlinks to regular files still read through.
-pub fn read_regular_file_to_string(path: &std::path::Path) -> std::io::Result<String> {
+/// Guard for reading a state/config file that must be a regular
+/// file. A FIFO (or device/socket) at a state path would block a
+/// read forever — doctor hanging on the wedged data dir it was
+/// run to diagnose. Symlinks to regular files still read through.
+fn ensure_regular_file(path: &std::path::Path) -> std::io::Result<()> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -529,9 +616,26 @@ pub fn read_regular_file_to_string(path: &std::path::Path) -> std::io::Result<St
             format!("{} is not a regular file", path.display()),
         ));
     }
+    Ok(())
+}
+
+pub fn read_regular_file_to_string(path: &std::path::Path) -> std::io::Result<String> {
+    ensure_regular_file(path)?;
     std::fs::read_to_string(path)
 }
 
+/// Bytes sibling of [`read_regular_file_to_string`]: same
+/// regular-file guard and error kinds (`NotFound` for absent,
+/// `InvalidData` for a FIFO/device/socket/directory).
+pub fn read_regular_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    ensure_regular_file(path)?;
+    std::fs::read(path)
+}
+
+/// Make an untrusted string safe to embed in a log line: control chars
+/// (newlines forge extra log records, ESC injects terminal sequences)
+/// become `?`, and the result is bounded so a 100k model name cannot
+/// flood the log.
 pub fn sanitize_log_field(s: &str) -> String {
     s.chars()
         .take(500)
@@ -605,6 +709,116 @@ fn field_name_segments(name: &str) -> Vec<String> {
     segments
 }
 
+/// Key names that denote a non-secret identifier; exceptions to
+/// the `*_key` family only when nothing else in the name is
+/// credential-shaped.
+const KEY_NAME_EXCEPTIONS: [&str; 15] = [
+    "publickey", "promptcachekey", "cachekey", "partitionkey",
+    "sortkey", "primarykey", "foreignkey", "idempotencykey",
+    "routingkey", "shardkey", "dedupkey", "deduplicationkey",
+    "groupkey", "bucketkey", "lookupkey",
+];
+
+/// Short credential-family words that count as a whole name
+/// segment (the bare `key`/`keys` segment is judged separately,
+/// as the one signal a key-name exception may carry).
+fn credential_segment_signal(segment: &str) -> bool {
+    matches!(
+        segment,
+        "auth"
+            | "auths"
+            | "users"
+            | "sigs"
+            | "passes"
+            | "pwds"
+            | "otps"
+            | "dsns"
+            | "mnemonics"
+            | "refresh"
+            | "keypair"
+            | "keypairs"
+            | "salt"
+            | "salts"
+            | "hmac"
+            | "hmacs"
+            | "login"
+            | "logins"
+            | "username"
+            | "usernames"
+            | "creds"
+            | "sid"
+            | "sids"
+            | "seed"
+            | "seeds"
+            | "user"
+            | "pass"
+            | "code"
+            | "codes"
+            | "pin"
+            | "pins"
+            | "pwd"
+            | "otp"
+            | "dsn"
+            | "sig"
+            | "csrf"
+            | "xsrf"
+            | "mnemonic"
+    )
+}
+
+/// Signal left after scrubbing a benign word (`tokenizer`,
+/// `secretary`) out of a normalized name, as `(other, key)`:
+/// the remainder is judged as its own segment against the
+/// segment/key family, so concatenated `tokenizerkey` /
+/// `secretarysalt` count like their camelCase and separated
+/// spellings instead of matching nothing as a whole. A plural
+/// benign word leaves its `s` behind (`tokenizerssalt` scrubs
+/// to `ssalt`), so the remainder minus one leading `s` is
+/// judged too. A family word concatenated with a key or
+/// exception name (`tokenizersaltpublickey`, remainder
+/// `saltpublickey`) still counts and defeats the exception, as
+/// does a bare `key`/`keys` before a family word
+/// (`tokenizerkeysalt`, remainder `keysalt`, like separated
+/// `key_salt`), while the exception alone
+/// (`tokenizerpublickey`) and a bare `key` beside it
+/// (`tokenizerkeypublickey`, like separated `key_public_key`)
+/// do not.
+fn scrubbed_remainder_signal(remainder: &str) -> (bool, bool) {
+    let mut other = false;
+    let mut key = false;
+    for candidate in [Some(remainder), remainder.strip_prefix('s')] {
+        let Some(candidate) = candidate else { continue };
+        if credential_segment_signal(candidate) {
+            other = true;
+        }
+        if matches!(candidate, "key" | "keys") {
+            key = true;
+        }
+        // Family word beside a family/key/exception name, in
+        // either order around an exception. Normalized names
+        // are ASCII, so byte splits are char boundaries; the
+        // longest such pair (9-byte family word, 16-byte
+        // exception) bounds the scan.
+        if candidate.len() <= 25 {
+            for split in 1..candidate.len() {
+                let (prefix, suffix) = candidate.split_at(split);
+                if (credential_segment_signal(prefix)
+                    && (credential_segment_signal(suffix)
+                        || matches!(suffix, "key" | "keys")
+                        || KEY_NAME_EXCEPTIONS.contains(&suffix)))
+                    || (KEY_NAME_EXCEPTIONS.contains(&prefix)
+                        && credential_segment_signal(suffix))
+                    || (matches!(prefix, "key" | "keys")
+                        && credential_segment_signal(suffix))
+                {
+                    other = true;
+                }
+            }
+        }
+    }
+    (other, key)
+}
+
 /// The one credential-name family, shared by every surface that
 /// decides whether a named value is secret: structured masking,
 /// embedded assignments, backup redaction, placeholder
@@ -626,34 +840,67 @@ fn field_name_segments(name: &str) -> Vec<String> {
 /// numeric `seed` is exempted in the numeric rule, where it is
 /// the sampling parameter).
 /// `auth*` counts (`auth_code`, `auth.value`) but `author*` does
-/// not. The `*_key`/`*_keys` family (`encryption_key`,
+/// not; `authentication` counts wherever it sits
+/// (`X-Authentication`), as do concatenated `rsakey`/`aeskey`
+/// (plurals included). Benign words that merely contain a needle
+/// (`tokenizer`, `secretary`) do not count on their own, while a
+/// real signal beside them (`tokenizer_token`,
+/// `secretary_secret`, concatenated `tokenizerkey` /
+/// `secretarysalt`) still does. The `*_key`/`*_keys` family
+/// (`encryption_key`,
 /// `masterKey`, `hmac-key`, concatenated `encryptionkey`) counts
 /// by segment, so `monkey` does not; key names that denote a
 /// non-secret identifier (`public_key`, `prompt_cache_key`,
 /// `idempotency_key`, …) are the explicit exceptions.
 pub(crate) fn credential_shaped_name(name: &str) -> bool {
     let normalized = normalized_field_name(name);
-    if [
-        "publickey", "promptcachekey", "cachekey", "partitionkey",
-        "sortkey", "primarykey", "foreignkey", "idempotencykey",
-        "routingkey", "shardkey", "dedupkey", "deduplicationkey",
-        "groupkey", "bucketkey", "lookupkey",
-    ]
-    .iter()
-    .any(|exception| normalized.ends_with(exception))
-    {
-        return false;
-    }
-    if
-    [
+    // Non-secret key identifiers are exceptions only when nothing
+    // else in the name is credential-shaped (checked below, once
+    // every other signal is known): `public_key` and
+    // `prompt_cache_key` stay readable, `secret_public_key`,
+    // `token_cache_key`, `pin_public_key` and `code_public_key`
+    // do not inherit the exception.
+    let exception = KEY_NAME_EXCEPTIONS
+        .iter()
+        .any(|exception| normalized.ends_with(exception));
+    // Scrub benign words that merely contain a needle before the
+    // substring/suffix checks below, so `tokenizer`/`secretary`
+    // (and plurals) do not over-mask, while a real signal beside
+    // them (`tokenizer_token`, `secretaryauth`, `accesstokens`,
+    // `clientsecrets`) still counts. No allocation unless a
+    // benign word is present.
+    let scrubbed: std::borrow::Cow<'_, str> =
+        if normalized.contains("tokenizer") || normalized.contains("secretar") {
+            std::borrow::Cow::Owned(
+                normalized
+                    .replace("secretaries", "")
+                    .replace("secretary", "")
+                    .replace("tokenizer", ""),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(&normalized)
+        };
+    // When scrubbing actually removed a benign word, the
+    // remainder is its own segment for family purposes
+    // (`tokenizerkey` leaves `key`, `tokenizerssalt` leaves
+    // `ssalt`); without this the segment checks below, which
+    // run on the original spelling, see one unmatched segment.
+    let (remainder_signal, remainder_key) = if scrubbed.as_ref() != normalized.as_str() {
+        scrubbed_remainder_signal(&scrubbed)
+    } else {
+        (false, false)
+    };
+    let long_needle = [
         "secret", "token", "password", "passwd", "passphrase",
         "passcode", "apikey",
         "accesskey", "private", "credential", "session", "cookie", "jwt",
         "bearer", "signature", "signing", "webhook", "authorization",
-        "authenticate", "subscriptionkey", "authcode", "connectionstring",
+        "authenticate", "authentication", "subscriptionkey", "authcode",
+        "connectionstring",
         "encryptionkey", "masterkey", "hmackey", "sharedkey", "clientkey",
         "licensekey", "activationkey", "productkey", "sshkey", "gpgkey",
-        "pgpkey", "symmetrickey", "vaultkey", "backupkey", "recoverykey",
+        "pgpkey", "rsakey", "aeskey", "symmetrickey", "vaultkey",
+        "backupkey", "recoverykey",
         "mnemonic",
         "oauth",
         "passkey",
@@ -665,58 +912,28 @@ pub(crate) fn credential_shaped_name(name: &str) -> bool {
         "recoverycode",
     ]
     .iter()
-    .any(|needle| normalized.contains(needle))
-    {
-        return true;
-    }
+    .any(|needle| scrubbed.contains(needle));
     let segments = field_name_segments(name);
-    if segments.iter().any(
-        |segment| { matches!(
-            segment.as_str(),
-            "auth"
-                | "auths"
-                | "users"
-                | "sigs"
-                | "passes"
-                | "pwds"
-                | "otps"
-                | "dsns"
-                | "mnemonics"
-                | "refresh"
-                | "keypair"
-                | "keypairs"
-                | "salt"
-                | "salts"
-                | "hmac"
-                | "hmacs"
-                | "login"
-                | "logins"
-                | "username"
-                | "usernames"
-                | "creds"
-                | "sid"
-                | "sids"
-                | "seed"
-                | "seeds"
-                | "user" | "key" | "keys" | "pass" | "code" | "codes" | "pin"
-                | "pins"
-                | "pwd"
-                | "otp"
-                | "dsn"
-                | "sig"
-                | "csrf"
-                | "xsrf"
-                | "mnemonic"
-        )
-    }) {
-        return true;
-    } ["pin", "pwd", "otp", "dsn", "sig", "sigs", "code"]
+    // The bare `key`/`keys` segment is the one signal an
+    // exception name is allowed to carry; every other segment
+    // signal defeats the exception.
+    let key_segment = segments
+        .iter()
+        .any(|segment| matches!(segment.as_str(), "key" | "keys"));
+    let segment_signal = segments
+        .iter()
+        .any(|segment| credential_segment_signal(segment));
+    // Every signal except the bare `key`/`keys` segment itself.
+    let other_signal = long_needle
+        || segment_signal
+        || remainder_signal
+        || ["pin", "pwd", "otp", "dsn", "sig", "sigs", "code"]
             .iter()
-            .any(|suffix| normalized.ends_with(suffix))
+            .any(|suffix| scrubbed.ends_with(suffix))
         || ["pin", "pwd", "otp", "dsn"]
             .iter()
-            .any(|prefix| normalized.starts_with(prefix))
-        || normalized.ends_with("hmac") && normalized.len() > 4
+            .any(|prefix| scrubbed.starts_with(prefix))
+        || scrubbed.ends_with("hmac") && scrubbed.len() > 4
         || [
             "auth", "salt", "salts", "login", "logins", "creds", "sid", "seed",
             "users", "refresh", "keypair", "keypairs",
@@ -727,20 +944,24 @@ pub(crate) fn credential_shaped_name(name: &str) -> bool {
             // counts, but a word that merely ends in the letters
             // (`catalogin`, `seasalt`) does not:
             // the prefix must itself be a credential-context word.
-            normalized.len() > suffix.len()
-                && normalized.ends_with(suffix)
+            scrubbed.len() > suffix.len()
+                && scrubbed.ends_with(suffix)
                 && [
                     "x", "my", "user", "proxy", "api", "admin", "client", "account", "db", "app",
                     "service", "basic", "bearer", "token", "session", "cookie", "header", "web",
                     "password", "wallet", "totp", "secret", "private", "mnemonic",
                 ]
                 .iter()
-                .any(|prefix| normalized[..normalized.len() - suffix.len()].ends_with(prefix))
+                .any(|prefix| scrubbed[..scrubbed.len() - suffix.len()].ends_with(prefix))
         })
         || ["dbpass", "userpass", "proxypass", "adminpass", "loginpass"]
             .iter()
-            .any(|suffix| normalized.ends_with(suffix))
-        || (normalized.starts_with("auth") && !normalized.starts_with("author"))
+            .any(|suffix| scrubbed.ends_with(suffix))
+        || (scrubbed.starts_with("auth") && !scrubbed.starts_with("author"));
+    if exception && !other_signal {
+        return false;
+    }
+    other_signal || key_segment || remainder_key
 }
 
 /// Counter/category kind for a credential-shaped name: the password
@@ -3352,9 +3573,179 @@ pub fn stdin_is_tty() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        constant_time_eq, duplicate_top_level_key, parse_json_object_body, plain_json_error,
-        redact_url_for_log, sanitize_log_field, validate_stored_name, write_secret_file,
+        constant_time_eq, credential_shaped_name, duplicate_top_level_key, parse_json_object_body,
+        plain_json_error, read_regular_file, redact_url_for_log,
+        sanitize_log_field, validate_stored_name, write_secret_file,
     };
+
+    #[test]
+    fn credential_shaped_name_covers_key_and_authentication_spellings() {
+        for name in [
+            "rsakey",
+            "rsakeys",
+            "rsa_key",
+            "rsaKey",
+            "aeskey",
+            "aeskeys",
+            "aes-key",
+            "X-Authentication",
+            "authentication",
+            "authentications",
+            "my_authentication",
+            "accesstokens",
+            "clientsecrets",
+            "tokenizer_token",
+            "secretary_secret",
+            "tokenizerauth",
+            "secretaryauth",
+        ] {
+            assert!(credential_shaped_name(name), "{name}");
+        }
+        for name in [
+            "tokenizer",
+            "tokenizers",
+            "my_tokenizer",
+            "mytokenizer",
+            "tokenizer_config",
+            "secretary",
+            "secretaries",
+            "mysecretary",
+            "secretary_name",
+            "monkey",
+            "author",
+            "x-author",
+        ] {
+            assert!(!credential_shaped_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn credential_shaped_name_benign_scrub_remainder_matrix() {
+        // Scrubbing a benign word must not strand a segment-family
+        // signal as a whole unmatched remainder: concatenated
+        // lowercase counts like camelCase and separated spellings,
+        // for singular and plural benign words alike.
+        for benign in ["tokenizer", "secretary", "tokenizers", "secretaries"] {
+            for signal in [
+                "key", "keypair", "salt", "login", "pass", "refresh", "creds", "seed",
+                "user",
+            ] {
+                let capitalized =
+                    format!("{}{}", signal[..1].to_uppercase(), &signal[1..]);
+                for name in [
+                    format!("{benign}{signal}"),
+                    format!("{benign}{capitalized}"),
+                    format!("{benign}_{signal}"),
+                ] {
+                    assert!(credential_shaped_name(&name), "{name}");
+                }
+            }
+        }
+        // Key-first order counts too: a bare key/keys before a
+        // family word, concatenated, for singular and plural
+        // benign words alike.
+        for benign in ["tokenizer", "secretary", "tokenizers", "secretaries"] {
+            for signal in ["salt", "pass", "user"] {
+                for name in [
+                    format!("{benign}key{signal}"),
+                    format!("{benign}keys{signal}"),
+                ] {
+                    assert!(credential_shaped_name(&name), "{name}");
+                }
+            }
+        }
+        // A family signal beside a key-name exception defeats the
+        // exception even concatenated, in either order.
+        for name in [
+            "tokenizersaltpublickey",
+            "secretarysaltpublickey",
+            "tokenizerssaltpublickey",
+            "secretariessaltpublickey",
+            "tokenizerpublickeysalt",
+            "secretarypublickeysalt",
+            "tokenizersaltkey",
+            "secretarysaltkey",
+        ] {
+            assert!(credential_shaped_name(name), "{name}");
+        }
+        // `key`/`keys` concatenated with a family word beside a
+        // benign word, in either order: the family word counts
+        // even though it is not an exact segment.
+        for name in [
+            "tokenizerkeyauth",
+            "keyauthtokenizer",
+            "secretarykeylogin",
+            "keyloginsecretary",
+            "tokenizerkeysalt",
+            "tokenizerkeysauth",
+            "keyseedtokenizer",
+            "tokenizerkeycreds",
+            "tokenizerkeysid",
+            "tokenizerkeyusers",
+            "tokenizerkeyrefresh",
+            "tokenizerkeykeypair",
+            "tokenizerkeypass",
+            "tokenizerkeyuser",
+            "tokenizerkeyusername",
+            "tokenizerkeyauths",
+            "tokenizerkeyhmacs",
+            "tokenizerkeycodes",
+            "tokenizerkeypins",
+            "tokenizerskeyauth",
+            "secretarieskeylogin",
+        ] {
+            assert!(credential_shaped_name(name), "{name}");
+        }
+        // The benign words alone, and a bare key/public key beside
+        // them, stay readable.
+        for name in [
+            "tokenizer",
+            "secretary",
+            "tokenizers",
+            "secretaries",
+            "tokenizerpublickey",
+            "secretarypublickey",
+            "tokenizerspublickey",
+            "tokenizerkeypublickey",
+            "secretarykeypublickey",
+            // Words that merely contain a family/key spelling do
+            // not count beside a benign word either.
+            "tokenizermonkey",
+            "tokenizerpassage",
+            "tokenizerseedling",
+            "tokenizeruserguide",
+            "tokenizersaltwater",
+            "tokenizerkeynote",
+            // Words that merely start with the letters `key`, or
+            // end in a family word's letters, stay readable
+            // beside a benign word (the `tokenizerkeypublickey`
+            // exception above covers the public-key spelling).
+            "monkeylogintokenizer",
+            "tokenizerkeyboardlogin",
+            "tokenizerkeyauthor",
+        ] {
+            assert!(!credential_shaped_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn read_regular_file_error_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.bin");
+        assert_eq!(
+            read_regular_file(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let regular = dir.path().join("state.bin");
+        std::fs::write(&regular, b"bytes").unwrap();
+        assert_eq!(read_regular_file(&regular).unwrap(), b"bytes");
+        // A directory stands in for FIFO/device/socket here: same
+        // is_file guard, same InvalidData kind, no blocking read.
+        assert_eq!(
+            read_regular_file(dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 
     /// Concurrent writers to one path must never interleave payloads:
     /// each write lands whole (unique tmp + rename), so the surviving

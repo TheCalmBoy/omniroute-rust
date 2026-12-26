@@ -104,7 +104,7 @@ impl ModelAliasStore {
     }
 
     pub fn reload(&self) {
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => match serde_json::from_str::<BTreeMap<String, String>>(&text) {
                 Ok(value) => {
                     *self.aliases.write().unwrap_or_else(|e| e.into_inner()) = value;

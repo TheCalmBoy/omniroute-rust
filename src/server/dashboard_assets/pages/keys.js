@@ -140,7 +140,6 @@
   line-height: 1.35;
 }
 .keys-key .ui-iconbtn.is-busy { opacity: .7; }
-.keys-key .ui-iconbtn.is-dead { opacity: .55; cursor: help; }
 .keys-key .ui-iconbtn[aria-pressed="true"] { color: var(--color-primary); }
 
 .keys-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: var(--sp-1); opacity: .9; }
@@ -157,7 +156,6 @@
 .keys-tbl tr:hover .keys-actions,
 .keys-tbl tr:focus-within .keys-actions { opacity: 1; }
 .keys-actions .keys-danger { color: var(--ui-err); }
-.keys-actions .ui-iconbtn.is-confirm { color: var(--ui-err); }
 
 .keys-used { white-space: nowrap; }
 .keys-used small { color: var(--color-text-muted); font-size: var(--fs-2); }
@@ -1415,7 +1413,7 @@ label.keys-opt {
                    placeholder="${esc(cw('search', 'Search'))}…" aria-label="${esc(cw('search', 'Search'))}">
           </label>
           <div class="ui-seg keys-seg" id="keys-filter" role="group" aria-label="${esc(aw('filterStatus', 'Filter by status'))}">
-            <button type="button" data-f="all" aria-pressed="true">${esc(cw('all', 'All'))}<span class="keys-seg-n" data-n="all"></span></button>
+            <button type="button" data-f="all" aria-pressed="true">${esc(cw('all', 'All'))}<span class="keys-seg-n"></span></button>
           </div>
           <span class="keys-fwrap">
             <button type="button" class="ui-btn ghost keys-fbtn" id="keys-fbtn"
@@ -1519,7 +1517,7 @@ label.keys-opt {
       const items = [{ id: 'all', label: cw('all', 'All'), n: all.length }].concat(
         present.map((b) => ({ id: b, label: bucketLabel(b), n: all.filter((k) => bucketOf(k) === b).length })));
       filterEl.innerHTML = items.map((it) =>
-        `<button type="button" data-f="${it.id}" aria-pressed="${it.id === filter}">${esc(it.label)}<span class="keys-seg-n" data-n="${it.id}"> ${it.n}</span></button>`).join('');
+        `<button type="button" data-f="${it.id}" aria-pressed="${it.id === filter}">${esc(it.label)}<span class="keys-seg-n"> ${it.n}</span></button>`).join('');
     }
 
     function visible() {
@@ -2248,7 +2246,7 @@ label.keys-opt {
       meta = 'No routable model can serve this yet — the route exists, requests will fail until one is connected.';
       unservable = true;
     }
-    return `<article class="keys-epcard${unservable ? ' is-unservable' : ''}" data-ep="${esc(e.id)}">
+    return `<article class="keys-epcard${unservable ? ' is-unservable' : ''}">
       <div class="keys-epcard-head">
         <span class="keys-epcard-title">${esc(title)}</span>
         <button type="button" class="ui-iconbtn" data-copy-url="${esc(url)}"
@@ -2271,7 +2269,7 @@ label.keys-opt {
       <div class="keys-epgroup-head"><h2>MCP</h2>
         <span class="ui-muted ui-small">1 endpoint</span></div>
       <div class="keys-epgrid">
-        <article class="keys-epcard" data-ep="mcp">
+        <article class="keys-epcard">
           <div class="keys-epcard-head">
             <span class="keys-epcard-title">MCP over HTTP</span>
             <button type="button" class="ui-iconbtn" data-copy-url="${esc(url)}"

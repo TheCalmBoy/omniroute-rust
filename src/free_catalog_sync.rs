@@ -117,7 +117,7 @@ pub struct SyncState {
 
 pub fn load_state(data_dir: &Path) -> SyncState {
     let path = data_dir.join(STATE_FILE);
-    match std::fs::read_to_string(&path) {
+    match crate::read_regular_file_to_string(&path) {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(state) => state,
             Err(e) => {
@@ -175,7 +175,7 @@ pub struct PendingPreview {
 
 pub fn load_pending(data_dir: &Path) -> Option<PendingPreview> {
     let path = data_dir.join(PENDING_FILE);
-    match std::fs::read_to_string(&path) {
+    match crate::read_regular_file_to_string(&path) {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(pending) => Some(pending),
             Err(e) => {

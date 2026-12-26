@@ -220,7 +220,7 @@ pub fn resolve_opt_in(
 /// opt-in is meant to protect, including one that never sent a request.
 pub fn prior_use_evidence(data_dir: &std::path::Path, session_file: &str) -> bool {
     let read_json = |path: std::path::PathBuf| -> Option<serde_json::Value> {
-        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+        serde_json::from_str(&crate::read_regular_file_to_string(&path).ok()?).ok()
     };
     if let Some(budget) = read_json(data_dir.join(crate::opencode_free_budget::BUDGET_FILE)) {
         let spent = budget
@@ -1148,7 +1148,7 @@ pub fn bootstrap_sessions(data_dir: &std::path::Path, file_name: &str) -> usize 
             return 0;
         }
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::read_regular_file_to_string(&path) else {
         // Missing file after a restore deleted it: clear the live
         // store too, or the saver rewrites the pre-restore sessions.
         reset_sessions();
@@ -1376,8 +1376,25 @@ pub fn official_read_tool(wire: LaneWire) -> serde_json::Value {
 ///
 /// The function is idempotent: shaping an already shaped body changes nothing,
 /// which lets the chat path and the dashboard probe share it and lets a retry
-/// run it again safely.
+/// run it again safely. A request whose `allowed_tools` subset excluded
+/// `read` shapes through [`apply_agent_shape_with_read_excluded`] instead,
+/// carrying the restriction in on every attempt.
 pub fn apply_agent_shape(body: &mut serde_json::Value, model: &str, wire: LaneWire) -> bool {
+    apply_agent_shape_with_read_excluded(body, model, wire, false)
+}
+
+/// [`apply_agent_shape`] for a request whose original `allowed_tools`
+/// subset excluded the official `read` tool. The Anthropic wire has
+/// already encoded that subset by pruning the offered tools and mapping
+/// the choice to `auto`/`any`, so the restriction is invisible in the
+/// shaped body and the caller must carry it in; injecting `read` there
+/// would make exactly an excluded tool callable again.
+pub fn apply_agent_shape_with_read_excluded(
+    body: &mut serde_json::Value,
+    model: &str,
+    wire: LaneWire,
+    read_excluded: bool,
+) -> bool {
     let Some(object) = body.as_object_mut() else { return false };
     let mut changed = false;
     if object.get("stream").and_then(|value| value.as_bool()) != Some(true) {
@@ -1401,7 +1418,7 @@ pub fn apply_agent_shape(body: &mut serde_json::Value, model: &str, wire: LaneWi
     if inject_agent_prompt(object, wire, &prompt) {
         changed = true;
     }
-    if inject_official_read_tool(object, wire) {
+    if inject_official_read_tool(object, wire, read_excluded) {
         changed = true;
     }
     changed
@@ -1549,11 +1566,414 @@ fn merge_prompt(prompt: &str, existing: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// Ensure the official `read` tool is part of the outbound tool list.
+/// One entry of an `allowed_tools` subset, kind included: a custom or
+/// server entry named `read` is not the official function tool, and a
+/// function entry must not keep a same-named custom/server tool.
+enum AllowedToolEntry {
+    Function(String),
+    Custom(String),
+    Named(String),
+    Server { ty: String, name: Option<String> },
+}
+
+/// The subset of an `allowed_tools` choice, or `None` when the choice is
+/// not an `allowed_tools` restriction. Blank names/types name nothing.
+fn allowed_tools_subset(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<AllowedToolEntry>> {
+    fn nonblank(value: Option<&serde_json::Value>) -> Option<String> {
+        value
+            .and_then(|value| value.as_str())
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+    }
+    let choice = object.get("tool_choice")?;
+    if choice.get("type").and_then(|ty| ty.as_str()) != Some("allowed_tools") {
+        return None;
+    }
+    Some(
+        choice
+            .get("tools")
+            .and_then(|tools| tools.as_array())
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| {
+                        // Every name spelling present must agree,
+                        // and any of them can name the entry:
+                        // reading only the flat name for a server
+                        // entry widened
+                        // `{type:web_search,function:{name:other}}`
+                        // to every server tool of that type, and
+                        // resolving a disagreeing entry flat-first
+                        // named a tool it was ambiguous about. A
+                        // disagreeing entry names nothing (a server
+                        // entry does not fall back to type-only).
+                        let mut spellings = [
+                            tool.get("name"),
+                            tool.pointer("/function/name"),
+                            tool.pointer("/custom/name"),
+                        ]
+                        .into_iter()
+                        .filter_map(nonblank);
+                        let name = spellings.next();
+                        if spellings.any(|spelling| Some(&spelling) != name.as_ref()) {
+                            return None;
+                        }
+                        match nonblank(tool.get("type")).as_deref() {
+                            Some("function") => name.map(AllowedToolEntry::Function),
+                            Some("custom") => name.map(AllowedToolEntry::Custom),
+                            Some(ty) => Some(AllowedToolEntry::Server {
+                                ty: ty.to_string(),
+                                name,
+                            }),
+                            None => name.map(AllowedToolEntry::Named),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether an offered tool declaration is named by the subset. Every
+/// name spelling present (flat, `function.name`, `custom.name`) must
+/// agree: a declaration whose spellings differ is ambiguous about
+/// which tool it declares, so no entry keeps it.
+fn allowed_tool_entry_matches(tool: &serde_json::Value, entries: &[AllowedToolEntry]) -> bool {
+    let ty = tool
+        .get("type")
+        .and_then(|ty| ty.as_str())
+        .filter(|ty| !ty.trim().is_empty());
+    // Kind is the `type` discriminator alone: a server-typed tool
+    // carrying a `function` container is still a server tool, and a
+    // function/name-only entry must not keep it. The offered name
+    // may sit in any spelling (canonical custom tools nest it under
+    // `custom.name`); agreement is checked below.
+    let is_server = matches!(ty, Some(ty) if ty != "function" && ty != "custom");
+    let offered_name = [
+        tool.get("name"),
+        tool.pointer("/function/name"),
+        tool.pointer("/custom/name"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|name| name.as_str())
+    .find(|name| !name.trim().is_empty());
+    let spellings_agree = [
+        tool.get("name"),
+        tool.pointer("/function/name"),
+        tool.pointer("/custom/name"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|name| name.as_str())
+    .filter(|name| !name.trim().is_empty())
+    .all(|name| Some(name) == offered_name);
+    spellings_agree
+        && entries.iter().any(|entry| match entry {
+            AllowedToolEntry::Function(name) => {
+                !is_server && ty != Some("custom") && offered_name == Some(name)
+            }
+            AllowedToolEntry::Custom(name) => {
+                !is_server && ty == Some("custom") && offered_name == Some(name)
+            }
+            AllowedToolEntry::Named(name) => !is_server && offered_name == Some(name),
+            AllowedToolEntry::Server { ty: want_ty, name } => {
+                is_server
+                    && ty == Some(want_ty.as_str())
+                    && name
+                        .as_deref()
+                        .is_none_or(|name| offered_name == Some(name))
+            }
+        })
+}
+
+/// Prune tool declarations nested inside a kept declaration —
+/// `tools[].tools`, `tools[].function.tools`, and deeper — to the
+/// same subset. Pruning only the top level left an excluded tool
+/// declared (and callable) inside a kept one. A nested `tools`
+/// value that is not an array cannot be pruned entry-wise, so it
+/// goes entirely rather than ride along unexamined; an array left
+/// empty goes too, so no empty declaration list reaches the wire.
+fn prune_nested_tools(tool: &mut serde_json::Value, keep: &dyn Fn(&serde_json::Value) -> bool) {
+    let Some(object) = tool.as_object_mut() else {
+        return;
+    };
+    let drop_tools = match object.get_mut("tools") {
+        Some(serde_json::Value::Array(children)) => {
+            children.retain(|child| keep(child));
+            for child in children.iter_mut() {
+                prune_nested_tools(child, keep);
+            }
+            children.is_empty()
+        }
+        Some(_) => true,
+        None => false,
+    };
+    if drop_tools {
+        object.remove("tools");
+    }
+    for key in ["function", "custom"] {
+        if let Some(nested) = object.get_mut(key) {
+            prune_nested_tools(nested, keep);
+        }
+    }
+}
+
+/// Whether a declaration nested in a legacy `functions[]` entry is
+/// kept by the subset's function/name-only names: legacy children
+/// are function-kind, so a custom/server child of an allowed name
+/// is a kind collision, not a match, and every name spelling
+/// present must be allowed, not just one of them.
+fn legacy_nested_tool_kept(tool: &serde_json::Value, allowed_function_names: &[String]) -> bool {
+    if !matches!(
+        tool.get("type")
+            .and_then(|ty| ty.as_str())
+            .filter(|ty| !ty.trim().is_empty()),
+        None | Some("function")
+    ) {
+        return false;
+    }
+    let mut named = false;
+    for name in [
+        tool.get("name"),
+        tool.pointer("/function/name"),
+        tool.pointer("/custom/name"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|name| name.as_str())
+    .filter(|name| !name.trim().is_empty())
+    {
+        named = true;
+        if !allowed_function_names.iter().any(|allowed| allowed == name) {
+            return false;
+        }
+    }
+    named
+}
+
+/// Whether a top-level legacy `functions[]` entry is kept by the
+/// subset's function/name-only names, mirroring the generic Chat
+/// lane. The flat `name` is the legacy spelling and must be
+/// present and allowed, and every other name spelling present
+/// (`function.name`, `custom.name`) must agree with it:
+/// `{"name":"read","function":{"name":"delete"}}` is ambiguous
+/// about which function it declares, so checking the flat name
+/// alone kept an excluded function declared. Agreement is
+/// required even when both spellings are allowed — which one an
+/// upstream honours is not ours to guess.
+fn legacy_top_level_kept(
+    function: &serde_json::Value,
+    allowed_function_names: &[String],
+) -> bool {
+    if !matches!(
+        function
+            .get("type")
+            .and_then(|ty| ty.as_str())
+            .filter(|ty| !ty.trim().is_empty()),
+        None | Some("function")
+    ) {
+        return false;
+    }
+    let Some(name) = function
+        .get("name")
+        .and_then(|name| name.as_str())
+        .filter(|name| !name.trim().is_empty())
+    else {
+        return false;
+    };
+    allowed_function_names.iter().any(|allowed| allowed == name)
+        && [
+            function.pointer("/function/name"),
+            function.pointer("/custom/name"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|spelling| spelling.as_str())
+        .filter(|spelling| !spelling.trim().is_empty())
+        .all(|spelling| spelling == name)
+}
+
+fn subset_names_read(entries: &[AllowedToolEntry]) -> bool {
+    entries.iter().any(|entry| match entry {
+        AllowedToolEntry::Function(name) | AllowedToolEntry::Named(name) => {
+            name == READ_TOOL_NAME
+        }
+        _ => false,
+    })
+}
+
+/// Whether a request body's `allowed_tools` subset excludes the official
+/// `read` function tool. Callers shaping a wire where the subset was
+/// already encoded by pruning (Anthropic) pass this in, because the
+/// restriction no longer appears in the shaped body.
+pub fn allowed_tools_excludes_read(body: &serde_json::Value) -> bool {
+    body.as_object()
+        .and_then(allowed_tools_subset)
+        .is_some_and(|entries| !subset_names_read(&entries))
+}
+
+fn choice_is_none(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match object.get("tool_choice") {
+        Some(serde_json::Value::String(choice)) => choice == "none",
+        Some(choice) => choice.get("type").and_then(|ty| ty.as_str()) == Some("none"),
+        None => false,
+    }
+}
+
+/// Prune the legacy `functions[]`/`function_call` pair to an
+/// `allowed_tools` subset, mirroring the generic Chat lane: legacy
+/// entries are function-kind declarations, so only the subset's
+/// function/name-only names keep them (a custom/server entry of the
+/// same name is a kind collision, not a match), and `function_call`
+/// survives only while a pruned declaration remains and it is
+/// `auto`/`none` or names a surviving declaration. Left alone, a
+/// function the subset excluded — the gate `read` included — stayed
+/// callable and forcible beside the pruned `tools`. When the subset
+/// fails closed (`fail_closed`, no surviving tools) both fields go
+/// entirely, so no legacy declaration stays callable under `none`.
+fn prune_legacy_functions(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    allowed_function_names: &[String],
+    fail_closed: bool,
+) {
+    if fail_closed {
+        object.remove("functions");
+        object.remove("function_call");
+        return;
+    }
+    let mut kept_names: Vec<String> = Vec::new();
+    if let Some(functions) = object
+        .get_mut("functions")
+        .and_then(|functions| functions.as_array_mut())
+    {
+        functions.retain(|function| legacy_top_level_kept(function, allowed_function_names));
+        // Declarations nested inside a kept legacy entry prune to
+        // the same names; the top-level retain alone left an
+        // excluded function declared inside a kept one.
+        for function in functions.iter_mut() {
+            prune_nested_tools(function, &|child| {
+                legacy_nested_tool_kept(child, allowed_function_names)
+            });
+        }
+        kept_names = functions
+            .iter()
+            .filter_map(|function| {
+                function
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+    }
+    if kept_names.is_empty() {
+        object.remove("functions");
+        object.remove("function_call");
+        return;
+    }
+    let keep_choice = match object.get("function_call") {
+        Some(serde_json::Value::String(choice)) => {
+            matches!(choice.as_str(), "auto" | "none")
+        }
+        Some(serde_json::Value::Object(_)) => object.get("function_call").is_some_and(|choice| {
+            let flat = choice.get("name").and_then(|name| name.as_str());
+            flat.is_some_and(|name| kept_names.iter().any(|kept| kept == name))
+                && [
+                    choice.pointer("/function/name"),
+                    choice.pointer("/custom/name"),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|spelling| spelling.as_str())
+                .filter(|spelling| !spelling.trim().is_empty())
+                .all(|spelling| Some(spelling) == flat)
+        }),
+        _ => false,
+    };
+    if !keep_choice {
+        object.remove("function_call");
+    }
+}
+
+/// Ensure the official `read` tool is part of the outbound tool list,
+/// unless an `allowed_tools` subset excluded it: on wires where the
+/// subset is enforced by pruning the offered tools (Chat here, Anthropic
+/// in the translator), injecting `read` would make exactly an excluded
+/// tool callable again, so the gate tool is skipped and the lane may
+/// refuse the shape instead of widening the client's restriction. The
+/// Responses wire honours `allowed_tools` natively, so the declaration
+/// can stay present for the gate while the subset excludes it; under a
+/// `none` choice the declaration is likewise inert.
 fn inject_official_read_tool(
     object: &mut serde_json::Map<String, serde_json::Value>,
     wire: LaneWire,
+    read_excluded: bool,
 ) -> bool {
+    let mut changed = false;
+    let subset = allowed_tools_subset(object);
+    let mut read_excluded = read_excluded;
+    if let Some(entries) = &subset {
+        if !subset_names_read(entries) {
+            read_excluded = true;
+        }
+        if wire == LaneWire::Chat {
+            // The Zen Chat surface is the same OpenCode inference family
+            // as the Go tier, whose schema drops an `allowed_tools`
+            // choice while the full toolset stays: enforce the subset
+            // by pruning the offered tools kind-aware and mapping the
+            // mode onto the Chat spellings, failing closed as `none`
+            // when nothing offered survives.
+            let mode_required = object
+                .get("tool_choice")
+                .and_then(|choice| choice.get("mode"))
+                .and_then(|mode| mode.as_str())
+                == Some("required");
+            let mut kept: Vec<serde_json::Value> = object
+                .get("tools")
+                .and_then(|tools| tools.as_array())
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter(|tool| allowed_tool_entry_matches(tool, entries))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Declarations nested inside a kept tool
+            // (`tools[].tools`, `tools[].function.tools`) prune
+            // to the same subset.
+            for tool in kept.iter_mut() {
+                prune_nested_tools(tool, &|child| allowed_tool_entry_matches(child, entries));
+            }
+            let allowed_function_names: Vec<String> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    AllowedToolEntry::Function(name) | AllowedToolEntry::Named(name) => {
+                        Some(name.clone())
+                    }
+                    AllowedToolEntry::Custom(_) | AllowedToolEntry::Server { .. } => None,
+                })
+                .collect();
+            prune_legacy_functions(object, &allowed_function_names, kept.is_empty());
+            if kept.is_empty() {
+                object.remove("tools");
+                object.remove("parallel_tool_calls");
+                object.insert("tool_choice".into(), serde_json::json!("none"));
+            } else {
+                object.insert("tools".into(), serde_json::Value::Array(kept));
+                object.insert(
+                    "tool_choice".into(),
+                    serde_json::json!(if mode_required { "required" } else { "auto" }),
+                );
+            }
+            changed = true;
+        }
+    }
+    if read_excluded && wire != LaneWire::Responses && !choice_is_none(object) {
+        return changed;
+    }
     let client_tools = object
         .get("tools")
         .and_then(|tools| tools.as_array())
@@ -1564,17 +1984,21 @@ fn inject_official_read_tool(
         .iter()
         .any(|tool| tool_name(tool, wire).is_some_and(|name| name.eq_ignore_ascii_case(READ_TOOL_NAME)));
     let mut tools = client_tools;
-    let mut changed = false;
     if !has_read {
         // Keep the client's tools; when the list is already at the cap the
-        // last slot is what makes room for the gate tool.
+        // last slot is what makes room for the gate tool — unless that
+        // slot holds a member of an allowed subset, which must not be
+        // silently dropped to satisfy the gate.
         if tools.len() >= MAX_OUTBOUND_TOOLS {
+            if subset.is_some() {
+                return changed;
+            }
             tools.truncate(MAX_OUTBOUND_TOOLS - 1);
         }
         tools.push(official_read_tool(wire));
         changed = true;
     }
-    if tools.len() > MAX_OUTBOUND_TOOLS {
+    if tools.len() > MAX_OUTBOUND_TOOLS && subset.is_none() {
         tools.truncate(MAX_OUTBOUND_TOOLS);
         changed = true;
     }
@@ -1582,10 +2006,12 @@ fn inject_official_read_tool(
         return false;
     }
     object.insert("tools".into(), serde_json::Value::Array(tools));
-    if !had_client_tools {
-        // The client sent no tools, so pin the model away from the injected
-        // definition: a tool call the client cannot service would surface as
-        // a broken turn.
+    if !had_client_tools && !object.contains_key("tool_choice") {
+        // The client sent no tools and no choice, so pin the model away
+        // from the injected definition: a tool call the client cannot
+        // service would surface as a broken turn. An existing choice
+        // (a `none`, a named tool, an allowed subset) is the client's
+        // restriction and is never overwritten by the pin.
         let choice = match wire {
             LaneWire::Chat => serde_json::json!("none"),
             LaneWire::Responses => serde_json::json!("auto"),
@@ -2142,7 +2568,7 @@ pub fn bootstrap(data_dir: &std::path::Path) -> usize {
         });
     }
     let path = data_dir.join(CACHE_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::read_regular_file_to_string(&path) else {
         clear_persisted();
         return 0;
     };
@@ -3064,6 +3490,458 @@ mod tests {
         assert!(system.contains(AGENT_PROMPT_MARKER) && system.ends_with("CLIENT-SYSTEM"));
         assert_eq!(anthropic["tools"][0]["name"], READ_TOOL_NAME);
         assert!(anthropic["tools"][0]["input_schema"].is_object());
+    }
+
+    /// An `allowed_tools` subset must survive free-lane shaping on every
+    /// wire: Chat prunes to the subset and does not re-add an excluded
+    /// `read`, Anthropic (subset already pruned by the translator, the
+    /// restriction carried in) gets no injected `read` under `auto`/`any`,
+    /// and Responses keeps the native subset verbatim with the gate
+    /// declaration present but excluded by it.
+    #[test]
+    fn agent_shape_honours_allowed_tools_subset() {
+        let chat_tool = |name: &str| serde_json::json!({
+            "type": "function",
+            "function": {"name": name, "parameters": {"type": "object", "properties": {}}}
+        });
+        let chat_names = |body: &serde_json::Value| -> Vec<String> {
+            body["tools"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| {
+                            tool.pointer("/function/name")
+                                .and_then(|name| name.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Chat, subset excludes read: pruned to the subset, mode mapped,
+        // no gate tool re-added, and a retry carrying the restriction
+        // changes nothing.
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [chat_tool("bash"), chat_tool("read"), chat_tool("search")],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "bash"}]}
+        });
+        assert!(allowed_tools_excludes_read(&chat));
+        assert!(apply_agent_shape_with_read_excluded(
+            &mut chat, "flint-40b-free", LaneWire::Chat, true
+        ));
+        assert_eq!(chat_names(&chat), vec!["bash".to_string()], "{chat}");
+        assert_eq!(chat["tool_choice"], "required");
+        let shaped = chat.clone();
+        assert!(!apply_agent_shape_with_read_excluded(
+            &mut chat, "flint-40b-free", LaneWire::Chat, true
+        ));
+        assert_eq!(chat, shaped);
+
+        // Chat, subset names read but it was not offered: the allowed
+        // gate tool is injected alongside the surviving subset member.
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [chat_tool("bash"), chat_tool("search")],
+            "tool_choice": {"type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "bash"},
+                          {"type": "function", "name": "read"}]}
+        });
+        assert!(!allowed_tools_excludes_read(&chat));
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        assert_eq!(chat_names(&chat), vec!["bash".to_string(), "read".to_string()], "{chat}");
+        assert_eq!(chat["tool_choice"], "auto");
+
+        // Chat, subset matches nothing offered (a custom `read` entry is
+        // not the function tool): fail closed as `none`; the gate
+        // declaration may stay present because `none` forbids calling it.
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [chat_tool("bash")],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "custom", "name": "read"}]}
+        });
+        assert!(allowed_tools_excludes_read(&chat));
+        apply_agent_shape_with_read_excluded(&mut chat, "flint-40b-free", LaneWire::Chat, true);
+        assert_eq!(chat["tool_choice"], "none", "{chat}");
+        assert_eq!(chat_names(&chat), vec!["read".to_string()], "{chat}");
+
+        // Anthropic, subset already pruned to [bash] with choice `any`:
+        // injecting `read` would widen it, so it is skipped. Under
+        // `none` the declaration is inert and the gate still gets it.
+        let mut anthropic = serde_json::json!({
+            "system": "CLIENT-SYSTEM",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "any"}
+        });
+        apply_agent_shape_with_read_excluded(
+            &mut anthropic, "flint-40b-free", LaneWire::Anthropic, true
+        );
+        let names: Vec<&str> = anthropic["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["bash"], "{anthropic}");
+        assert_eq!(anthropic["tool_choice"]["type"], "any");
+
+        let mut anthropic = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "none"}
+        });
+        apply_agent_shape_with_read_excluded(
+            &mut anthropic, "flint-40b-free", LaneWire::Anthropic, true
+        );
+        assert_eq!(anthropic["tools"].as_array().unwrap().len(), 2, "{anthropic}");
+        assert_eq!(anthropic["tool_choice"]["type"], "none");
+
+        // Responses honours the subset natively: choice verbatim, gate
+        // declaration present but excluded by the subset.
+        let subset = serde_json::json!({"type": "allowed_tools", "mode": "required",
+            "tools": [{"type": "function", "name": "bash"}]});
+        let mut responses = serde_json::json!({
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "name": "bash", "parameters": {}}],
+            "tool_choice": subset.clone()
+        });
+        apply_agent_shape_with_read_excluded(
+            &mut responses, "flint-40b-free", LaneWire::Responses, true
+        );
+        assert_eq!(responses["tool_choice"], subset, "{responses}");
+        assert_eq!(responses["tools"].as_array().unwrap().len(), 2, "{responses}");
+
+        // A tool-less body keeps the client's own choice: the pin for
+        // the injected declaration must not turn `none` into `auto`.
+        let mut responses = serde_json::json!({
+            "input": [{"role": "user", "content": "hi"}],
+            "tool_choice": "none"
+        });
+        apply_agent_shape(&mut responses, "flint-40b-free", LaneWire::Responses);
+        assert_eq!(responses["tool_choice"], "none", "{responses}");
+        assert_eq!(responses["tools"][0]["name"], READ_TOOL_NAME);
+    }
+
+    /// Subset-entry name spellings on the free Chat lane: a server
+    /// entry named only via `function.name` keeps that one server
+    /// tool, not every tool of its type; an entry whose spellings
+    /// disagree names nothing instead of resolving flat-first.
+    #[test]
+    fn agent_shape_subset_entry_name_spellings() {
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "web_search", "name": "search"},
+                {"type": "web_search", "name": "other"}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "web_search",
+                           "function": {"name": "other"}}]}
+        });
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        assert_eq!(chat["tool_choice"], "required", "{chat}");
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1, "{chat}");
+        assert_eq!(chat["tools"][0]["name"], "other", "{chat}");
+
+        // Disagreeing function and server entries name nothing: the
+        // subset fails closed as `none` (the gate declaration may
+        // stay present because `none` forbids calling it), and no
+        // offered tool survives beside it.
+        for subset_entry in [
+            serde_json::json!({"type": "function", "name": "read",
+                               "function": {"name": "delete"}}),
+            serde_json::json!({"type": "web_search", "name": "search",
+                               "function": {"name": "other"}}),
+        ] {
+            let mut chat = serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {"type": "function",
+                     "function": {"name": "read",
+                                  "parameters": {"type": "object",
+                                                 "properties": {}}}},
+                    {"type": "function",
+                     "function": {"name": "delete",
+                                  "parameters": {"type": "object",
+                                                 "properties": {}}}},
+                    {"type": "web_search", "name": "search"},
+                    {"type": "web_search", "name": "other"}
+                ],
+                "tool_choice": {"type": "allowed_tools", "mode": "required",
+                                "tools": [subset_entry]}
+            });
+            apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+            assert_eq!(chat["tool_choice"], "none", "{chat}");
+            let names: Vec<&str> = chat["tools"].as_array()
+                .map(|tools| tools.iter()
+                    .filter_map(|tool| tool.pointer("/function/name")
+                        .or_else(|| tool.get("name"))
+                        .and_then(|name| name.as_str()))
+                    .collect())
+                .unwrap_or_default();
+            assert_eq!(names, vec!["read"], "{chat}");
+        }
+    }
+
+    /// The legacy `functions[]`/`function_call` pair must not bypass
+    /// an `allowed_tools` subset on the free Chat lane either:
+    /// pruning only `tools` left an excluded function callable and
+    /// forcible beside the subset, gate `read` included.
+    #[test]
+    fn agent_shape_prunes_legacy_functions_to_allowed_tools_subset() {
+        let chat_tool = |name: &str| serde_json::json!({
+            "type": "function",
+            "function": {"name": name, "parameters": {"type": "object", "properties": {}}}
+        });
+        let function = |name: &str| serde_json::json!({
+            "name": name, "parameters": {"type": "object", "properties": {}}
+        });
+        let names = |body: &serde_json::Value, key: &str| -> Vec<String> {
+            body[key]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            item.pointer("/function/name")
+                                .and_then(|name| name.as_str())
+                                .or_else(|| item["name"].as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // The reported repro on this lane: subset requires `read`,
+        // the legacy pair declares and forces `delete`.
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [chat_tool("read"), chat_tool("delete")],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "read"}]},
+            "functions": [function("delete")],
+            "function_call": {"name": "delete"}
+        });
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        assert_eq!(names(&chat, "tools"), vec!["read".to_string()], "{chat}");
+        assert_eq!(chat["tool_choice"], "required", "{chat}");
+        assert!(chat.get("functions").is_none(), "{chat}");
+        assert!(chat.get("function_call").is_none(), "{chat}");
+
+        // A surviving legacy declaration stays; the excluded forced
+        // choice is dropped, and re-shaping changes nothing.
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [chat_tool("read"), chat_tool("delete")],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "read"}]},
+            "functions": [function("read"), function("delete")],
+            "function_call": {"name": "delete"}
+        });
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        assert_eq!(names(&chat, "functions"), vec!["read".to_string()], "{chat}");
+        assert!(chat.get("function_call").is_none(), "{chat}");
+        let shaped = chat.clone();
+        assert!(!apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat));
+        assert_eq!(chat, shaped);
+
+        // Subset excludes the gate `read`: the legacy pair must not
+        // smuggle it back beside the surviving subset member.
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [chat_tool("bash"), chat_tool("read")],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "bash"}]},
+            "functions": [function("read"), function("bash")],
+            "function_call": {"name": "read"}
+        });
+        assert!(allowed_tools_excludes_read(&chat));
+        apply_agent_shape_with_read_excluded(&mut chat, "flint-40b-free", LaneWire::Chat, true);
+        assert_eq!(names(&chat, "tools"), vec!["bash".to_string()], "{chat}");
+        assert_eq!(names(&chat, "functions"), vec!["bash".to_string()], "{chat}");
+        assert!(chat.get("function_call").is_none(), "{chat}");
+        assert_eq!(chat["tool_choice"], "required", "{chat}");
+    }
+
+    /// Declarations nested inside a kept tool must not bypass an
+    /// `allowed_tools` subset on the free Chat lane either: pruning
+    /// only the top level left an excluded tool declared under
+    /// `tools[].tools` / `tools[].function.tools` (and inside a
+    /// kept legacy entry) beside the subset. The excluded name
+    /// must be absent from the whole outbound body.
+    #[test]
+    fn agent_shape_prunes_nested_declarations_to_allowed_tools_subset() {
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function",
+                 "function": {"name": "read",
+                              "parameters": {"type": "object", "properties": {}},
+                              "tools": [
+                                  {"type": "function",
+                                   "function": {"name": "delete"}}]},
+                 "tools": [
+                     {"type": "function", "function": {"name": "write"}},
+                     {"type": "function", "function": {"name": "delete"}},
+                     // Kind collision: a nested custom `write` is
+                     // not the allowed function `write`.
+                     {"type": "custom", "name": "write"}
+                 ]},
+                {"type": "function",
+                 "function": {"name": "write",
+                              "parameters": {"type": "object", "properties": {}}}},
+                {"type": "function",
+                 "function": {"name": "delete",
+                              "parameters": {"type": "object", "properties": {}}}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "read"},
+                          {"type": "function", "name": "write"}]},
+            "functions": [
+                {"name": "read",
+                 "parameters": {"type": "object", "properties": {}},
+                 "tools": [{"name": "write"}, {"name": "delete"}],
+                 "function": {"tools": [
+                     {"type": "function", "function": {"name": "delete"}}]}}
+            ],
+            "function_call": "auto"
+        });
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        assert_eq!(chat["tool_choice"], "required", "{chat}");
+        assert!(!chat.to_string().contains("delete"), "{chat}");
+        // Allowed nested children survive on both surfaces.
+        assert_eq!(
+            chat["tools"][0]["tools"].as_array().unwrap().len(),
+            1,
+            "{chat}"
+        );
+        assert_eq!(
+            chat["tools"][0]["tools"][0]["function"]["name"], "write",
+            "{chat}"
+        );
+        assert!(
+            chat["tools"][0]["function"].get("tools").is_none(),
+            "{chat}"
+        );
+        assert_eq!(
+            chat["functions"][0]["tools"].as_array().unwrap().len(),
+            1,
+            "{chat}"
+        );
+        assert!(
+            chat["functions"][0]["function"].get("tools").is_none(),
+            "{chat}"
+        );
+        // Re-shaping the pruned body changes nothing.
+        let shaped = chat.clone();
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        assert_eq!(chat, shaped);
+    }
+
+    /// Server-typed hybrid / nested-named server entry /
+    /// canonical custom holes on the free Chat lane, mirroring the
+    /// generic Chat lane.
+    #[test]
+    fn agent_shape_hybrid_and_entry_spelling_holes() {
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "web_search", "name": "search",
+                 "function": {"name": "search"}},
+                {"type": "web_search", "name": "search_a"},
+                {"type": "web_search", "name": "search_b"},
+                {"type": "custom", "custom": {"name": "grep"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "search"},
+                          {"type": "web_search",
+                           "function": {"name": "search_a"}},
+                          {"type": "custom",
+                           "custom": {"name": "grep"}}]}
+        });
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        let text = chat.to_string();
+        assert!(!text.contains("search_b"), "{chat}");
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 2, "{chat}");
+    }
+
+    /// Name-spelling disagreement matrix on the free Chat lane,
+    /// mirroring the generic Chat lane: a declaration spelling
+    /// its name more than once (flat `name`, `function.name`,
+    /// `custom.name`) is kept only when every spelling agrees
+    /// and is allowed — including when both spellings are
+    /// allowed but differ. Covers the offered tools and the
+    /// legacy `functions[]` top level, whose flat-only check
+    /// kept `{"name":"read","function":{"name":"delete"}}`.
+    #[test]
+    fn agent_shape_name_spelling_disagreement_matrix() {
+        let mut chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                // Flat vs function.name: excluded, both-allowed,
+                // and agreeing control.
+                {"type": "function", "name": "read",
+                 "function": {"name": "delete",
+                              "parameters": {"type": "object", "properties": {}}}},
+                {"type": "function", "name": "read",
+                 "function": {"name": "write",
+                              "parameters": {"type": "object", "properties": {}}}},
+                {"type": "function", "name": "read",
+                 "function": {"name": "read",
+                              "parameters": {"type": "object", "properties": {}}}},
+                // A custom.name spelling on a function tool counts.
+                {"type": "function",
+                 "function": {"name": "read",
+                              "parameters": {"type": "object", "properties": {}}},
+                 "custom": {"name": "delete"}},
+                // Flat vs custom.name: excluded, both-allowed,
+                // and agreeing control.
+                {"type": "custom", "name": "read",
+                 "custom": {"name": "delete"}},
+                {"type": "custom", "name": "write",
+                 "custom": {"name": "read"}},
+                {"type": "custom", "name": "read",
+                 "custom": {"name": "read"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "read"},
+                          {"type": "function", "name": "write"},
+                          {"type": "custom", "name": "read"},
+                          {"type": "custom", "name": "write"}]},
+            "functions": [
+                {"name": "read", "function": {"name": "delete"}},
+                {"name": "read", "function": {"name": "write"}},
+                {"name": "read", "custom": {"name": "delete"}},
+                {"name": "write", "custom": {"name": "read"}},
+                {"name": "read", "function": {"name": "read"}},
+                {"name": "write"},
+                // No flat legacy spelling: not a legacy entry.
+                {"function": {"name": "read"}}
+            ],
+            "function_call": "auto"
+        });
+        apply_agent_shape(&mut chat, "flint-40b-free", LaneWire::Chat);
+        assert_eq!(chat["tool_choice"], "required", "{chat}");
+        assert!(!chat.to_string().contains("delete"), "{chat}");
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "{chat}");
+        assert_eq!(tools[0]["type"], "function", "{chat}");
+        assert_eq!(tools[0]["function"]["name"], "read", "{chat}");
+        assert_eq!(tools[1]["type"], "custom", "{chat}");
+        assert_eq!(tools[1]["custom"]["name"], "read", "{chat}");
+        let functions = chat["functions"].as_array().unwrap();
+        let function_names: Vec<&str> = functions
+            .iter()
+            .filter_map(|function| function["name"].as_str())
+            .collect();
+        assert_eq!(function_names, vec!["read", "write"], "{chat}");
+        assert_eq!(chat["function_call"], "auto", "{chat}");
     }
 
     #[test]

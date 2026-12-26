@@ -512,6 +512,26 @@ pub struct AuthStore {
     record_stamp: std::sync::Mutex<Option<(u128, u64)>>,
 }
 
+/// Releases one shared verify-cap slot on drop, panic included.
+pub struct VerifyGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for VerifyGuard<'_> {
+    fn drop(&mut self) {
+        let mut cur = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            match self.0.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(1),
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 impl AuthStore {
     /// Bootstrap: `OMNIROUTE_ADMIN_PASSWORD` env wins; otherwise the default
     /// password is "CHANGEME" until changed. The hash persists to
@@ -541,7 +561,7 @@ impl AuthStore {
         let mut load_error: Option<String> = None;
         let mut write_blocked = false;
         let mut corrupt = false;
-        let existing = match std::fs::read_to_string(&path) {
+        let existing = match crate::read_regular_file_to_string(&path) {
             Ok(t) => match serde_json::from_str::<DashboardAuth>(&t)
                 .map_err(|e| e.to_string())
                 .and_then(|rec| rec.validate().map(|()| rec))
@@ -682,7 +702,9 @@ impl AuthStore {
         }
         let sessions = dashmap::DashMap::new();
         if !read_only && load_error.is_none() && record_unchanged {
-            if let Ok(text) = std::fs::read_to_string(data_dir.join("dashboard-sessions.json")) {
+            if let Ok(text) =
+                crate::read_regular_file_to_string(&data_dir.join("dashboard-sessions.json"))
+            {
                 if text.len() > 64 * 1024 {
                     crate::quarantine_corrupt_state(
                         &data_dir.join("dashboard-sessions.json"),
@@ -779,7 +801,7 @@ impl AuthStore {
         let Some(dir) = &self.record_data_dir else {
             return true;
         };
-        match std::fs::read_to_string(dir.join("dashboard-auth.json")) {
+        match crate::read_regular_file_to_string(&dir.join("dashboard-auth.json")) {
             Ok(t) => serde_json::from_str::<DashboardAuth>(&t)
                 .ok()
                 .filter(|rec| rec.validate().is_ok())
@@ -872,7 +894,7 @@ impl AuthStore {
 
     /// Admit one password verification, bounding concurrent PBKDF2 work.
     /// Returns false when saturated; the caller answers 429.
-    pub fn try_begin_verify(&self) -> bool {
+    fn try_begin_verify(&self) -> bool {
         use std::sync::atomic::Ordering;
         let mut cur = self.verify_in_flight.load(Ordering::SeqCst);
         loop {
@@ -891,9 +913,15 @@ impl AuthStore {
         }
     }
 
-    pub fn end_verify(&self) {
-        self.verify_in_flight
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    /// Sole admission API for the shared verify cap: the slot is
+    /// released on drop, panic included. The manual begin/end pairing
+    /// this replaced leaked a slot on any panic between the pair (four
+    /// leaks saturated the cap permanently, refusing every login,
+    /// settings reconfirm, and change-password until restart) and a
+    /// stray extra end could steal another holder's slot.
+    pub fn try_begin_verify_guard(&self) -> Option<VerifyGuard<'_>> {
+        self.try_begin_verify()
+            .then(|| VerifyGuard(&self.verify_in_flight))
     }
 
     /// Fresh record: prefer what is on disk (so `omniroute reset-password`, or a
@@ -919,7 +947,7 @@ impl AuthStore {
             {
                 return self.record.read().unwrap_or_else(|e| e.into_inner()).clone();
             }
-            if let Ok(t) = std::fs::read_to_string(&path) {
+            if let Ok(t) = crate::read_regular_file_to_string(&path) {
                 if let Some(rec) = serde_json::from_str::<DashboardAuth>(&t)
                     .ok()
                     .filter(|rec| rec.validate().is_ok())
@@ -985,7 +1013,7 @@ impl AuthStore {
                     // under the adopted record.
                     let adopted = {
                         let mut cache = self.record.write().unwrap_or_else(|e| e.into_inner());
-                        let fresh = std::fs::read_to_string(&path)
+                        let fresh = crate::read_regular_file_to_string(&path)
                             .ok()
                             .and_then(|t| serde_json::from_str::<DashboardAuth>(&t).ok())
                             .filter(|rec| rec.validate().is_ok())
@@ -1117,7 +1145,7 @@ impl AuthStore {
         };
         let path = dir.join("dashboard-auth.json");
         let pin = self.admin_password_env.clone();
-        match std::fs::read_to_string(&path) {
+        match crate::read_regular_file_to_string(&path) {
             Ok(text) => {
                 match serde_json::from_str::<DashboardAuth>(&text)
                     .map_err(|e| e.to_string())
@@ -2122,7 +2150,7 @@ impl ApiKeyStore {
         let mut load_error: Option<String> = None;
         let mut write_blocked = false;
         let mut ever_configured = false;
-        let mut keys: Vec<ApiKeyEntry> = match std::fs::read_to_string(&path) {
+        let mut keys: Vec<ApiKeyEntry> = match crate::read_regular_file_to_string(&path) {
             Ok(t) => {
                 ever_configured = true;
                 // Per-entry salvage: one malformed record must not nuke
@@ -2318,7 +2346,7 @@ impl ApiKeyStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .persisted_generation = generation;
-        match std::fs::read_to_string(&self.path) {
+        match crate::read_regular_file_to_string(&self.path) {
             Ok(text) => {
                 match serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
                     Ok(mut keys) => {
@@ -2395,6 +2423,22 @@ impl ApiKeyStore {
 
     /// Write one snapshot, unless a newer generation already reached disk.
     fn persist_snapshot(&self, keys: &[ApiKeyEntry], generation: u64) -> Result<(), String> {
+        // Health gate at the choke point, not only in `mutate`:
+        // `touch`/`record_spend` persist snapshots directly, and
+        // ungated they overwrote a corrupt document a reload had
+        // write-blocked (or wrote from a read-only store) with the
+        // in-memory keys.
+        if self.read_only {
+            return Err(format!(
+                "persist blocked: {}",
+                self.health
+                    .load_error()
+                    .unwrap_or_else(|| "api key store is read-only".to_string())
+            ));
+        }
+        self.health
+            .check_persist("api key store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
         // Unknown/future key fields on disk would be dropped by
         // this rewrite; refuse instead (GAP6 G2). Checked before
         // the generation gate so a flush cannot slip past either.
@@ -3848,6 +3892,55 @@ mod auth_tests {
     }
 
     #[test]
+    fn touch_and_record_spend_do_not_overwrite_write_blocked_document() {
+        // `touch`/`record_spend` persist snapshots directly,
+        // bypassing `mutate`'s health check: ungated, they
+        // overwrote a corrupt document a reload had write-blocked
+        // with the in-memory keys. The gate now sits in
+        // `persist_snapshot`, so bookkeeping persists refuse too
+        // (and a read-only store never writes through them).
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("api-keys.json");
+        let store = ApiKeyStore::new(dir.path());
+        let created = store.create(
+            "k", "default", None, vec![], vec![], false, false, false,
+            Some(10.0), None, false, None,
+        );
+        std::fs::write(&path, "{corrupt").unwrap();
+        store.reload();
+        assert!(store.load_error().is_some(), "corrupt reload write-blocks");
+        // Force both throttled persists to attempt a write; the
+        // capped key's spend persist is immediate regardless.
+        store
+            .last_touch_persist_attempt_ms
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        store
+            .last_spend_persist_attempt_ms
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        store.touch(&created.key);
+        store.record_request(&created.id);
+        store.record_spend(&created.id, Some(0.5));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{corrupt",
+            "bookkeeping persists must not overwrite the blocked document"
+        );
+        // Read-only sibling: same bookkeeping on a read-only
+        // store leaves a valid document byte-identical.
+        let valid = serde_json::to_string_pretty(&store.list()).unwrap();
+        std::fs::write(&path, &valid).unwrap();
+        let read_only = ApiKeyStore::new_read_only(dir.path());
+        read_only.touch(&created.key);
+        read_only.record_request(&created.id);
+        read_only.record_spend(&created.id, Some(0.5));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            valid,
+            "read-only store bookkeeping must not write"
+        );
+    }
+
+    #[test]
     fn direct_loopback_never_locks_but_proxied_and_rotating_lanes_do() {
         let dir = tempdir().unwrap();
         let auth = AuthStore::new(dir.path(), Some("pw".into()));
@@ -4824,6 +4917,29 @@ mod auth_tests {
         let auth = AuthStore::new(dir.path(), None);
         let result = auth.login("wrong");
         assert!(result.is_none(), "Login should fail with wrong password");
+    }
+
+    #[test]
+    fn verify_guard_releases_slot_on_panic() {
+        // Handlers paired begin/end manually: a panic in between leaked
+        // the slot, and four leaks saturated the shared cap permanently
+        // (every login/reconfirm/change-password 429 until restart).
+        // The RAII guard must release on unwind.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        let _first = auth.try_begin_verify_guard().unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = auth.try_begin_verify_guard().unwrap();
+            panic!("simulated handler panic");
+        }));
+        assert!(panicked.is_err());
+        // Only the guard taken above the panic remains held.
+        let held: Vec<_> = (0..3)
+            .map(|_| auth.try_begin_verify_guard().unwrap())
+            .collect();
+        assert!(auth.try_begin_verify_guard().is_none());
+        drop(held);
+        assert!(auth.try_begin_verify_guard().is_some());
     }
 
     #[test]

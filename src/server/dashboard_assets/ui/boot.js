@@ -308,7 +308,7 @@
   function uiSegmented(items, opts) {
     const o = opts || {};
     const btns = (items || []).map((it) =>
-      '<button type="button" data-value="' + escHtml(it.value) + '" aria-pressed="' +
+      '<button type="button" aria-pressed="' +
       (it.pressed ? 'true' : 'false') + '"' + (it.disabled ? ' disabled' : '') + '>' +
       escHtml(it.label) + '</button>').join('');
     return '<div class="ui-seg" role="group"' + attr('aria-label', o.label) + '>' + btns + '</div>';
@@ -442,7 +442,7 @@
   window.modelTagLabel = modelTagLabel;
 
 
-  // Windowing twin of kit.js usePaged/Pager for classic pages: slice one
+  // Windowing twin of kit.js Pager for classic pages: slice one
   // page of rows for the DOM and render the shared pager. Buttons carry
   // data-pager="prev|next"; the page wires one delegated click handler.
   function uiWindow(rows, page, size) {
@@ -596,7 +596,6 @@
           && !overlayStack.length) document.documentElement.style.overflow = '';
     }
   }
-  window.uiSyncBootGuards = syncBootGuards;
   // SPA navigation (app.js setPage) closes body-appended dialogs so they
   // cannot float orphaned over the next page.
   window.uiCloseDialogs = () => { while (dialogStack.length) closeDialog(); };
@@ -763,7 +762,6 @@
   function enhanceSelects(root) {
     (root || document).querySelectorAll('select').forEach(enhanceSelect);
   }
-  window.uiEnhanceSelects = enhanceSelects;
   new MutationObserver((muts) => {
     for (const m of muts) for (const n of m.addedNodes) {
       if (n.nodeType !== 1) continue;

@@ -758,10 +758,58 @@ fn pool_id(pool_key: &str, connection_id: &str) -> String {
             })
             .collect()
     };
-    let conn = sanitize(connection_id);
-    let budget = 64usize.saturating_sub("free--".len() + conn.len());
+    // Lossless case keeps the original readable id, so pools created
+    // before this change stay idempotent on re-add.
+    let (pool_clean, conn_clean) = (sanitize(pool_key), sanitize(connection_id));
+    if pool_clean == pool_key
+        && conn_clean == connection_id
+        && "free--".len() + pool_clean.len() + conn_clean.len() <= 64
+    {
+        return format!("free-{pool_clean}-{conn_clean}");
+    }
+    // A hash of the full (poolKey, connectionId) pair rides along:
+    // truncation/sanitisation alone collides distinct long pool keys
+    // (and long connection ids) into one pool, silently merging two
+    // budgets. The readable prefix is for humans; the hash is identity.
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    pool_key.hash(&mut hasher);
+    connection_id.hash(&mut hasher);
+    let hash = format!("{:08x}", hasher.finish() as u32);
+    let conn: String = sanitize(connection_id).chars().take(24).collect();
+    let budget = 64usize.saturating_sub("free---".len() + hash.len() + conn.len());
     let pool: String = sanitize(pool_key).chars().take(budget).collect();
-    format!("free-{}-{conn}", pool.trim_matches('-'))
+    format!("free-{}-{hash}-{conn}", pool.trim_matches('-'))
+}
+
+/// Whether the quota entries this add is about to write changed
+/// since the post-probe snapshot. Unrelated edits do not count:
+/// the quota write applies onto the fresh document under its
+/// update lock, so they survive. Only the account entry and the
+/// plan's pools — the entries this add would overwrite, join, or
+/// recreate — force a retry instead of clobbering a concurrent
+/// operator edit (or resurrecting a pool they just deleted).
+fn quota_plan_targets_changed(
+    prior: &QuotaLimits,
+    fresh: &QuotaLimits,
+    planned_id: &str,
+    plan: &QuotaPlan,
+) -> bool {
+    if !plan.account.is_empty() && prior.accounts.get(planned_id) != fresh.accounts.get(planned_id)
+    {
+        return true;
+    }
+    plan.pools.iter().any(|(pool_key, _)| {
+        let id = pool_id(pool_key, planned_id);
+        prior.pools.iter().find(|p| p.id == id) != fresh.pools.iter().find(|p| p.id == id)
+    })
+}
+
+/// Whether the combo changed since the post-probe snapshot
+/// (`ManagedCombo` has no `PartialEq`; compare serialized form,
+/// as the commit-time check always has).
+fn combo_snapshot_changed(prior: &Option<ManagedCombo>, fresh: &Option<ManagedCombo>) -> bool {
+    serde_json::to_value(fresh).ok() != serde_json::to_value(prior).ok()
 }
 
 /// What one onboarding quota write installed in one pool, captured
@@ -1787,6 +1835,36 @@ async fn run(
         );
     }
     // ---- writes, with rollback -------------------------------------------
+    // Re-read the combo/quota entries the writes touch before
+    // mutating anything: writing from the post-probe snapshots
+    // would clobber a concurrent operator edit. The connection
+    // needs no such check here — its write is already conditional
+    // (`upsert_if_unchanged` against the pre-probe snapshot, 409
+    // on change). Combo and quota get the same refusal up front,
+    // and again at their commit points below for edits landing
+    // while the earlier writes run.
+    if req.combo_create && combo_snapshot_changed(&existing_combo, &state.combos.get(&combo_name)) {
+        state.audit(
+            "free_catalog.onboarding_add",
+            format!("provider={catalog_id} id={planned_id} combo concurrent edit; refused"),
+            false,
+        );
+        return err(
+            409,
+            format!("combo '{combo_name}' changed during onboarding; retry"),
+        );
+    }
+    if req.apply_quota
+        && (!plan.account.is_empty() || !plan.pools.is_empty())
+        && quota_plan_targets_changed(&prior_quota, &state.quota.limits(), &planned_id, &plan)
+    {
+        state.audit(
+            "free_catalog.onboarding_add",
+            format!("provider={catalog_id} id={planned_id} quota concurrent edit; refused"),
+            false,
+        );
+        return err(409, "quota limits changed during onboarding; retry the add");
+    }
     let prior_conn = target.clone();
     let prior_combo = existing_combo.clone();
     let prior_overlay = state
@@ -2117,9 +2195,26 @@ async fn run(
     if req.apply_quota && (!plan.account.is_empty() || !plan.pools.is_empty()) {
         // Apply the plan to the document live at write time, under the
         // update lock: `prior_quota` predates the connection write and
-        // any quota edit that landed meanwhile must survive.
+        // any unrelated quota edit that landed meanwhile must survive.
+        // An edit to the very entries this plan writes is a 409
+        // instead: applying (especially with quota overwrite) would
+        // clobber it, and the pre-write check above cannot see edits
+        // landing while the connection/provenance writes ran.
         let _update = state.quota.lock_limits_update();
         let base_quota: QuotaLimits = state.quota.limits();
+        if quota_plan_targets_changed(&prior_quota, &base_quota, &planned_id, &plan) {
+            drop(_update);
+            rollback(&state);
+            state.audit(
+                "free_catalog.onboarding_add",
+                format!("provider={catalog_id} id={planned_id} quota concurrent edit; refused"),
+                false,
+            );
+            return err(
+                409,
+                "quota limits changed during onboarding; retry the add (rolled back)",
+            );
+        }
         let mut doc: QuotaLimits = base_quota.clone();
         let prior_account = doc.accounts.get(&planned_id).cloned();
         let mut overwritten_pools: Vec<PoolInstall> = Vec::new();
@@ -2274,9 +2369,7 @@ async fn run(
         // this stale merge.
         let _gate = crate::server::admin::gate_apply_lock();
         let fresh_combo = state.combos.get(&combo_name);
-        if serde_json::to_value(&fresh_combo).ok()
-            != serde_json::to_value(&prior_combo).ok()
-        {
+        if combo_snapshot_changed(&prior_combo, &fresh_combo) {
             rollback(&state);
             return err(
                 409,
@@ -2421,9 +2514,25 @@ mod tests {
         let b = pool_id("openrouter-free", "conn-def456");
         assert_ne!(a, b, "two accounts must not share one free-quota pool");
         assert!(a.len() <= 64);
+        // Lossless ids keep their pre-hash shape, so pools created
+        // before the hash suffix stay idempotent on re-add.
+        assert_eq!(a, "free-openrouter-free-conn-abc123");
         let long = pool_id(&"x".repeat(200), "conn-abc123");
         assert!(long.len() <= 64, "{long}");
-        assert!(long.ends_with("conn-abc123"), "connection id survives truncation: {long}");
+        // Distinct long pool keys / connection ids must not collide
+        // through truncation into one shared budget.
+        assert_ne!(
+            pool_id(&format!("{}-a", "x".repeat(200)), "conn-abc123"),
+            pool_id(&format!("{}-b", "x".repeat(200)), "conn-abc123"),
+        );
+        assert_ne!(
+            pool_id("pool", &format!("{}-a", "c".repeat(200))),
+            pool_id("pool", &format!("{}-b", "c".repeat(200))),
+        );
+        assert!(pool_id("pool", &"c".repeat(200)).len() <= 64);
+        // Nor may sanitisation collide distinct keys into one pool.
+        assert_ne!(pool_id("a/b", "conn-1"), pool_id("a-b", "conn-1"));
+        assert_ne!(pool_id("Pool", "conn-1"), pool_id("pool", "conn-1"));
         let pool = QuotaPool {
             id: a,
             name: "x".into(),
@@ -2438,6 +2547,141 @@ mod tests {
             enabled: true,
         };
         assert!(pool.validate().is_ok());
+    }
+
+    #[test]
+    fn quota_plan_targets_changed_only_for_entries_the_plan_writes() {
+        let plan = QuotaPlan {
+            account: LimitSet {
+                rpm: Some(20),
+                ..Default::default()
+            },
+            pools: vec![(
+                "poolkey".to_string(),
+                LimitSet {
+                    rpd: Some(50),
+                    ..Default::default()
+                },
+            )],
+            ..Default::default()
+        };
+        let pool = QuotaPool {
+            id: pool_id("poolkey", "conn-1"),
+            name: "pool".into(),
+            members: Vec::new(),
+            limits: LimitSet {
+                rpd: Some(50),
+                ..Default::default()
+            },
+            enabled: true,
+        };
+        let prior = QuotaLimits {
+            accounts: HashMap::from([
+                (
+                    "conn-1".to_string(),
+                    LimitSet {
+                        rpm: Some(10),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "other".to_string(),
+                    LimitSet {
+                        rpm: Some(5),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            pools: vec![pool.clone()],
+            ..Default::default()
+        };
+        // Unrelated edits survive via the fresh-document apply:
+        // they must not refuse the add.
+        let mut unrelated = prior.clone();
+        unrelated.accounts.insert(
+            "other".to_string(),
+            LimitSet {
+                rpm: Some(99),
+                ..Default::default()
+            },
+        );
+        unrelated.pools.push(QuotaPool {
+            id: "unrelated".into(),
+            ..pool.clone()
+        });
+        assert!(!quota_plan_targets_changed(
+            &prior, &unrelated, "conn-1", &plan
+        ));
+        assert!(!quota_plan_targets_changed(&prior, &prior, "conn-1", &plan));
+
+        // The account entry and the plan's pool are the clobber
+        // surface: any change there refuses the add for a retry.
+        let mut account_edited = prior.clone();
+        account_edited.accounts.insert(
+            "conn-1".to_string(),
+            LimitSet {
+                rpm: Some(7),
+                ..Default::default()
+            },
+        );
+        assert!(quota_plan_targets_changed(
+            &prior,
+            &account_edited,
+            "conn-1",
+            &plan
+        ));
+        let mut pool_edited = prior.clone();
+        pool_edited.pools[0].limits = LimitSet {
+            rpd: Some(1),
+            ..Default::default()
+        };
+        assert!(quota_plan_targets_changed(
+            &prior,
+            &pool_edited,
+            "conn-1",
+            &plan
+        ));
+        let mut pool_deleted = prior.clone();
+        pool_deleted.pools.clear();
+        assert!(quota_plan_targets_changed(
+            &prior,
+            &pool_deleted,
+            "conn-1",
+            &plan
+        ));
+        // A pool appearing where the snapshot had none counts too.
+        assert!(quota_plan_targets_changed(
+            &QuotaLimits::default(),
+            &prior,
+            "conn-1",
+            &plan
+        ));
+    }
+
+    #[test]
+    fn combo_snapshot_changed_detects_create_edit_and_delete() {
+        let combo = ManagedCombo {
+            name: "free-x".into(),
+            ..Default::default()
+        };
+        assert!(!combo_snapshot_changed(&None, &None));
+        assert!(!combo_snapshot_changed(
+            &Some(combo.clone()),
+            &Some(combo.clone())
+        ));
+        assert!(combo_snapshot_changed(&None, &Some(combo.clone())));
+        assert!(combo_snapshot_changed(&Some(combo.clone()), &None));
+        let edited = ManagedCombo {
+            enabled: !combo.enabled,
+            ..combo
+        };
+        assert!(combo_snapshot_changed(
+            &Some(ManagedCombo {
+                name: "free-x".into(),
+                ..Default::default()
+            }),
+            &Some(edited)
+        ));
     }
 
     #[test]

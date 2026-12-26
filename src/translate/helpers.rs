@@ -538,97 +538,115 @@ mod tests {
 /// undeclared names; singleton `anyOf`/`oneOf` are unwrapped and opaque objects
 /// are explicitly open.
 pub fn coerce_tool_schema(schema: &Value) -> Value {
-    let mut result = match schema {
-        Value::Array(entries) => {
-            return Value::Array(entries.iter().map(coerce_tool_schema).collect());
-        }
-        Value::Object(object) => object.clone(),
-        _ => return schema.clone(),
-    };
+    let mut result = schema.clone();
+    coerce_tool_schema_in_place(&mut result);
+    result
+}
 
-    for field in [
-        "properties",
-        "patternProperties",
-        "definitions",
-        "$defs",
-        "dependentSchemas",
-    ] {
-        if let Some(map) = result.get_mut(field).and_then(Value::as_object_mut) {
-            for value in map.values_mut() {
-                *value = coerce_tool_schema(value);
-            }
+fn coerce_tool_schema_in_place(schema: &mut Value) {
+    if let Value::Array(entries) = schema {
+        for entry in entries {
+            coerce_tool_schema_in_place(entry);
         }
+        return;
     }
-    for field in [
-        "items",
-        "contains",
-        "additionalProperties",
-        "unevaluatedProperties",
-        "propertyNames",
-        "not",
-        "if",
-        "then",
-        "else",
-        "additionalItems",
-        "contentSchema",
-        "unevaluatedItems",
-    ] {
-        if let Some(value) = result.get_mut(field) {
-            *value = coerce_tool_schema(value);
-        }
-    }
-    for field in ["prefixItems", "anyOf", "oneOf", "allOf"] {
-        if let Some(values) = result.get_mut(field).and_then(Value::as_array_mut) {
-            for value in values.iter_mut() {
-                *value = coerce_tool_schema(value);
-            }
-        }
-    }
+    let replacement = 'coerce: {
+        let Some(result) = schema.as_object_mut() else {
+            return;
+        };
 
-    let property_names = result
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|properties| {
-            properties
-                .keys()
-                .cloned()
-                .collect::<std::collections::HashSet<_>>()
-        });
-    if let Some(property_names) = property_names {
-        if let Some(required) = result.get_mut("required").and_then(Value::as_array_mut) {
-            required.retain(|name| {
-                name.as_str()
-                    .is_some_and(|name| property_names.contains(name))
-            });
-        }
-    }
-
-    if result.len() == 1 {
-        for keyword in ["anyOf", "oneOf"] {
-            if let Some(branches) = result.get(keyword).and_then(Value::as_array) {
-                if branches.len() == 1 {
-                    return branches[0].clone();
+        for field in [
+            "properties",
+            "patternProperties",
+            "definitions",
+            "$defs",
+            "dependentSchemas",
+        ] {
+            if let Some(map) = result.get_mut(field).and_then(Value::as_object_mut) {
+                for value in map.values_mut() {
+                    coerce_tool_schema_in_place(value);
                 }
             }
         }
-    }
-
-    let is_object_schema = result.get("type").and_then(Value::as_str) == Some("object")
-        || result.get("properties").is_some_and(Value::is_object);
-    if is_object_schema && !result.contains_key("additionalProperties") {
-        if !result.contains_key("properties") {
-            result.insert("properties".into(), json!({}));
+        for field in [
+            "items",
+            "contains",
+            "additionalProperties",
+            "unevaluatedProperties",
+            "propertyNames",
+            "not",
+            "if",
+            "then",
+            "else",
+            "additionalItems",
+            "contentSchema",
+            "unevaluatedItems",
+        ] {
+            if let Some(value) = result.get_mut(field) {
+                coerce_tool_schema_in_place(value);
+            }
         }
-        if result
-            .get("properties")
-            .and_then(Value::as_object)
-            .is_some_and(|p| p.is_empty())
-        {
-            result.insert("additionalProperties".into(), Value::Bool(true));
+        for field in ["prefixItems", "anyOf", "oneOf", "allOf"] {
+            if let Some(values) = result.get_mut(field).and_then(Value::as_array_mut) {
+                for value in values.iter_mut() {
+                    coerce_tool_schema_in_place(value);
+                }
+            }
         }
-    }
 
-    Value::Object(result)
+        let property_names =
+            result
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|properties| {
+                    properties
+                        .keys()
+                        .cloned()
+                        .collect::<std::collections::HashSet<_>>()
+                });
+        if let Some(property_names) = property_names {
+            if let Some(required) = result.get_mut("required").and_then(Value::as_array_mut) {
+                required.retain(|name| {
+                    name.as_str()
+                        .is_some_and(|name| property_names.contains(name))
+                });
+            }
+        }
+
+        if result.len() == 1 {
+            for keyword in ["anyOf", "oneOf"] {
+                let singleton = result
+                    .get(keyword)
+                    .and_then(Value::as_array)
+                    .is_some_and(|branches| branches.len() == 1);
+                if singleton {
+                    if let Some(Value::Array(mut branches)) = result.remove(keyword) {
+                        break 'coerce branches.pop();
+                    }
+                }
+            }
+        }
+
+        let is_object_schema = result.get("type").and_then(Value::as_str) == Some("object")
+            || result.get("properties").is_some_and(Value::is_object);
+        if is_object_schema && !result.contains_key("additionalProperties") {
+            if !result.contains_key("properties") {
+                result.insert("properties".into(), json!({}));
+            }
+            if result
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.is_empty())
+            {
+                result.insert("additionalProperties".into(), Value::Bool(true));
+            }
+        }
+
+        None
+    };
+    if let Some(replacement) = replacement {
+        *schema = replacement;
+    }
 }
 
 #[cfg(test)]
@@ -672,6 +690,49 @@ mod schema_coercion_tests {
                 expected: json!({"type":"object","properties":{"x":{"type":"string"}},"additionalProperties":false,"required":["x"]}),
             },
         ]
+    }
+
+    #[test]
+    fn coercion_recurses_in_place_semantics_at_depth() {
+        // Nested required-filtering, singleton unwrap, and opaque-object
+        // opening all apply at depth; non-schema payloads (`default`) are
+        // not walked and pass through untouched.
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "outer": {
+                    "type": "object",
+                    "properties": {
+                        "inner": {"anyOf": [{"type": "object"}]},
+                        "kept": {"type": "string", "default": {"anyOf": [{"type": "object"}]}}
+                    },
+                    "required": ["inner", "missing"]
+                },
+                "list": {"type": "array", "items": {"oneOf": [{"type": "integer"}]}}
+            },
+            "required": ["outer", "list", "gone"]
+        });
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "outer": {
+                    "type": "object",
+                    "properties": {
+                        "inner": {"type": "object", "properties": {}, "additionalProperties": true},
+                        "kept": {"type": "string", "default": {"anyOf": [{"type": "object"}]}}
+                    },
+                    "required": ["inner"]
+                },
+                "list": {"type": "array", "items": {"type": "integer"}}
+            },
+            "required": ["outer", "list"]
+        });
+        assert_eq!(coerce_tool_schema(&input), expected);
+        // Top-level arrays coerce element-wise.
+        assert_eq!(
+            coerce_tool_schema(&json!([{"anyOf": [{"type": "string"}]}, {"type": "object"}])),
+            json!([{"type": "string"}, {"type": "object", "properties": {}, "additionalProperties": true}])
+        );
     }
 
     #[test]

@@ -1208,4 +1208,27 @@ mod guard_response_tests {
         assert_eq!(resp.status(), 400);
         assert_security_headers(&resp);
     }
+
+    #[tokio::test]
+    async fn api_key_create_secret_response_is_no_store() {
+        // Create returns the full secret like reveal/rotate, but as a
+        // POST it is outside the guard's credentialed-GET no-store.
+        let (_dir, app, token) = app();
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/api-keys")
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("omniroute_session={token}"))
+                    .body(axum::body::Body::from(r#"{"name":"sibling"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_security_headers(&resp);
+    }
 }

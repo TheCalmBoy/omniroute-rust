@@ -104,6 +104,7 @@ const windowDisplay = (w) => {
     tph: 'tok/hour', rpd: 'req/day', tpd: 'tok/day', rpw: 'req/week',
     tpw: 'tok/week', rp_month: 'req/month', tp_month: 'tok/month',
     rps: 'req/sec', tps: 'tok/sec' }[name] || w.kind || name || 'window';
+  const resets = w.resetsAtMs ?? w.resetAtMs;
   // G4-01: learned interval is provider-model pooled (intervalScope),
   // not this account's ceiling — never render it as the account's own.
   const pooled = w.learned === true && w.intervalScope === 'provider-model';
@@ -114,24 +115,24 @@ const windowDisplay = (w) => {
   if (pct == null && !floorOnly && remaining != null && limit) {
     pct = Math.min(100, Math.max(0, remaining / limit * 100));
   }
-  if (pct != null) return { kind: kindLabel, left: pct, resets: w.resetsAtMs,
+  if (pct != null) return { kind: kindLabel, left: pct, resets,
     rank: 0, text: null,
     note: remaining != null && limit != null
       ? fmtN(remaining) + ' / ' + fmtN(limit) + (w.unit ? ' ' + w.unit : '') + ' left'
       : null };
-  if (limit != null) return { kind: kindLabel, left: null, resets: w.resetsAtMs,
+  if (limit != null) return { kind: kindLabel, left: null, resets,
     rank: 1, text: (used != null ? fmtN(used) + ' / ' : '') + fmtN(limit),
     note: 'ceiling reported · remaining not reported' };
-  if (floorOnly) return { kind: kindLabel, left: null, resets: w.resetsAtMs,
+  if (floorOnly) return { kind: kindLabel, left: null, resets,
     rank: 2, text: '≥' + fmtN(floor),
     note: 'learned floor · no ceiling known' };
   if (pooled && used != null) return { kind: kindLabel, left: null,
     resets: w.resetsAtMs, rank: 1, text: fmtN(used),
     note: 'used · own ceiling unknown (provider ceiling is shared)' };
   if (remaining != null) return { kind: kindLabel, left: null,
-    resets: w.resetsAtMs, rank: 1, text: fmtN(remaining),
+    resets, rank: 1, text: fmtN(remaining),
     note: (w.unit ? w.unit + ' ' : '') + 'left · no total reported' };
-  return { kind: kindLabel, left: null, resets: w.resetsAtMs, rank: 3,
+  return { kind: kindLabel, left: null, resets, rank: 3,
     text: null, note: 'unknown' };
 };
 /* Lead with the binding window: lowest reported percent, then a
@@ -356,6 +357,12 @@ function Overview() {
   const healthFromList = !statRows.length && listRows.length > 0;
   const inFlight = healthRows.reduce((s, r) =>
     s + numOr(r.in_flight ?? r.inFlight ?? r.concurrent, 0), 0);
+  /* A failed load with no earlier data is unknown, never empty/zero:
+     stale data from an earlier successful load still renders. */
+  const unknownSource = (r) => r.failed && !r.data;
+  const providerUnknown = !healthRows.length &&
+    (unknownSource(providerStats) || unknownSource(providers));
+  const inFlightUnknown = providerUnknown;
 
   // Per-credential quota windows (never fetched before this slice).
   const accountRows = arr(accountQuotas.data?.groups).flatMap((g) =>
@@ -380,7 +387,15 @@ function Overview() {
       manual: a.balance == null && a.manualBalance != null,
       fetchedAtMs: numOr(a.fetchedAtMs),
     })));
+  // A window whose reset instant already passed is history, not a
+  // current reading: its percent must not drive the lowest-remaining
+  // badge/attention line. No reset reported = unknown expiry, stays
+  // eligible — expiry is never invented.
+  const windowCurrent = (w) => { const raw = w && (w.resetsAtMs ?? w.resetAtMs);
+    const reset = typeof raw === 'boolean' ? null : numOr(raw);
+    return !(reset != null && reset > 0 && reset <= Date.now()); };
   const lowestRemaining = accountRows.flatMap((a) => a.windows)
+    .filter(windowCurrent)
     .map((w) => windowDisplay(w).left).filter((v) => v != null)
     .sort((a, b) => a - b)[0] ?? null;
 
@@ -396,18 +411,11 @@ function Overview() {
 
   const free = opencodeFree.data || null;
   const freeCreds = arr(free?.budget?.credentials);
-  const freeRemaining = freeCreds.reduce((s, c) =>
-    s + Math.max(0, numOr(c.effectiveLimit ?? c.limit, 0) - numOr(c.used, 0)), 0);
   const freeExhausted = freeCreds.filter((c) => c.exhausted).length;
-  const laneFree = lanes.data?.opencodeFreeLane || null;
-  const rosterDenied = free ? arr(free.roster).filter((r) => !r.allowed).length
-    : arr(laneFree?.denied).length;
-  const rosterVerified = free ? arr(free.roster).filter((r) => r.allowed).length
-    : arr(laneFree?.verified).length;
-  const egressExits = arr(free?.egress?.exits);
 
   const dedup = cacheHealth.data?.dedup || null;
-  const savingsUnknown = !dedup && !!history.error && !history.data;
+  const historyUnknown = !!history.error && !history.data;
+  const savingsUnknown = !dedup && historyUnknown;
   const quotaSummary = quotas.data?.summary || quotas.data?.totals || null;
   const degradedCombos = arr(comboHealth.data?.combos).filter((c) => {
     if (c.healthy === false) return true;
@@ -677,7 +685,7 @@ function Overview() {
             <${Kpi} icon="timer" label="Latency p50"
               value=${msLabel(p50)}
               sub=${p95 != null
-                ? `p95 ${msLabel(p95)} · ${fmtExact(inFlight)} in flight`
+                ? `p95 ${msLabel(p95)} · ${inFlightUnknown ? 'in flight unknown' : fmtExact(inFlight) + ' in flight'}`
                 : 'no requests yet'} />`}
       </div>
 
@@ -744,7 +752,7 @@ function Overview() {
               ? html`<div class="ui-quota-grid">
                   ${accountRows.slice()
                     .sort((a, b) => {
-                      const rank = (x) => Math.min(...x.windows.map((w) => {
+                      const rank = (x) => Math.min(...x.windows.filter(windowCurrent).map((w) => {
                         const d = windowDisplay(w);
                         return d.rank * 1000 + (d.left ?? 500);
                       }), 9999);
@@ -757,13 +765,13 @@ function Overview() {
                       badge=${a.source && a.source !== 'upstream'
                         ? html`<${Badge} tone=${a.source === 'error' ? 'err' : 'warn'}>${{ learned: 'learned ceiling', observed: 'observed floor', unknown: 'no reading', error: 'read failed' }[a.source] || a.source}</${Badge}>` : null}
                       error=${a.error}
-                      windows=${a.windows} />`)}
+                      windows=${a.windows.filter(windowCurrent)} />`)}
                   ${subWindows.length ? html`
                     <${QuotaTile} title="OpenCode · subscription"
                       meta=${sub?.fetchedAtMs || sub?.fetched_at_ms
                         ? 'read ' + agoLabel(sub.fetchedAtMs ?? sub.fetched_at_ms) : null}
                       badge=${gatedMs > 0 ? html`<${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}
-                      windows=${subWindows.map((w) => ({ kind: w.kind,
+                      windows=${subWindows.filter((w) => !(w.resets > 0 && w.resets <= Date.now())).map((w) => ({ kind: w.kind,
                         remainingPercent: w.used == null ? null : 100 - w.used,
                         resetsAtMs: w.resets }))} />` : null}
                 </div>
@@ -820,19 +828,19 @@ function Overview() {
                   : dedup ? 'all retained history'
                   : `of last ${fmtExact(entries.length)} sampled requests`} />
               <${Kpi} icon="cached" label="Cache read"
-                value=${savingsUnknown ? '—' : fmtCompact(sampleCacheRead)}
-                title=${savingsUnknown ? null : fmtExact(sampleCacheRead)}
-                sub=${savingsUnknown ? 'unknown — history failed to load'
+                value=${historyUnknown ? '—' : fmtCompact(sampleCacheRead)}
+                title=${historyUnknown ? null : fmtExact(sampleCacheRead)}
+                sub=${historyUnknown ? 'unknown — history failed to load'
                   : `last ${fmtExact(entries.length)} sampled requests`} />
               <${Kpi} icon="local_fire_department" label="Burn"
-                value=${savingsUnknown ? '—' : fmtCompact(Math.round(live15.tok)) + '/min'}
-                title=${savingsUnknown ? null : fmtExact(Math.round(live15.tok)) + ' tokens/min'}
-                sub=${savingsUnknown ? 'unknown — history failed to load'
+                value=${historyUnknown ? '—' : fmtCompact(Math.round(live15.tok)) + '/min'}
+                title=${historyUnknown ? null : fmtExact(Math.round(live15.tok)) + ' tokens/min'}
+                sub=${historyUnknown ? 'unknown — history failed to load'
                   : live15.floor ? 'last 15 min · sample-capped floor' : 'last 15 min'} />
               <${Kpi} icon="trending_up" label="Projected next 24h"
-                value=${savingsUnknown ? '—' : fmtCompact(live15.tok * 1440)}
-                title=${savingsUnknown ? null : fmtExact(Math.round(live15.tok * 1440))}
-                sub=${savingsUnknown ? 'unknown — history failed to load'
+                value=${historyUnknown ? '—' : fmtCompact(live15.tok * 1440)}
+                title=${historyUnknown ? null : fmtExact(Math.round(live15.tok * 1440))}
+                sub=${historyUnknown ? 'unknown — history failed to load'
                   : 'estimate if the last 15 min continued'} />
             </div>
             ${dedup?.savedRatioPct != null
@@ -899,7 +907,7 @@ function Overview() {
       <${Card} title="Provider health · last 7 days" flush
         chip=${(providerStats.loading || providers.loading) && !healthRows.length
           ? html`<${Badge}>checking</${Badge}>`
-          : providerStats.error && providers.error && !healthRows.length
+          : providerUnknown
             ? html`<${Badge} tone="warn">unknown</${Badge}>`
             : noOwnProvider && builtInRows.length
               ? html`<${Badge} tone="warn">built-in free lane only · no provider of your own</${Badge}>`
@@ -934,10 +942,10 @@ function Overview() {
               rows=${visibleProviders}
               rowKey=${(r) => r.provider || r.id || r.name}
               empty=${html`<${Empty} icon="dns"
-                text=${providerStats.error && providers.error
+                text=${providerUnknown
                   ? 'Provider health unavailable — provider data failed to load.'
                   : 'No providers configured yet.'}
-                action=${providerStats.error && providers.error ? null
+                action=${providerUnknown ? null
                   : html`<${Button} variant="primary" icon="add"
                       onClick=${go('/dashboard/providers')}>Add a provider</${Button}>`} />`}
               render=${(r, c) => {

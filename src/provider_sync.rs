@@ -91,25 +91,23 @@ async fn sync_one(
     conn: crate::server::providers_admin::ProviderConnection,
     admin_triggered: bool,
 ) -> Result<usize, String> {
-    // Execution-time re-gate: an admin-triggered immediate sync is
-    // queued fire-and-forget, so designation/internal retarget can
-    // land between the spawn decision and this dial. Re-read the
-    // current row and dial that, never the stale clone, and refuse
-    // a now-protected row for an admin trigger. The background
-    // cadence (admin_triggered=false) is system work, ungated.
-    let conn = if admin_triggered {
-        let Some(fresh) = state.provider_connections.get(&conn.id) else {
-            return Ok(0);
-        };
-        if fresh.free_lane_account
-            || crate::server::admin::connection_dial_is_internal(state, &fresh)
-        {
-            return Ok(0);
-        }
-        fresh
-    } else {
-        conn
+    // Execution-time re-gate: an immediate sync is queued
+    // fire-and-forget and the cadence works from a round snapshot,
+    // so designation/internal retarget (or an allowInternal
+    // opt-out) can land between the spawn/snapshot decision and
+    // this dial. Re-read the current row and dial that, never the
+    // stale clone; a deleted row is not dialled. Admin triggers
+    // additionally refuse a now-protected row; the literal-internal
+    // opt-in gate below binds every trigger.
+    let Some(conn) = state.provider_connections.get(&conn.id) else {
+        return Ok(0);
     };
+    if admin_triggered
+        && (conn.free_lane_account
+            || crate::server::admin::connection_dial_is_internal(state, &conn))
+    {
+        return Ok(0);
+    }
     if !conn.enabled {
         return Err("connection disabled".to_string());
     }
@@ -132,6 +130,15 @@ async fn sync_one(
     .is_some()
     {
         return Ok(state.models_for_provider(&conn.provider).len());
+    }
+    // Literal-internal opt-in gate for every trigger, background
+    // cadence included: spawn_connection_sync refuses the immediate
+    // sync, but the periodic round reaches sync_one directly, so
+    // this is the choke point that stops a stored/imported internal
+    // base without allowInternal being dialled on a timer. Judged
+    // on the fresh row re-read above.
+    if let Err(e) = crate::server::admin::literal_internal_base_dial_gate(state, &conn) {
+        return Err(e.message);
     }
     let (key, base) = connection_probe_creds(state, &conn);
     let Some(base) = base else {
@@ -168,6 +175,9 @@ async fn sync_one(
     {
         return Ok(models.len());
     }
+    if crate::server::admin::literal_internal_base_dial_gate(state, &snapshot).is_err() {
+        return Ok(models.len());
+    }
     let mut updated_conn = snapshot.clone();
     updated_conn.synced_models = models.clone();
     updated_conn.model_metadata = metadata;
@@ -189,4 +199,44 @@ async fn sync_one(
 #[cfg(test)]
 pub async fn sync_all_once(state: &Arc<crate::state::AppState>) -> Result<usize, String> {
     sync_all(state).await
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_sync_refuses_literal_internal_base_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let conn = crate::server::providers_admin::ProviderConnection {
+            id: "c-local".into(),
+            provider: "openai".into(),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            allow_internal: Some(false),
+            enabled: true,
+            ..Default::default()
+        };
+        state.provider_connections.upsert(conn.clone()).unwrap();
+        // Cadence trigger (admin_triggered=false): refused before
+        // any dial, naming the opt-in.
+        let err = sync_one(&state, conn.clone(), false).await.unwrap_err();
+        assert!(err.contains("allowInternal"), "{err}");
+        // A stale opted-in clone does not carry the dial once the
+        // stored row drops the opt-in: the fresh row is judged.
+        let mut stale = conn.clone();
+        stale.allow_internal = Some(true);
+        let err = sync_one(&state, stale, false).await.unwrap_err();
+        assert!(err.contains("allowInternal"), "{err}");
+        // Opted in on the stored row: the gate passes and the dial
+        // is attempted (dead port, so an in-band network error that
+        // does not name the opt-in).
+        let mut opted_in = conn;
+        opted_in.allow_internal = Some(true);
+        state.provider_connections.upsert(opted_in.clone()).unwrap();
+        let err = sync_one(&state, opted_in, false).await.unwrap_err();
+        assert!(!err.contains("allowInternal"), "{err}");
+    }
 }

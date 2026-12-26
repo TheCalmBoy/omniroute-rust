@@ -567,7 +567,7 @@ impl SelectionStore {
         let path = data_dir.map(|dir| dir.join(FILE_NAME));
         let mut inner = Inner::default();
         if let Some(path) = &path {
-            if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(text) = crate::read_regular_file_to_string(path) {
                 match serde_json::from_str::<Persisted>(&text) {
                     Ok(persisted) => {
                         // The bound must hold for state read from

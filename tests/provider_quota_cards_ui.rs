@@ -207,7 +207,7 @@ fn key_info_quota_free_and_cap_show_once() {
         "a.limitRemaining",
         "row.isFreeTier = !!a.isFreeTier",
         "row.sharedBalance = a.balance",
-        "balanceCredSeen",
+        "balanceCredOwner",
         "rowCapCovers(r, cur)",
         "w.remaining != null && w.limit != null",
         "c.remOnlyCount",
@@ -218,6 +218,81 @@ fn key_info_quota_free_and_cap_show_once() {
         // includes a shared balance (balance-only = reporting).
         "|| r.balance != null || r.sharedBalance != null;",
         "if (acctHasRemaining(r)) counts.reporting++;",
+    ] {
+        assert!(QUOTA_JS.contains(needle), "quota.js missing {needle}");
+    }
+}
+
+const HOME_JS: &str = include_str!("../src/server/dashboard_assets/pages/home.js");
+
+#[test]
+fn disabled_or_keyless_rows_do_not_paint_or_sum_quota() {
+    // Disabled/keyless accounts cannot spend: their stale windows
+    // and balance must not paint health or inflate provider sums.
+    // A shared credential still sums once through an eligible
+    // sibling, balance ownership included.
+    for needle in [
+        "const rowEligible = (row) => !acctExcluded(row);",
+        "if (!rowEligible(row) || row.severity === 'disabled') {\n      row.worst = null;",
+        "if (!rowEligible(row)) continue;\n        for (const w of row.windows.filter(windowCurrent)) {",
+        "if (!rowEligible(r)) continue;\n      if (r.balance == null",
+        "const owner = rows.find(rowEligible) || rows[0];",
+        "prevOwner.sharedBalance = prevOwner.balance;",
+        "balanceCredOwner.set(a.credential, row);",
+        "g.rows.filter((r) => !r.synthetic && rowEligible(r))",
+        "const unknownBal = g.rows.filter((r) => rowEligible(r)",
+        // Exclusion reads both verdict spellings, disabled rows
+        // sort after healthy, and tier/manual-balance lines come
+        // from an eligible row only.
+        "['disabled', 'no-credential', 'not-connected'].includes(r.providerVerdict)",
+        "['disabled', 'no-credential', 'not-connected'].includes(r.verdict)",
+        "const SEV_ORDER = { critical: 0, warning: 1, unavailable: 2, unknown: 3, healthy: 4, disabled: 5 };",
+        "const tier = (g.rows.find((r) => rowEligible(r)",
+        "const manualRow = g.rows.find((r) => rowEligible(r)",
+    ] {
+        assert!(QUOTA_JS.contains(needle), "quota.js missing {needle}");
+    }
+}
+
+#[test]
+fn expired_windows_do_not_drive_current_quota() {
+    // A window whose reset instant already passed is history, not a
+    // current reading: it must not drive the provider tile's
+    // tightest quota, home's lowest-remaining badge, or the quota
+    // page's row health/sums. No reset reported = unknown expiry,
+    // stays eligible. Learned windows still never mint health.
+    for needle in [
+        "const rawReset = w && (w.resetsAtMs ?? w.resetAtMs);",
+        "reset > 0 && reset <= Date.now()) return;",
+    ] {
+        assert!(PROVIDERS_JS.contains(needle), "providers.js missing {needle}");
+    }
+    for needle in [
+        "const windowCurrent = (w) => { const raw = w && (w.resetsAtMs ?? w.resetAtMs);",
+        "return !(reset != null && reset > 0 && reset <= Date.now()); };",
+        ".filter(windowCurrent)\n    .map((w) => windowDisplay(w).left)",
+        "x.windows.filter(windowCurrent).map((w) => {",
+        "windows=${a.windows.filter(windowCurrent)}",
+        "subWindows.filter((w) => !(w.resets > 0 && w.resets <= Date.now()))",
+        // windowDisplay reads the same reset alias, so a
+        // resetAtMs-only window still shows its reset time.
+        "const resets = w.resetsAtMs ?? w.resetAtMs;",
+    ] {
+        assert!(HOME_JS.contains(needle), "home.js missing {needle}");
+    }
+    for needle in [
+        "const windowCurrent = (w) => !(w.resetsAtMs > 0 && w.resetsAtMs <= Date.now());",
+        "row.windows.filter((w) => !w.learned && windowCurrent(w))",
+        "if (sev === 'healthy' && !row.windows.some(windowCurrent)",
+        "for (const w of row.windows.filter(windowCurrent)) {",
+        "const lines = r.windows.filter(windowCurrent).map(acctLine);",
+        "r.windows.some((w) => windowCurrent(w) && isMoneyUnit(w.unit, w.name)",
+        // Reporting/learned-only buckets also ignore expired
+        // windows, and a money cap only covers the balance
+        // while its window is current.
+        "const acctHasRemaining = (r) => r.windows.some((w) => windowCurrent(w)",
+        "const acctLearnedOnly = (r) => !acctHasRemaining(r)\n    && r.windows.some(windowCurrent);",
+        "const capRem = r.windows.find((w) => windowCurrent(w) && isMoneyUnit(w.unit, w.name)",
     ] {
         assert!(QUOTA_JS.contains(needle), "quota.js missing {needle}");
     }

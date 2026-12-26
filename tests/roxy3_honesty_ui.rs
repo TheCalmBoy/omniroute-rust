@@ -22,6 +22,28 @@ fn home_loading_is_not_clear_and_unknown_quota_is_counted() {
 }
 
 #[test]
+fn home_failed_sources_are_unknown_not_zero_or_empty() {
+    // Either provider source failing with no rows is unknown for the
+    // chip, the empty state, and the in-flight count — never 0/none.
+    assert!(HOME_JS.contains(
+        "const providerUnknown = !healthRows.length &&\n    (unknownSource(providerStats) || unknownSource(providers));"
+    ));
+    assert!(HOME_JS.contains("const inFlightUnknown = providerUnknown;"));
+    assert!(HOME_JS.contains("inFlightUnknown ? 'in flight unknown'"));
+    assert!(!HOME_JS.contains("providerStats.error && providers.error"));
+    // Cache/burn/projected come from the history sample, so a failed
+    // history load gates them even when dedup data is present.
+    assert!(HOME_JS.contains("const historyUnknown = !!history.error && !history.data;"));
+    assert!(HOME_JS.contains("const savingsUnknown = !dedup && historyUnknown;"));
+    let cache = HOME_JS.split("label=\"Cache read\"").nth(1).unwrap();
+    let projected = cache.split("label=\"Projected next 24h\"").nth(1).unwrap();
+    assert!(cache.contains("historyUnknown ? '—'"));
+    assert!(projected.contains("historyUnknown ? '—'"));
+    assert!(!cache.split("label=\"Projected next 24h\"").next().unwrap()
+        .contains("savingsUnknown"));
+}
+
+#[test]
 fn home_errors_keep_the_server_reason() {
     // useHomeApi must not discard the body of a non-OK response.
     assert!(!HOME_JS.contains("throw new Error(`${r.status} ${r.statusText}`)"));

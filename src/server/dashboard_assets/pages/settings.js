@@ -277,7 +277,7 @@ main#page:has(#st-page) { overflow-x: visible; }
         ? `<datalist id="st-combo-ids">${state.comboIds.map((id) => `<option value="${esc(id)}"></option>`).join('')}</datalist>` : '');
     const inheritedNote = LIVE_GROUPS.some(([g]) => g === sec.path) && !isLive(sec.path)
       ? '<div class="st-ro-note">Inherited: gateway config wins for this section until you edit and save it — saving freezes the values shown here.</div>' : '';
-    return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
+    return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}">
       <div class="ui-card-head"><h2>${esc(sec.title)}</h2>${liveBadge(sec.path)}<span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span></div>
       ${inheritedNote}
       <div class="st-rows">${rows}</div>
@@ -301,7 +301,7 @@ main#page:has(#st-page) { overflow-x: visible; }
         ${liveBadge(group)}${btn}
       </div>`;
     }).join('');
-    return `<section class="ui-card st-sec" data-sec="sources">
+    return `<section class="ui-card st-sec">
       <div class="ui-card-head"><h2>Where these values come from</h2><span class="ui-spacer"></span>
       <span class="ui-chip st-state">${LIVE_GROUPS.filter(([g]) => isLive(g)).length} saved here · ${LIVE_GROUPS.filter(([g]) => !isLive(g)).length} inherited</span></div>
       <div class="st-rows">${rows}</div>
@@ -490,9 +490,14 @@ main#page:has(#st-page) { overflow-x: visible; }
     const cap = captureFocus(page_);
     // Inner body only: page.body() is host-wrapped with the tab bar, and
     // repainting with it nested a fresh tab row on every paint.
-    page_.outerHTML = (page.__hostInnerBody || page.body)();
-    const fresh = document.getElementById('st-page');
-    if (fresh) { bind(fresh); restoreFocus(fresh, cap); }
+    // Parse into a scratch node and swap roots: some engines have no
+    // outerHTML setter, and the body is a single #st-page root either way.
+    const tmp = document.createElement('div');
+    tmp.innerHTML = (page.__hostInnerBody || page.body)();
+    const fresh = tmp.firstElementChild;
+    if (!fresh) return;
+    page_.replaceWith(fresh);
+    bind(fresh); restoreFocus(fresh, cap);
   }
 
   async function unfreeze(group) {
@@ -740,7 +745,6 @@ main#page:has(#st-page) { overflow-x: visible; }
 .sys-form{display:grid;gap:var(--sp-3);max-width:460px}
 .sys-note{font-size:var(--fs-2);color:var(--color-text-muted)}
 .sys-note code{font-family:ui-monospace,monospace;color:var(--color-primary)}
-.sys-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
 .sys-search{flex:1 1 200px;max-width:340px;min-width:0}
 .sys-redact{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:var(--sp-4);margin-top:var(--sp-3)}
 .sys-redact-card{border:1px solid var(--color-border);border-radius:var(--r-2);background:var(--color-surface);padding:var(--sp-4);display:grid;gap:var(--sp-4);align-content:start}
@@ -1713,7 +1717,6 @@ main#page:has(#st-page) { overflow-x: visible; }
 .lb-page{display:grid;gap:var(--sp-4);padding:0 0 var(--sp-6)}
 .lb-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:var(--sp-3)}
 .lb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:var(--sp-3)}
-.lb-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
 .lb-search{flex:1 1 200px;max-width:340px;min-width:0}
 .lb-form{display:grid;gap:var(--sp-3)}
 .lb-note{font-size:var(--fs-2);color:var(--color-text-muted)}
@@ -2202,11 +2205,10 @@ main#page:has(#st-page) { overflow-x: visible; }
 .lb3-page{display:grid;gap:var(--sp-4);padding:0 0 var(--sp-6)}
 .lb3-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:var(--sp-3)}
 .lb3-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:var(--sp-3)}
-.lb3-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
 .lb3-search{flex:1 1 220px;max-width:380px;min-width:0}
 .lb3-form{display:grid;gap:var(--sp-3)}
 .lb3-note{font-size:var(--fs-2);color:var(--color-text-muted);overflow-wrap:anywhere}
-.lb3-note code,.lb3-mono{font-family:ui-monospace,monospace;color:var(--color-primary);overflow-wrap:anywhere}
+.lb3-note code{font-family:ui-monospace,monospace;color:var(--color-primary);overflow-wrap:anywhere}
 .lb3-detail{font-size:var(--fs-2);color:var(--color-text-muted);overflow-wrap:anywhere}
 .lb3-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .lb3-cardtitle{display:flex;gap:8px;align-items:center;min-width:0}
@@ -2532,13 +2534,9 @@ main#page:has(#st-page) { overflow-x: visible; }
           const sanityWarning = obj(obj(r.diff).sanity).warning;
           if (sanityWarning) {
             setWarnings((w) => [...w, String(sanityWarning)]);
-            setNotice('Checked — this update changes most of the catalog at once, so it was NOT applied automatically. Review the changes below, then Apply update if they look right.');
+            setNotice('Checked — this update changes most of the catalog at once. Review the changes below, then Apply update if they look right.');
           } else if (n && r.previewId) {
-            const a = obj(await ftCall('/v1/free-catalog/sync/apply', { previewId: r.previewId }));
-            if (a.sync) setSync(a.sync);
-            setApplied(true);
-            setNotice(`Catalog updated — ${fmtExact(n)} change${n === 1 ? '' : 's'} applied. New providers are listed below; local overrides still win.`);
-            load.reload();
+            setNotice(`Checked — ${fmtExact(n)} change${n === 1 ? '' : 's'} waiting. Review the changes below, then Apply update if they look right. Nothing applies without your review.`);
           } else setNotice('Checked — the source matches your catalog. Nothing to apply.');
         } catch (e) {
           setActionError(/409/.test((e && e.message) || '')
@@ -2640,7 +2638,7 @@ main#page:has(#st-page) { overflow-x: visible; }
         </div>
         ${arr(meta.warnings).map((w, i) => html`<div class="ui-error ft-warn" role="alert" key=${i}>${String(w)}</div>`)}` : null}
         <${Card} title="Catalog updates" labelledBy="ft-sync-h"
-          sub="Sync pulls new free providers into this catalog automatically"
+          sub="Sync checks for new free providers; nothing applies without your review"
           chip=${html`<span class="lb3-chips">
             <${Badge} tone=${enabled ? 'ok' : ''}>${enabled ? 'sync on' : 'sync off'}<//>
             ${pending ? html`<${Badge} tone="warn">update waiting for review<//>` : null}

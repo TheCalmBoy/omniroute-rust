@@ -287,6 +287,7 @@ fn usage_rows(
     tracker: &QuotaTracker,
     ratelimit: &crate::router::ratelimit::SmartRateLimiter,
     index: &BTreeMap<String, (String, String)>,
+    known_models: &BTreeMap<String, Vec<String>>,
     now: u64,
 ) -> Vec<Value> {
     let mut rows = Vec::with_capacity(index.len());
@@ -316,13 +317,25 @@ fn usage_rows(
             }
         };
         let learned_gate_rows = ratelimit.gate_rows_for_account(provider, connection_id, now);
-        let learned_cooling_ms = learned_gate_rows
-            .first()
-            .map(|row| row.wait_ms)
-            .unwrap_or(0);
+        // A learned gate cools one model on this account; the account
+        // verdict is learned-cooling only when every known model is
+        // gated (set inclusion — a stale/unknown-model gate neither
+        // counts nor names the summary wait/model). Borrow the
+        // provider's roster slice; no per-row clone.
+        let known: &[String] = known_models
+            .get(provider)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (all_models_gated, summary_gate) =
+            crate::router::ratelimit::gate_summary(known, &learned_gate_rows);
+        let learned_cooling_ms = if all_models_gated {
+            summary_gate.map(|row| row.wait_ms).unwrap_or(0)
+        } else {
+            0
+        };
         let (verdict, retry_after_ms) = match tracker.check(provider, connection_id, now) {
-            // Local budget allows but a learned/header cooldown is
-            // live: say so instead of `allowed`.
+            // Local budget allows but every known model is under a
+            // learned/header cooldown: say so instead of `allowed`.
             Verdict::Allowed if learned_cooling_ms > 0 => {
                 ("learned-cooling".to_string(), learned_cooling_ms)
             }
@@ -460,9 +473,9 @@ fn usage_rows(
             "countsScope": "account",
             "verdict": verdict,
             "retry_after_ms": retry_after_ms,
-            "cooldownScope": learned_gate_rows.first().map(|row| row.scope),
-            "cooldownReason": learned_gate_rows.first().map(|row| row.reason),
-            "cooldownModel": learned_gate_rows.first().map(|row| row.model.clone()),
+            "cooldownScope": summary_gate.map(|row| row.scope),
+            "cooldownReason": summary_gate.map(|row| row.reason),
+            "cooldownModel": summary_gate.map(|row| row.model.clone()),
             "anchorTimezone": "UTC",
         }));
     }
@@ -991,7 +1004,17 @@ pub async fn usage_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     }
     let now = crate::router::quota::now_ms();
     let index = account_index(&state);
-    let rows = usage_rows(&state.quota, &state.ratelimit, &index, now);
+    let known_models: BTreeMap<String, Vec<String>> = index
+        .values()
+        .map(|(provider, _)| provider.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|provider| {
+            let models = state.models_for_provider(&provider);
+            (provider, models)
+        })
+        .collect();
+    let rows = usage_rows(&state.quota, &state.ratelimit, &index, &known_models, now);
     let pools: Vec<Value> = state
         .quota
         .limits()
@@ -1725,6 +1748,38 @@ fn learned_reading(provider: &str, windows: Vec<Value>) -> Option<Value> {
     Some(json!({"provider": provider, "source": source, "windows": windows}))
 }
 
+/// Credential fingerprints of enabled connections carrying a usable key.
+///
+/// The reading cache is keyed by credential and outlives a disable,
+/// delete, or key rotation until the next refresh prunes nothing — so
+/// reads filter through this set, or a disabled key's allocation keeps
+/// counting in the quota sums. A credential shared with an enabled
+/// sibling stays: the budget belongs to the key, not the connection
+/// that happened to fetch it.
+fn enabled_reading_credentials(state: &AppState) -> std::collections::HashSet<String> {
+    state
+        .provider_connections
+        .all_unmasked()
+        .into_iter()
+        .filter(|conn| conn.enabled)
+        .filter_map(|conn| {
+            conn.api_key
+                .filter(|key| crate::config::is_usable_api_key(key))
+        })
+        .map(|key| crate::usage_probe::credential_id(&key))
+        .collect()
+}
+
+fn retain_enabled_readings(
+    readings: Vec<std::sync::Arc<crate::upstream_quota::QuotaReading>>,
+    enabled_credentials: &std::collections::HashSet<String>,
+) -> Vec<std::sync::Arc<crate::upstream_quota::QuotaReading>> {
+    readings
+        .into_iter()
+        .filter(|reading| enabled_credentials.contains(&reading.credential))
+        .collect()
+}
+
 /// `GET /v1/quota/upstream` — provider-reported quota (Cloudflare
 /// neurons today) per covered connection, from cache. `?refresh=1`
 /// fetches first. Management-gated; no secrets in the payload.
@@ -1744,10 +1799,13 @@ pub async fn upstream_get(
         .await;
     }
     let now = crate::usage_probe::now_ms();
-    let readings: Vec<Value> = crate::upstream_quota::snapshot_all()
-        .iter()
-        .map(|r| upstream_view(r, now))
-        .collect();
+    let readings: Vec<Value> = retain_enabled_readings(
+        crate::upstream_quota::snapshot_all(),
+        &enabled_reading_credentials(&state),
+    )
+    .iter()
+    .map(|r| upstream_view(r, now))
+    .collect();
     let fetchers: Vec<Value> = crate::upstream_quota::fetchers()
         .iter()
         .map(|f| json!({"id": f.id, "unit": f.unit, "requiredPermissions": f.required_permissions}))
@@ -1806,9 +1864,12 @@ pub async fn upstream_connection_get(
         return response;
     }
     let now = crate::usage_probe::now_ms();
-    match crate::upstream_quota::snapshot_all()
-        .into_iter()
-        .find(|r| r.connection_id == connection_id)
+    match retain_enabled_readings(
+        crate::upstream_quota::snapshot_all(),
+        &enabled_reading_credentials(&state),
+    )
+    .into_iter()
+    .find(|r| r.connection_id == connection_id)
     {
         Some(reading) => (StatusCode::OK, Json(upstream_view(&reading, now))).into_response(),
         None => crate::errors::ApiError::new(
@@ -1844,7 +1905,7 @@ mod tests {
             .iter()
             .map(|id| (id.to_string(), ("pm".to_string(), id.to_string())))
             .collect();
-        let rows = usage_rows(&tracker, &ratelimit, &index, now + 100);
+        let rows = usage_rows(&tracker, &ratelimit, &index, &BTreeMap::new(), now + 100);
         let m1 = rows.iter().find(|r| r["connection_id"] == "m1").unwrap();
         assert_eq!(m1["countsScope"], "account");
         assert_eq!(
@@ -1927,6 +1988,30 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_pool_members_known(&[mismatch], &index, &providers).is_err());
+    }
+
+    #[test]
+    fn upstream_readings_drop_disabled_credentials() {
+        let reading = |credential: &str, connection_id: &str| {
+            std::sync::Arc::new(crate::upstream_quota::QuotaReading {
+                credential: credential.to_string(),
+                connection_id: connection_id.to_string(),
+                allocation_per_day: 10_000.0,
+                ..Default::default()
+            })
+        };
+        let enabled: std::collections::HashSet<String> =
+            ["cred-live".to_string()].into_iter().collect();
+        let kept = retain_enabled_readings(
+            vec![
+                reading("cred-live", "conn-live"),
+                reading("cred-disabled", "conn-disabled"),
+                reading("cred-rotated-away", "conn-live"),
+            ],
+            &enabled,
+        );
+        assert_eq!(kept.len(), 1, "only the enabled credential's reading counts");
+        assert_eq!(kept[0].connection_id, "conn-live");
     }
 
     #[test]
@@ -2193,6 +2278,7 @@ mod tests {
             &tracker,
             &crate::router::ratelimit::SmartRateLimiter::new(None),
             &index,
+            &BTreeMap::new(),
             now,
         );
         assert_eq!(rows.len(), 1);
@@ -2222,7 +2308,7 @@ mod tests {
             "conn-1".to_string(),
             ("openai".to_string(), "one".to_string()),
         );
-        let rows = usage_rows(&tracker, &limiter, &index, now + 10);
+        let rows = usage_rows(&tracker, &limiter, &index, &BTreeMap::new(), now + 10);
         let windows = rows[0]["windows"].as_array().unwrap();
         let rpm = windows
             .iter()
@@ -2395,11 +2481,7 @@ mod tests {
         // wait refuses and writes nothing; a still-current
         // session merges onto the restored document instead of
         // overwriting it with a stale read-modify-write.
-        fn queued_put(
-            state: &Arc<AppState>,
-            token: &str,
-            inside: impl FnOnce(),
-        ) -> u16 {
+        fn queued_put(state: &Arc<AppState>, token: &str, inside: impl FnOnce()) -> u16 {
             let gate = crate::server::backup::restore_writer_gate();
             let (tx, rx) = std::sync::mpsc::channel();
             let queued_state = state.clone();
@@ -2428,7 +2510,8 @@ mod tests {
                 let _ = tx.send(status);
             });
             assert!(
-                rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+                rx.recv_timeout(std::time::Duration::from_millis(500))
+                    .is_err(),
                 "provider selection writer must wait out the gated section"
             );
             inside();

@@ -782,7 +782,7 @@ pub fn reload(data_dir: &std::path::Path) {
 /// old behaviour ignored the corrupt file in place, so the next save
 /// silently overwrote the only evidence of what was lost.
 fn load_anchor_file(path: &std::path::Path) -> Option<BTreeMap<String, Anchor>> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::read_regular_file_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
@@ -1963,7 +1963,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the anchor state is process-wide; hold it for the whole test
     async fn admin_refresh_designated_only_dials_nothing() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         use crate::server::providers_admin::ProviderConnection;
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
@@ -2168,6 +2170,7 @@ mod tests {
 
     #[test]
     fn anchor_persists_and_reloads_same_day() {
+        let _serial = crate::server::backup::restore_gate_test_serial();
         let now = crate::usage_probe::now_ms();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();

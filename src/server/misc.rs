@@ -83,6 +83,46 @@ fn probe_gate_detail(gate: &ProbeGate) -> String {
     }
 }
 
+/// Display chain for one combo preview: every candidate judged
+/// against the caller's one roster snapshot, so candidates sharing
+/// a provider share the pool clone instead of re-cloning it (and
+/// re-walking the registry for the config credential) per
+/// candidate. Live gates still judge fresh per candidate. The
+/// probe loop deliberately does not use this: probes spend real
+/// quota over time, so each probed candidate re-judges fresh.
+fn preview_chain(
+    state: &AppState,
+    candidates: &[combo::Candidate],
+    snapshot: &combo::CandidateTruthSnapshot,
+) -> Vec<Value> {
+    candidates
+        .iter()
+        .map(|c| {
+            let truth = combo::candidate_truth_in(state, c, snapshot);
+            let skip_reason = truth.skip_reason();
+            json!({
+                "provider": c.provider,
+                "model": c.model,
+                "combo": c.combo,
+                "position": c.position,
+                // Positional step metadata: duplicate targets differ only
+                // here, so the chain must carry it to stay readable.
+                "label": c.label,
+                "weight": c.weight,
+                "hidden": c.hidden,
+                "quotaOnly": c.quota_only,
+                "pinnedConnectionId": c.pinned_connection_id,
+                "allowedConnectionIds": c.allowed_connection_ids,
+                "available": skip_reason.is_none(),
+                "modelBanned": truth.lanes.iter().any(|lane| {
+                    lane.components.iter().any(|comp| comp.reason == "model-banned")
+                }),
+                "skipReason": skip_reason,
+            })
+        })
+        .collect()
+}
+
 /// `POST /v1/combos/test` — resolve a combo candidate chain. With
 /// `{"execute":true}` it also sends a one-token probe to every model in the
 /// resolved combo (the dashboard's Test button); without it this remains a
@@ -206,32 +246,13 @@ pub async fn combos_test(
                 .collect()
         })
         .unwrap_or_default();
-    let mut chain: Vec<Value> = candidates
-        .iter()
-        .map(|c| {
-            let truth = combo::candidate_truth(&state, c);
-            let skip_reason = truth.skip_reason();
-            json!({
-                "provider": c.provider,
-                "model": c.model,
-                "combo": c.combo,
-                "position": c.position,
-                // Positional step metadata: duplicate targets differ only
-                // here, so the chain must carry it to stay readable.
-                "label": c.label,
-                "weight": c.weight,
-                "hidden": c.hidden,
-                "quotaOnly": c.quota_only,
-                "pinnedConnectionId": c.pinned_connection_id,
-                "allowedConnectionIds": c.allowed_connection_ids,
-                "available": skip_reason.is_none(),
-                "modelBanned": truth.lanes.iter().any(|lane| {
-                    lane.components.iter().any(|comp| comp.reason == "model-banned")
-                }),
-                "skipReason": skip_reason,
-            })
-        })
-        .collect();
+    // One roster snapshot for the display chain only, scoped so it
+    // drops before any probe is awaited; the probe loop below
+    // re-judges each candidate fresh.
+    let mut chain: Vec<Value> = {
+        let truth_snapshot = combo::CandidateTruthSnapshot::new();
+        preview_chain(&state, &candidates, &truth_snapshot)
+    };
     let mut probes_used = 0usize;
     if execute {
         let probe_started = std::time::Instant::now();
@@ -359,20 +380,38 @@ pub async fn combos_test(
                 // probes have no stored row and gate as constructed).
                 let fresh = state.provider_connections.get(&stale.id);
                 let connection = fresh.as_ref().unwrap_or(stale);
-                if crate::server::admin::internal_connection_probe_gate(
+                // Admin-tier gate first, then the literal-internal
+                // opt-in gate every caller owes (same pair as
+                // test-all/test-batch): a combo probe must not dial
+                // an internal base the row never opted into,
+                // operator included. Synthetic unmanaged probes
+                // gate as constructed (no opt-in).
+                let skip_detail = if crate::server::admin::internal_connection_probe_gate(
                     &state,
                     &_headers,
                     connection,
                 )
                 .is_err()
                 {
+                    Some(
+                        "internal provider connection not probed for an admin API key"
+                            .to_string(),
+                    )
+                } else if let Err(e) =
+                    crate::server::admin::literal_internal_base_dial_gate(&state, connection)
+                {
+                    Some(e.message)
+                } else {
+                    None
+                };
+                if let Some(detail) = skip_detail {
                     attempts.push(json!({
                         "connectionId": connection.id,
                         "connection": connection.name,
                         "ok": false,
                         "skipped": true,
                         "latency_ms": 0,
-                        "detail": "internal provider connection not probed for an admin API key",
+                        "detail": detail,
                     }));
                     continue;
                 }
@@ -542,8 +581,8 @@ fn probe_failure_is_account_scoped(
 #[cfg(test)]
 mod tests {
     use super::{
-        probe_failure_is_account_scoped, probe_gate, ProbeGate, COMBO_TEST_PROBE_BUDGET,
-        COMBO_TEST_PROBE_TIMEOUT, MAX_COMBO_TEST_PROBES,
+        preview_chain, probe_failure_is_account_scoped, probe_gate, ProbeGate,
+        COMBO_TEST_PROBE_BUDGET, COMBO_TEST_PROBE_TIMEOUT, MAX_COMBO_TEST_PROBES,
     };
     use std::time::Duration;
 
@@ -623,5 +662,66 @@ mod tests {
         assert!(!probe_failure_is_account_scoped(&state, "openrouter", "some-model", "HTTP 429: too many"));
         // The free Go tier is a shared lane, not a per-account subscription.
         assert!(!probe_failure_is_account_scoped(&state, "opencode-go", "beam-free", "HTTP 429: limit"));
+    }
+
+    #[test]
+    fn preview_chain_judges_every_candidate_against_one_roster_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let account = |id: &str| crate::state::AccountCredential {
+            free_lane_account: false,
+            connection_id: id.into(),
+            name: id.into(),
+            api_key: Some("test-key".into()),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: None,
+        };
+        state.refresh_account_pool("openai", vec![account("conn-a"), account("conn-b")]);
+        let pinned = |pin: &str| crate::router::combo::Candidate {
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+            pinned_connection_id: Some(pin.into()),
+            allowed_connection_ids: Vec::new(),
+            expansion_truncated: false,
+            promoted_over_blocked: false,
+        };
+        let candidates = vec![pinned("conn-b"), pinned("conn-c")];
+        let available = |chain: &[serde_json::Value]| {
+            chain
+                .iter()
+                .map(|row| row["available"].as_bool().unwrap())
+                .collect::<Vec<_>>()
+        };
+        // Prime the snapshot on the conn-a/conn-b roster, then swap
+        // the live pool: the display chain still answers from the
+        // one snapshot roster instead of mixing two pools, while a
+        // fresh snapshot (the next preview) sees conn-c.
+        let snapshot = crate::router::combo::CandidateTruthSnapshot::new();
+        assert_eq!(
+            available(&preview_chain(&state, &candidates, &snapshot)),
+            vec![true, false]
+        );
+        state.refresh_account_pool("openai", vec![account("conn-c")]);
+        assert_eq!(
+            available(&preview_chain(&state, &candidates, &snapshot)),
+            vec![true, false]
+        );
+        let fresh = crate::router::combo::CandidateTruthSnapshot::new();
+        assert_eq!(
+            available(&preview_chain(&state, &candidates, &fresh)),
+            vec![false, true]
+        );
     }
 }

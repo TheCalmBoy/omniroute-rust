@@ -550,7 +550,7 @@ pub fn save_snapshot(data_dir: &Path, snapshot: &Snapshot) -> std::io::Result<()
 
 pub fn load_snapshot(data_dir: &Path) -> Option<Snapshot> {
     let path = snapshot_path(data_dir);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match crate::read_regular_file_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
@@ -592,7 +592,7 @@ pub struct Budget {
 
 pub fn load_budget(data_dir: &Path) -> Budget {
     let path = budget_path(data_dir);
-    match std::fs::read_to_string(&path) {
+    match crate::read_regular_file_to_string(&path) {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(budget) => budget,
             Err(e) => {

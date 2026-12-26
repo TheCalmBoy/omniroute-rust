@@ -662,19 +662,26 @@ impl ClaudeToOpenaiStream {
     }
 
     fn openai_usage(&self) -> Value {
-        let prompt = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+        let cache_read = self.cache_read_tokens.max(0);
+        let cache_write = self.cache_write_tokens.max(0);
+        let output = self.output_tokens.max(0);
+        let prompt = self
+            .input_tokens
+            .max(0)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write);
         let mut usage = json!({
             "prompt_tokens": prompt,
-            "completion_tokens": self.output_tokens,
-            "total_tokens": prompt + self.output_tokens,
+            "completion_tokens": output,
+            "total_tokens": prompt.saturating_add(output),
         });
-        if self.cache_read_tokens > 0 || self.cache_write_tokens > 0 {
+        if cache_read > 0 || cache_write > 0 {
             // cache_creation_tokens is the canonical carrier for the
             // cache-write leg: without it history settled streamed
             // Claude cache-write (the expensive kind) as zero.
             usage["prompt_tokens_details"] = json!({
-                "cached_tokens": self.cache_read_tokens,
-                "cache_creation_tokens": self.cache_write_tokens,
+                "cached_tokens": cache_read,
+                "cache_creation_tokens": cache_write,
             });
         }
         usage
@@ -948,6 +955,43 @@ mod api_compat_edge_tests {
         assert_eq!(stop[0]["usage"]["total_tokens"], 107);
         assert_eq!(
             stop[0]["usage"]["prompt_tokens_details"]["cached_tokens"], 95
+        );
+    }
+
+    #[test]
+    fn stream_usage_counts_saturate_and_clamp_negative_legs() {
+        let mut t = ClaudeToOpenaiStream::new();
+        let start = t.translate(&ev(json!({
+            "type": "message_start",
+            "message": {"id": "msg_1", "model": "claude",
+                        "usage": {"input_tokens": i64::MAX,
+                                  "cache_read_input_tokens": 1,
+                                  "cache_creation_input_tokens": 1,
+                                  "output_tokens": i64::MAX}}
+        })));
+        assert_eq!(start[0]["usage"]["prompt_tokens"], i64::MAX);
+        assert_eq!(start[0]["usage"]["completion_tokens"], i64::MAX);
+        assert_eq!(start[0]["usage"]["total_tokens"], i64::MAX);
+
+        let mut t = ClaudeToOpenaiStream::new();
+        let start = t.translate(&ev(json!({
+            "type": "message_start",
+            "message": {"id": "msg_1", "model": "claude",
+                        "usage": {"input_tokens": -10,
+                                  "cache_read_input_tokens": -90,
+                                  "cache_creation_input_tokens": 5,
+                                  "output_tokens": -3}}
+        })));
+        assert_eq!(start[0]["usage"]["prompt_tokens"], 5);
+        assert_eq!(start[0]["usage"]["completion_tokens"], 0);
+        assert_eq!(start[0]["usage"]["total_tokens"], 5);
+        assert_eq!(
+            start[0]["usage"]["prompt_tokens_details"]["cached_tokens"],
+            0
+        );
+        assert_eq!(
+            start[0]["usage"]["prompt_tokens_details"]["cache_creation_tokens"],
+            5
         );
     }
 

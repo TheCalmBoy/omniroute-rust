@@ -13,6 +13,18 @@ fn free_tier_catalog_hides_connected_and_onboards_in_one_click() {
 }
 
 #[test]
+fn catalog_sync_preview_never_auto_applies() {
+    // Checking for updates only stages a preview for review. The sole
+    // apply call is the explicit Apply update confirmation handler.
+    assert_eq!(
+        SETTINGS_JS.matches("/v1/free-catalog/sync/apply").count(),
+        1
+    );
+    assert!(SETTINGS_JS.contains("Nothing applies without your review."));
+    assert!(!SETTINGS_JS.contains("Catalog updated —"));
+}
+
+#[test]
 fn providers_search_reaches_free_catalog_and_free_tag_shows() {
     assert!(PROVIDERS_JS.contains("const term = f.q.trim() || q.trim();"));
     assert!(PROVIDERS_JS.contains("hideConnected:true"));

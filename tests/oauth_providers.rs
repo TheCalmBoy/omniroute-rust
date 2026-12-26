@@ -12,12 +12,16 @@ struct Mock {
     limited_model: Arc<std::sync::Mutex<Option<String>>>,
     refusal_status: Arc<AtomicUsize>,
     requests: Arc<std::sync::Mutex<Vec<(HeaderMap, Value)>>>,
+    token_response: Arc<std::sync::Mutex<Option<Value>>>,
 }
 async fn token(State(mock): State<Mock>, body: String) -> Json<Value> {
     mock.refreshes.fetch_add(1, Ordering::SeqCst);
     assert!(body.contains("grant_type=refresh_token"));
     assert!(!body.contains("scope="), "Codex refresh must not re-scope token families");
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    if let Some(response) = mock.token_response.lock().unwrap().clone() {
+        return Json(response);
+    }
     Json(json!({"access_token":"new-access", "refresh_token":"rotated-refresh", "expires_in":3600}))
 }
 async fn codex(State(mock): State<Mock>, headers: HeaderMap, Json(body): Json<Value>) -> axum::response::Response {
@@ -438,6 +442,46 @@ async fn concurrent_refresh_is_single_flight_and_persists_rotated_token() {
     let masked=serde_json::to_string(&store.list(true)).unwrap();
     assert!(!masked.contains("new-access") && !masked.contains("rotated-refresh") && !masked.contains("tokenUrl"));
     assert!(state.providers_with_keys().contains(&"codex".into()));
+    task.abort();
+}
+
+#[tokio::test]
+async fn refresh_never_hands_back_blank_access_and_preserves_refresh_on_blank_rotation() {
+    let (state, _dir, mock, task) = setup("codex", true).await;
+    // Blank access in the refresh response is a malformed response:
+    // the request fails instead of receiving the blank token, and
+    // the stored credentials are untouched for a retry.
+    *mock.token_response.lock().unwrap() =
+        Some(json!({"access_token": "  ", "refresh_token": "rotated-refresh", "expires_in": 3600}));
+    let err = state.oauth.credentials(&state, "account", None).await.unwrap_err();
+    assert_eq!(err.status, 502);
+    let stored = state.provider_connections.get("account").unwrap();
+    assert_eq!(stored.oauth.access_token.as_deref(), Some("old-access"));
+    assert_eq!(stored.oauth.refresh_token.as_deref(), Some("old-refresh"));
+    // Blank rotated refresh means no rotation: the stored refresh
+    // token survives in both the returned clone and storage.
+    *mock.token_response.lock().unwrap() =
+        Some(json!({"access_token": "new-access", "refresh_token": " \t", "id_token": " ", "expires_in": 3600}));
+    let returned = state.oauth.credentials(&state, "account", None).await.unwrap();
+    assert_eq!(returned.access_token.as_deref(), Some("new-access"));
+    assert_eq!(returned.refresh_token.as_deref(), Some("old-refresh"));
+    assert!(returned.id_token.is_none());
+    let stored = state.provider_connections.get("account").unwrap();
+    assert_eq!(stored.oauth.access_token.as_deref(), Some("new-access"));
+    assert_eq!(stored.oauth.refresh_token.as_deref(), Some("old-refresh"));
+    assert!(stored.oauth.id_token.is_none());
+    task.abort();
+
+    // A blank stored access token is no token even when unexpired:
+    // it triggers refresh instead of being handed back.
+    let (state, _dir, mock, task) = setup("codex", false).await;
+    let mut connection = state.provider_connections.get("account").unwrap();
+    connection.oauth.access_token = Some("  ".into());
+    connection.oauth.expires_at = None;
+    state.provider_connections.upsert(connection).unwrap();
+    let returned = state.oauth.credentials(&state, "account", None).await.unwrap();
+    assert_eq!(returned.access_token.as_deref(), Some("new-access"));
+    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 1);
     task.abort();
 }
 

@@ -969,9 +969,13 @@ async fn connect_tunnel_send(
             body: UpstreamBody::Stream(deadline_stream(decoded, body_deadline)),
         })
     };
+    // Work timeout, not setup: `work` includes send_request, so the
+    // origin may already have processed a non-idempotent create.
+    // The message must stay absent from is_connect_phase prefixes,
+    // or sibling replay can duplicate that create.
     tokio::time::timeout(timeout, work)
         .await
-        .map_err(|_| UpstreamError::Transport("proxy CONNECT timed out".into()))?
+        .map_err(|_| UpstreamError::Transport("tunnel request timed out".into()))?
 }
 
 /// Redirect policy for credentialed upstream dispatch. Requests carry API
@@ -1019,11 +1023,24 @@ pub(crate) fn encode_path_segment(s: &str) -> String {
     out
 }
 
+static DIAL_RECHECK_CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<String, (std::time::Instant, bool)>>,
+> = std::sync::Mutex::new(None);
+
 /// Dial-time DNS re-check (A-06b): a public name that resolved public
-/// when stored can rebind to a private address later. Before a direct
+/// when stored can rebind to a private address later. Before every
 /// dial, resolve public names and refuse internal answers. Internal
 /// names/literals (allow-internal connections) skip: the operator opted
 /// into those explicitly. Verdicts cache 60s per host.
+///
+/// This runs for pinned/proxied exits too, not just direct ones: a
+/// CONNECT/SOCKS/relay exit resolves the target at the proxy, outside
+/// the client's public-only DNS resolver, so without this check the
+/// save/probe-time resolved validation was the only gate and a name
+/// flipping to a private answer after it rode the tunnel into the
+/// proxy's network. The local answer is the gate (the same rule the
+/// resolver documents for direct dials: a public name pointing at a
+/// LAN address is refused; use the LAN IP or an internal hostname).
 async fn dial_recheck(url: &str) -> Result<(), UpstreamError> {
     let Ok(parsed) = reqwest::Url::parse(url) else { return Ok(()) };
     let Some(host) = parsed.host_str() else { return Ok(()) };
@@ -1032,11 +1049,8 @@ async fn dial_recheck(url: &str) -> Result<(), UpstreamError> {
     {
         return Ok(());
     }
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<std::collections::HashMap<String, (std::time::Instant, bool)>>> =
-        Mutex::new(None);
     {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = DIAL_RECHECK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, ok)) = cache.as_ref().and_then(|m| m.get(host)) {
             if at.elapsed() < std::time::Duration::from_secs(60) {
                 return if *ok {
@@ -1064,7 +1078,7 @@ async fn dial_recheck(url: &str) -> Result<(), UpstreamError> {
         _ => true,
     };
     {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = DIAL_RECHECK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = cache.get_or_insert_with(Default::default);
         if map.len() > 512 {
             map.clear();
@@ -1271,10 +1285,10 @@ impl UpstreamClient {
         body: Option<Bytes>,
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
-        let is_direct = matches!(exit, Exit::Direct);
-        if is_direct {
-            dial_recheck(target_url).await?;
-        }
+        // Every exit, not just direct: a pinned tunnel/relay resolves
+        // the target at the proxy, where the client's public-only DNS
+        // resolver never sees the answer (see `dial_recheck`).
+        dial_recheck(target_url).await?;
         let (client, url, tunnel_url) = match exit {
             Exit::Direct => (self.http(), target_url.to_string(), None),
             Exit::Pinned {
@@ -1794,7 +1808,33 @@ pub fn upstream_error_with_text(
 /// returned to clients or logged: providers (and middleboxes) echo the
 /// presented key in 401 bodies, and the gateway must not amplify that.
 pub fn scrub_credentials(text: &str) -> String {
-    text.split_whitespace()
+    // Embedded credential assignments first, judged by the one
+    // shared predicate and grammar (`cookie=…`, `"auth": "…"`,
+    // `master_key\t=\t…`): the token scan below only knew a few
+    // `name=` prefixes and leaked the rest of the family verbatim
+    // in client-facing error text.
+    let mut assigned = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for found in crate::credential_assignments(text) {
+        // No length floor: `pin=123` in an error echo is still the
+        // credential, and the grammar already refuses literals.
+        assigned.push_str(&text[cursor..found.value_start]);
+        assigned.push_str("[redacted]");
+        cursor = found.value_end;
+    }
+    assigned.push_str(&text[cursor..]);
+    // Scheme words: the assignment grammar refuses `Bearer`/`Basic`
+    // as a value, and the token scan below only catches >=40-char
+    // digit-bearing tokens, so the credential behind the scheme
+    // word leaked. Track the previous token: Bearer always takes
+    // the next token; Basic takes it under an Authorization
+    // header or when it is not plain prose (digit, `+/=`, or
+    // mixed case — base64("user:pass") qualifies, "understanding"
+    // does not).
+    let mut prev = String::new();
+    let mut prev2 = String::new();
+    assigned
+        .split_whitespace()
         .map(|token| {
             let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'));
             let lower = trimmed.to_ascii_lowercase();
@@ -1808,11 +1848,24 @@ pub fn scrub_credentials(text: &str) -> String {
                 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 && trimmed.chars().any(|c| c.is_ascii_digit())
                 && trimmed.chars().any(|c| c.is_ascii_alphabetic());
-            if known_prefix || long_token {
+            let scheme_value = trimmed.len() >= 4
+                && (prev == "bearer"
+                    || (prev == "basic"
+                        && (prev2.contains("authorization")
+                            || trimmed.chars().any(|c| {
+                                c.is_ascii_digit() || matches!(c, '+' | '/' | '=')
+                            })
+                            || (trimmed.chars().any(|c| c.is_ascii_lowercase())
+                                && trimmed
+                                    .chars()
+                                    .any(|c| c.is_ascii_uppercase())))));
+            let out = if known_prefix || long_token || scheme_value {
                 "[redacted]".to_string()
             } else {
                 token.to_string()
-            }
+            };
+            prev2 = std::mem::replace(&mut prev, lower);
+            out
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1828,12 +1881,12 @@ fn scrub_error_details(value: &Value, depth: usize) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(k, _)| {
-                    let k = k.to_ascii_lowercase();
-                    !["key", "token", "secret", "password", "authorization", "credential"]
-                        .iter()
-                        .any(|bad| k.contains(bad))
-                })
+                // The one shared credential-name family: the private
+                // substring list this replaces leaked `auth`,
+                // `cookie`, `session`, `signature`, `webhook`,
+                // `connection_string` and `private` detail fields,
+                // and dropped non-secret `monkey`/`public_key`.
+                .filter(|(k, _)| !crate::credential_shaped_name(k))
                 .take(32)
                 .map(|(k, v)| (k.clone(), scrub_error_details(v, depth + 1)))
                 .collect(),
@@ -2212,6 +2265,58 @@ mod egress_dispatch_tests {
         );
     }
 
+    /// A pinned exit must not skip the dial-time DNS re-check: the
+    /// tunnel resolves the target at the proxy, outside the client's
+    /// public-only resolver, so a public name that has rebound to a
+    /// private answer is refused before anything reaches the proxy.
+    /// (Direct dials always re-checked; test/sync/chat through a
+    /// proxy relied on stale save/probe-time validation alone.)
+    #[tokio::test]
+    async fn a_pinned_exit_refuses_a_rebound_public_name_before_the_proxy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        // Seed the verdict a rebind produces, so the test needs no DNS.
+        {
+            let mut cache = DIAL_RECHECK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get_or_insert_with(Default::default).insert(
+                "rebind-pinned.example".to_string(),
+                (std::time::Instant::now(), false),
+            );
+        }
+        let client = UpstreamClient::new(&test_config());
+        let err = client
+            .execute_via(
+                Exit::Pinned {
+                    client: client.http(),
+                    url_override: None,
+                    egress_key: "http://127.0.0.1".into(),
+                    tunnel_url: Some(format!("http://127.0.0.1:{port}")),
+                },
+                "http://rebind-pinned.example/v1/models",
+                Method::GET,
+                Vec::new(),
+                None,
+                500,
+            )
+            .await
+            .unwrap_err();
+        {
+            let mut cache = DIAL_RECHECK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = cache.as_mut() {
+                map.remove("rebind-pinned.example");
+            }
+        }
+        assert!(
+            err.to_string().contains("resolves to an internal address"),
+            "{err}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "nothing may reach the proxy for a rebound target"
+        );
+    }
+
     /// Fail-closed: an unavailable required proxy produces the 503 ApiError the
     /// dispatch site maps to `EGRESS_ERROR_CODE`, never a direct dial.
     #[test]
@@ -2272,6 +2377,7 @@ mod tests {
         }
         for msg in [
             "tunnel request failed: connection reset",
+            "tunnel request timed out",
             "upstream body is not valid UTF-8",
             "upstream sent unsupported content-encoding 'zstd' through CONNECT tunnel",
             "upstream headers timed out",
@@ -2282,6 +2388,20 @@ mod tests {
             );
         }
         assert!(!UpstreamError::BodyTooLarge { limit: 1 }.is_connect_phase());
+    }
+
+    #[test]
+    fn tunnel_work_timeout_is_not_connect_phase_but_setup_timeout_is() {
+        // Setup timeout fires before dispatch: replay is safe.
+        assert!(
+            UpstreamError::Transport("proxy CONNECT timed out".to_string()).is_connect_phase()
+        );
+        // Work timeout wraps send_request: the origin may already
+        // have processed the request, so replay could duplicate a
+        // non-idempotent create. It must never classify connect-phase.
+        assert!(
+            !UpstreamError::Transport("tunnel request timed out".to_string()).is_connect_phase()
+        );
     }
 
     fn cfg() -> Config {
@@ -2323,6 +2443,58 @@ mod tests {
             },
         );
         c
+    }
+
+    #[test]
+    fn upstream_error_scrub_uses_the_one_credential_family() {
+        // Assignments the old prefix list leaked verbatim.
+        for text in [
+            "cookie=canary9f8e7d6c rejected",
+            "auth: canary9f8e7d6c rejected",
+            "\"master_key\": \"canary9f8e7d6c\" rejected",
+            "connection_string=Server=db;Password=<redacted>",
+            "key_value=canary9f8e7d6c rejected",
+        ] {
+            let scrubbed = scrub_credentials(text);
+            assert!(!scrubbed.contains("canary9f8e7d6c"), "{text} -> {scrubbed}");
+        }
+        // Scheme-word values and short assignments the assignment
+        // pass alone leaked (no-digit base64, letters-only bearer,
+        // 3-char PIN).
+        for (text, leaked) in [
+            ("Authorization: Basic dXNlcjpwYXNz rejected", "dXNlcjpwYXNz"),
+            ("\"authorization\": \"Basic dXNlcjpwYXNz\" rejected", "dXNlcjpwYXNz"),
+            ("Authorization: Bearer abcdefghijklmnop rejected", "abcdefghijklmnop"),
+            ("pin=123 rejected", "123"),
+        ] {
+            let scrubbed = scrub_credentials(text);
+            assert!(!scrubbed.contains(leaked), "{text} -> {scrubbed}");
+        }
+        assert!(scrub_credentials("a basic understanding").contains("understanding"));
+        // Structured details: credential-shaped keys drop by the
+        // shared predicate, non-secret identifiers survive.
+        let details = scrub_error_details(
+            &json!({
+                "auth": "canary9f8e7d6c",
+                "cookie": "canary9f8e7d6c",
+                "session": "canary9f8e7d6c",
+                "signature": "canary9f8e7d6c",
+                "webhook": "canary9f8e7d6c",
+                "connection_string": "canary9f8e7d6c",
+                "private": "canary9f8e7d6c",
+                "basic_auth": "canary9f8e7d6c",
+                "app_salt": "canary9f8e7d6c",
+                "public_key": "publicmaterial123",
+                "monkey": "banana123456",
+                "reason": "quota exceeded",
+            }),
+            0,
+        );
+        let text = details.to_string();
+        assert!(!text.contains("canary9f8e7d6c"), "{text}");
+        assert!(text.contains("publicmaterial123"), "{text}");
+        assert!(text.contains("banana123456"), "{text}");
+        assert!(text.contains("quota exceeded"), "{text}");
     }
 
     #[test]

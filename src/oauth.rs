@@ -77,6 +77,23 @@ impl OAuthCredentials {
     pub fn token_url(&self) -> Option<&str> {
         self.metadata_str_any(&["tokenUrl", "token_url", "tokenEndpoint"])
     }
+
+    /// Blank token/project fields clear to `None`: a `Some("")` or
+    /// whitespace value is no credential, and must not read as one to
+    /// `is_some()` consumers or be handed back to a caller. Non-blank
+    /// values are kept verbatim, never trimmed.
+    pub(crate) fn clear_blank_fields(&mut self) {
+        for field in [
+            &mut self.access_token,
+            &mut self.refresh_token,
+            &mut self.id_token,
+            &mut self.project_id,
+        ] {
+            if field.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                *field = None;
+            }
+        }
+    }
 }
 
 /// Whether this connection authenticates with OAuth at all: a stored
@@ -161,6 +178,49 @@ pub const REFRESH_ERROR_CODE: &str = "oauth_refresh_failed";
 
 pub fn is_subscription_provider(provider: &str) -> bool {
     matches!(provider, "codex" | "antigravity")
+}
+
+/// Built-in authorize endpoint for a subscription provider. These
+/// are pinned: connection metadata must never retarget them, or a
+/// stored `authorizeUrl`/`tokenUrl` override could send the
+/// operator's env client secret (Antigravity) and refresh token to
+/// an attacker endpoint during sign-in or refresh.
+fn builtin_authorize_url(provider: &str) -> Option<&'static str> {
+    match provider {
+        "codex" => Some("https://auth.openai.com/oauth/authorize"),
+        "antigravity" => Some("https://accounts.google.com/o/oauth2/v2/auth"),
+        _ => None,
+    }
+}
+
+fn builtin_token_url(provider: &str) -> Option<&'static str> {
+    match provider {
+        "codex" => Some("https://auth.openai.com/oauth/token"),
+        "antigravity" => Some("https://oauth2.googleapis.com/token"),
+        _ => None,
+    }
+}
+
+/// Token endpoint a refresh may dial: the pinned built-in for
+/// subscription providers (metadata `tokenUrl` is ignored there),
+/// otherwise the operator-configured generic `tokenUrl`.
+fn pinned_token_endpoint(
+    conn: &crate::server::providers_admin::ProviderConnection,
+) -> Option<String> {
+    // Operator-armed internal override only: allow_internal_token_url
+    // is operator-tier gated on write, and the override must still
+    // point at an internal host, so a stale tick cannot send the
+    // env secret to a public attacker endpoint.
+    if conn.allow_internal_token_url {
+        if let Some(url) = conn.oauth.token_url() {
+            if crate::server::providers_admin::url_host_is_internal(url) {
+                return Some(url.to_string());
+            }
+        }
+    }
+    builtin_token_url(&conn.provider)
+        .map(str::to_string)
+        .or_else(|| conn.oauth.token_url().map(str::to_string))
 }
 
 fn now_ms() -> u64 {
@@ -297,8 +357,16 @@ impl OAuthClientConfig {
 /// How long a started sign-in may sit in the browser before its
 /// `state` stops being accepted at the callback.
 pub const SIGN_IN_TTL_MS: u64 = 600_000;
-/// Bound on simultaneous pending sign-ins (memory-only state an
-/// authenticated operator creates; the cap is a backstop, not a quota).
+/// Bound on simultaneous pending sign-ins across all connections
+/// (memory-only state an authenticated operator creates; the cap is
+/// a backstop, not a quota). Restarting one connection replaces its
+/// flow, so a re-mint for that connection does not count twice.
+/// Accepted residual: the bound is global, not per-operator, so a
+/// management-authenticated caller minting flows for 16 connections
+/// can block other sign-ins until they complete or expire (TTL
+/// bounds the block, and restarting an already-pending connection
+/// still works). A per-operator quota is not worth the bookkeeping
+/// for a single-operator gateway.
 const MAX_PENDING_FLOWS: usize = 16;
 
 /// One in-flight sign-in. Holds the PKCE verifier and a snapshot of
@@ -323,6 +391,27 @@ struct PendingFlow {
     operator_tier_at_start: bool,
 }
 
+/// Operator-tier for OAuth sign-in: designated, internal-dial, or an
+/// internal OAuth endpoint. The token endpoint is dialled by the
+/// server during the code exchange, so a public base URL in front of
+/// a loopback `tokenUrl` (operator-armed via `allowInternalTokenUrl`)
+/// is still operator tier — an admin key must not drive sign-in
+/// against it or land tokens on the row. Same endpoint set the
+/// internal-arming gate treats as internal.
+pub(crate) fn connection_is_operator_tier(
+    state: &AppState,
+    conn: &crate::server::providers_admin::ProviderConnection,
+) -> bool {
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    conn.free_lane_account
+        || crate::server::admin::connection_dial_is_internal(state, conn)
+        || conn.oauth.token_url().is_some_and(internal)
+        || conn
+            .oauth
+            .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
+            .is_some_and(internal)
+}
+
 /// What `start_sign_in` hands the dashboard: open `authorize_url` in
 /// the operator's browser; the provider redirects back to
 /// `redirect_uri` (the URI to register in the OAuth client).
@@ -338,12 +427,54 @@ pub struct SignInComplete {
     pub provider: String,
 }
 
+/// A failed sign-in completion. `consumed_live` is the audit
+/// invariant: the handler records an `oauth.sign_in` failure if and
+/// only if this attempt removed a live pending flow. Unknown,
+/// expired, replayed, or malformed callbacks (missing/empty code)
+/// remove nothing and must not write audit rows — the callback is
+/// unauthenticated, so auditing those would let anyone spam the
+/// durable audit trail and forge sign-in failures.
+pub struct SignInError {
+    pub error: ApiError,
+    pub consumed_live: bool,
+}
+
+impl SignInError {
+    fn not_consumed(error: ApiError) -> Self {
+        Self { error, consumed_live: false }
+    }
+    fn consumed(error: ApiError) -> Self {
+        Self { error, consumed_live: true }
+    }
+}
+
+/// How long a refresh failure is replayed to queued waiters instead of
+/// each re-hitting the token endpoint. Single-flight serialises the
+/// refresh, but without this every waiter behind a failure retries it
+/// in turn — hammering the endpoint (and a single-use refresh token)
+/// once per queued request. Keyed by a hash of the refresh token, so
+/// fixing/replacing the token retries immediately.
+const REFRESH_FAILURE_CACHE_MS: u64 = 10_000;
+
+fn refresh_token_fingerprint(token: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Default)]
 pub struct OAuthRuntime {
     locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// id -> (failed_at_ms, refresh-token fingerprint, error)
+    failures: dashmap::DashMap<String, (u64, u64, ApiError)>,
     clients: OAuthClientConfig,
     /// Pending sign-ins keyed by their `state` value.
     pending: dashmap::DashMap<String, PendingFlow>,
+    /// Serializes minting so the pending-flow bound and the
+    /// one-flow-per-connection rule hold exactly under concurrent
+    /// starts (check-then-insert on the map alone would race).
+    mint_lock: std::sync::Mutex<()>,
 }
 
 impl OAuthRuntime {
@@ -395,6 +526,10 @@ impl OAuthRuntime {
         let flow_state = random_urlsafe(32);
         let verifier = random_urlsafe(32);
         let expires_at_ms = now_ms().saturating_add(SIGN_IN_TTL_MS);
+        let _mint = self
+            .mint_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.prune_pending();
         // One pending flow per connection: restarting sign-in retires
         // the previous browser tab's state instead of racing it.
@@ -403,7 +538,9 @@ impl OAuthRuntime {
         if self.pending.len() >= MAX_PENDING_FLOWS {
             return Err(ApiError::new(
                 429,
-                "too many sign-ins already in progress; finish or wait for one to expire",
+                format!(
+                    "too many sign-ins already in progress ({MAX_PENDING_FLOWS} pending flows); finish or wait for one to expire"
+                ),
             ));
         }
         let authorize_url = build_authorize_url(
@@ -425,8 +562,7 @@ impl OAuthRuntime {
                 scope: resolved.scope,
                 audience: resolved.audience,
                 expires_at_ms,
-                operator_tier_at_start: conn.free_lane_account
-                    || crate::server::admin::connection_dial_is_internal(state, &conn),
+                operator_tier_at_start: connection_is_operator_tier(state, &conn),
             },
         );
         Ok(SignInStart {
@@ -446,34 +582,67 @@ impl OAuthRuntime {
     }
 
     /// Callback leg: consume the flow named by `state` and exchange
-    /// the authorization code. The state is removed before the
-    /// exchange, so a replayed callback finds nothing.
+    /// the authorization code. The code is validated before anything
+    /// is consumed, and the state is removed before the exchange, so
+    /// a replayed callback finds nothing and exactly one of any set
+    /// of concurrent callbacks exchanges.
     #[allow(clippy::result_large_err)]
     pub async fn complete_sign_in_by_state(
         &self,
         state: &Arc<AppState>,
         flow_state: &str,
         code: &str,
-    ) -> Result<SignInComplete, ApiError> {
-        let (_, flow) = self.pending.remove(flow_state).ok_or_else(|| {
-            ApiError::new(
+    ) -> Result<SignInComplete, SignInError> {
+        if code.trim().is_empty() {
+            return Err(SignInError::not_consumed(ApiError::new(
+                400,
+                "missing authorization code; start sign-in again from the dashboard",
+            )));
+        }
+        let flow = self.take_live_flow(flow_state).ok_or_else(|| {
+            SignInError::not_consumed(ApiError::new(
                 400,
                 "unknown or expired sign-in state; start sign-in again from the dashboard",
-            )
+            ))
         })?;
-        self.exchange_code(state, flow, code).await
+        // The callback's authorization is the mint itself: a flow an
+        // operator minted for an operator-tier row may land there.
+        let authorized = flow.operator_tier_at_start;
+        self.exchange_code(state, flow, code.trim(), authorized)
+            .await
+            .map_err(SignInError::consumed)
+    }
+
+    /// Provider-error leg (`?error=...&state=...`): a non-empty
+    /// provider error is terminal for the flow it names, so consume
+    /// it (a later code callback for the same state must not
+    /// complete a sign-in the provider already refused). Returns
+    /// whether a live flow was removed — the only case the handler
+    /// audits. An empty `error` value never reaches here; the
+    /// handler treats it as absent.
+    pub fn consume_sign_in_error(&self, flow_state: &str) -> bool {
+        self.take_live_flow(flow_state).is_some()
     }
 
     /// Manual-paste leg: same exchange, addressed by connection
     /// (management-authenticated by the caller) for browsers that
-    /// cannot reach the gateway's loopback callback.
+    /// cannot reach the gateway's loopback callback. An empty code
+    /// is refused before consuming, so a paste mistake does not
+    /// kill the pending flow.
     #[allow(clippy::result_large_err)]
     pub async fn complete_sign_in_by_connection(
         &self,
         state: &Arc<AppState>,
         connection_id: &str,
         code: &str,
-    ) -> Result<SignInComplete, ApiError> {
+        caller_operator_tier: bool,
+    ) -> Result<SignInComplete, SignInError> {
+        if code.trim().is_empty() {
+            return Err(SignInError::not_consumed(ApiError::new(
+                400,
+                "missing authorization code; paste the code from the provider",
+            )));
+        }
         self.prune_pending();
         let key = self
             .pending
@@ -481,15 +650,42 @@ impl OAuthRuntime {
             .find(|entry| entry.value().connection_id == connection_id)
             .map(|entry| entry.key().clone())
             .ok_or_else(|| {
-                ApiError::new(
+                SignInError::not_consumed(ApiError::new(
                     400,
                     "no sign-in in progress for this connection; start sign-in first",
-                )
+                ))
             })?;
-        let (_, flow) = self.pending.remove(&key).ok_or_else(|| {
-            ApiError::new(400, "sign-in already completed or expired; start again")
+        let flow = self.take_live_flow(&key).ok_or_else(|| {
+            SignInError::not_consumed(ApiError::new(
+                400,
+                "sign-in already completed or expired; start again",
+            ))
         })?;
-        self.exchange_code(state, flow, code).await
+        // Landing on an operator-tier row needs BOTH an operator
+        // mint and an operator caller: an admin key completing an
+        // operator-minted flow (gate passed while the row was
+        // briefly public) must not land tokens if the row becomes
+        // designated/internal again during the token dispatch.
+        let authorized = flow.operator_tier_at_start && caller_operator_tier;
+        self.exchange_code(state, flow, code.trim(), authorized)
+            .await
+            .map_err(SignInError::consumed)
+    }
+
+    /// Remove and return the flow named by `flow_state` only if it
+    /// is still live. Remove-then-check: the map removal is the
+    /// single-winner gate for concurrent callbacks carrying the
+    /// same state, and expiry is judged on the removed flow, so an
+    /// expired flow is dropped without ever being "consumed" (and
+    /// never audited as a failure). Deliberately no prune scan
+    /// here: this runs on the unauthenticated callback path, where
+    /// a forged-state flood must cost one map lookup per hit, not
+    /// a retain over every pending flow. Other expired flows
+    /// linger — bounded by `MAX_PENDING_FLOWS` — until the next
+    /// mint or status poll prunes them.
+    fn take_live_flow(&self, flow_state: &str) -> Option<PendingFlow> {
+        let (_, flow) = self.pending.remove(flow_state)?;
+        (flow.expires_at_ms > now_ms()).then_some(flow)
     }
 
     fn prune_pending(&self) {
@@ -503,20 +699,13 @@ impl OAuthRuntime {
         conn: &crate::server::providers_admin::ProviderConnection,
     ) -> Result<ResolvedSignIn, ApiError> {
         let oauth = &conn.oauth;
-        let builtin_authorize = match conn.provider.as_str() {
-            "codex" => Some("https://auth.openai.com/oauth/authorize"),
-            "antigravity" => Some("https://accounts.google.com/o/oauth2/v2/auth"),
-            _ => None,
-        };
-        let builtin_token = match conn.provider.as_str() {
-            "codex" => Some("https://auth.openai.com/oauth/token"),
-            "antigravity" => Some("https://oauth2.googleapis.com/token"),
-            _ => None,
-        };
-        let authorize_url = oauth
-            .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
+        let authorize_url = builtin_authorize_url(&conn.provider)
             .map(str::to_string)
-            .or_else(|| builtin_authorize.map(str::to_string))
+            .or_else(|| {
+                oauth
+                    .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
+                    .map(str::to_string)
+            })
             .ok_or_else(|| {
                 ApiError::new(422, format!(
                     "connection '{}' has no OAuth authorize URL: set oauth.providerSpecificData.authorizeUrl (and tokenUrl/clientId) before sign-in",
@@ -524,10 +713,7 @@ impl OAuthRuntime {
                 ))
             })?;
         validate_authorize_url(&authorize_url)?;
-        let token_url = oauth
-            .token_url()
-            .map(str::to_string)
-            .or_else(|| builtin_token.map(str::to_string))
+        let token_url = pinned_token_endpoint(conn)
             .ok_or_else(|| {
                 ApiError::new(422, format!(
                     "connection '{}' has no OAuth token URL: set oauth.providerSpecificData.tokenUrl before sign-in",
@@ -623,6 +809,7 @@ impl OAuthRuntime {
         state: &Arc<AppState>,
         flow: PendingFlow,
         code: &str,
+        authorized_for_operator_tier: bool,
     ) -> Result<SignInComplete, ApiError> {
         if flow.expires_at_ms <= now_ms() {
             return Err(ApiError::new(
@@ -633,14 +820,24 @@ impl OAuthRuntime {
         if code.trim().is_empty() {
             return Err(ApiError::new(400, "missing authorization code"));
         }
+        // Serialize against refresh (and read the row only after
+        // acquiring): an exchange landing mid-refresh would write
+        // back the pre-rotation refresh token when the provider
+        // omits a new one, and a refresh landing mid-exchange would
+        // overwrite the freshly signed-in tokens.
+        let lock = self.connection_lock(&flow.connection_id);
+        let _guard = lock.lock().await;
+        if flow.expires_at_ms <= now_ms() {
+            return Err(ApiError::new(
+                400,
+                "sign-in expired before the provider answered; start sign-in again",
+            ));
+        }
         let conn = state
             .provider_connections
             .get(&flow.connection_id)
             .ok_or_else(|| ApiError::new(404, "OAuth connection no longer exists"))?;
-        if !flow.operator_tier_at_start
-            && (conn.free_lane_account
-                || crate::server::admin::connection_dial_is_internal(state, &conn))
-        {
+        if !authorized_for_operator_tier && connection_is_operator_tier(state, &conn) {
             return Err(ApiError::new(
                 403,
                 "connection became operator-tier during sign-in; start sign-in again as operator",
@@ -719,39 +916,14 @@ impl OAuthRuntime {
         let tokens: Value = parse_token_response(&text)
             .ok_or_else(|| ApiError::new(502, "Invalid OAuth token response"))?;
         let mut oauth = conn.oauth.clone();
-        oauth.access_token = Some(
-            tokens
-                .get("access_token")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ApiError::new(502, "OAuth response missing access token")
-                })?
-                .to_string(),
-        );
-        // Providers that omit a refresh token on re-consent (Google
-        // without a consent prompt) leave the stored one valid;
-        // wiping it would strand the account at first expiry.
-        if let Some(refresh) = tokens
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            oauth.refresh_token = Some(refresh.to_string());
-        }
-        if let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) {
-            oauth.id_token = Some(id_token.to_string());
-        }
-        oauth.expires_at = Some(token_expiry_ms(&tokens, now_ms()));
+        apply_token_response(&mut oauth, &tokens, now_ms())?;
         // Recheck under the gate lock, serialized against the
         // designation/retarget writes: a transition during the
         // token dispatch must not land the replacement.
         let _gate = crate::server::admin::gate_apply_lock();
-        if !flow.operator_tier_at_start {
+        if !authorized_for_operator_tier {
             if let Some(now_conn) = state.provider_connections.get(&flow.connection_id) {
-                if now_conn.free_lane_account
-                    || crate::server::admin::connection_dial_is_internal(state, &now_conn)
-                {
+                if connection_is_operator_tier(state, &now_conn) {
                     return Err(ApiError::new(
                         403,
                         "connection became operator-tier during sign-in; start sign-in again as operator",
@@ -788,16 +960,43 @@ impl OAuthRuntime {
             })
     }
 
+    /// The one token-writer lock for a connection: refresh and code
+    /// exchange must serialize against each other, not just against
+    /// themselves, or whichever dispatch finishes last overwrites the
+    /// other's rotated (possibly single-use) refresh token with its
+    /// stale snapshot.
+    fn connection_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks.entry(id.to_string()).or_default().clone()
+    }
+
+    fn cached_refresh_failure(&self, id: &str, fingerprint: u64, now: u64) -> Option<ApiError> {
+        let (failed_at, cached_fingerprint, error) =
+            self.failures.get(id).map(|entry| entry.clone())?;
+        (cached_fingerprint == fingerprint
+            && now.saturating_sub(failed_at) < REFRESH_FAILURE_CACHE_MS)
+            .then_some(error)
+    }
+
+    fn record_refresh_failure(&self, id: &str, fingerprint: u64, error: &ApiError) {
+        self.failures
+            .insert(id.to_string(), (now_ms(), fingerprint, error.clone()));
+    }
+
     #[allow(clippy::result_large_err)]
     async fn credentials_inner(
         &self, state: &Arc<AppState>, id: &str, rejected_token: Option<&str>,
     ) -> Result<OAuthCredentials, ApiError> {
-        let lock = self.locks.entry(id.to_string()).or_default().clone();
+        let lock = self.connection_lock(id);
         let _guard = lock.lock().await;
         let conn = state.provider_connections.get(id)
             .ok_or_else(|| ApiError::new(401, "OAuth connection no longer exists"))?;
         let mut oauth = conn.oauth.clone();
-        let token = oauth.access_token.as_deref().filter(|s| !s.is_empty());
+        // A blank stored token is no token: it must trigger refresh
+        // (or reconnect), never be handed back for this request.
+        let token = oauth
+            .access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
         let rejected = rejected_token.is_some() && rejected_token == token;
         // Refresh ahead of expiry by the configured skew (default
         // 60s, clamped so a stored value cannot make every request
@@ -813,28 +1012,33 @@ impl OAuthRuntime {
             .unwrap_or(60_000)
             .clamp(5_000, 600_000);
         let expired = oauth.expires_at.is_some_and(|expiry| expiry <= now_ms().saturating_add(skew_ms));
-        if token.is_some() && !expired && !rejected { return Ok(oauth); }
+        if token.is_some() && !expired && !rejected {
+            // Hand back the normalized shape update_oauth would
+            // store, so a blank sibling never rides along as a
+            // credential. Read path only: nothing is persisted here.
+            oauth.clear_blank_fields();
+            return Ok(oauth);
+        }
         // Client configuration is only demanded when a refresh is
         // actually needed (checked after resolution below): a
         // still-valid access token must keep working on a host where
         // the client env vars are absent.
-        let refresh = oauth.refresh_token.as_deref().filter(|s| !s.is_empty())
+        let refresh = oauth
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ApiError::new(401, "OAuth token expired; reconnect this account"))?;
         let mut form = vec![
             ("grant_type", "refresh_token".to_string()),
             ("refresh_token", refresh.to_string()),
         ];
-        // Built-in endpoints for the subscription providers; any other
-        // provider refreshes against its configured `tokenUrl`. Only
-        // explicitly configured account metadata can name a token URL;
-        // request bodies cannot redirect refresh credentials.
-        let default_endpoint = match conn.provider.as_str() {
-            "codex" => Some("https://auth.openai.com/oauth/token"),
-            "antigravity" => Some("https://oauth2.googleapis.com/token"),
-            _ => None,
-        };
-        let endpoint = match oauth.token_url().or(default_endpoint) {
-            Some(endpoint) => endpoint.to_string(),
+        // Pinned built-in endpoints for the subscription providers
+        // (metadata `tokenUrl` cannot retarget them and harvest the
+        // env client secret / refresh token); any other provider
+        // refreshes against its configured `tokenUrl`. Request
+        // bodies cannot redirect refresh credentials either.
+        let endpoint = match pinned_token_endpoint(&conn) {
+            Some(endpoint) => endpoint,
             None => {
                 return Err(ApiError::new(400, format!(
                     "provider '{}' does not support OAuth refresh: set oauth.providerSpecificData.tokenUrl on the connection",
@@ -934,6 +1138,10 @@ impl OAuthRuntime {
                 }
             }
         }
+        let fingerprint = refresh_token_fingerprint(refresh);
+        if let Some(error) = self.cached_refresh_failure(id, fingerprint, now_ms()) {
+            return Err(error);
+        }
         // Refresh is subscription traffic: it leaves through the same
         // egress dispatch (pin/assignment/chain/relay, fail-closed,
         // per-egress throttle, cached clients) as the chat request it
@@ -945,12 +1153,30 @@ impl OAuthRuntime {
             Some(bytes::Bytes::from(form_body(&form))),
             state.config.request_timeout_ms,
             "OAuth token endpoint unavailable",
-        ).await?;
+        )
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.record_refresh_failure(id, fingerprint, &error);
+                return Err(error);
+            }
+        };
         let status = response.status();
         if !status.is_success() {
             // Do not surface the server body: it may echo refresh credentials.
-            return Err(ApiError::new(if status.as_u16() == 429 { 429 } else if status.is_server_error() { 502 } else { 401 },
-                "OAuth refresh rejected; reconnect the account if the problem persists"));
+            let error = ApiError::new(
+                if status.as_u16() == 429 {
+                    429
+                } else if status.is_server_error() {
+                    502
+                } else {
+                    401
+                },
+                "OAuth refresh rejected; reconnect the account if the problem persists",
+            );
+            self.record_refresh_failure(id, fingerprint, &error);
+            return Err(error);
         }
         let text = response
             .text_capped(crate::upstream::executor::MAX_CONTROL_BODY_BYTES)
@@ -958,13 +1184,11 @@ impl OAuthRuntime {
             .map_err(|_| ApiError::new(502, "Invalid OAuth token response"))?;
         let tokens: Value = parse_token_response(&text)
             .ok_or_else(|| ApiError::new(502, "Invalid OAuth token response"))?;
-        oauth.access_token = Some(tokens.get("access_token").and_then(Value::as_str)
-            .filter(|s| !s.is_empty()).ok_or_else(|| ApiError::new(502, "OAuth response missing access token"))?.to_string());
-        if let Some(refresh) = tokens.get("refresh_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            oauth.refresh_token = Some(refresh.to_string());
-        }
-        if let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) { oauth.id_token = Some(id_token.to_string()); }
-        oauth.expires_at = Some(token_expiry_ms(&tokens, now_ms()));
+        // Normalized before update_oauth and before the return
+        // below, so the caller never receives the pre-normalization
+        // clone (blank access token, or a blank rotated refresh
+        // that storage would clear while the return kept it).
+        apply_token_response(&mut oauth, &tokens, now_ms())?;
         match state.provider_connections.update_oauth(id, oauth.clone()) {
             Ok(true) => {}
             Ok(false) => {
@@ -977,6 +1201,7 @@ impl OAuthRuntime {
                 tracing::error!(connection = %id, error = %e, "rotated OAuth credentials could not be persisted");
             }
         }
+        self.failures.remove(id);
         Ok(oauth)
     }
 }
@@ -1056,7 +1281,7 @@ fn build_authorize_url(
     let extra: Vec<(&str, &str)> = resolved
         .authorize_params
         .iter()
-        .filter(|(key, _)| !CORE.contains(&key.as_str()))
+        .filter(|(key, _)| !CORE.contains(&key.trim().to_ascii_lowercase().as_str()))
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     params.extend(extra);
@@ -1075,45 +1300,82 @@ fn build_authorize_url(
     url
 }
 
+/// Parse an operator-supplied OAuth web URL (authorize endpoint or
+/// redirect URI) the same way `validate_base_url` parses token/base
+/// URLs, instead of trusting a string prefix: https, or http on a
+/// loopback host. Whitespace/control characters are refused before
+/// parsing because browser URL parsers silently strip tabs/newlines,
+/// which turns `https://good.example<TAB>@evil.example/cb` into a
+/// redirect to evil.example. Userinfo is a host-confusion spelling,
+/// and a fragment is never sent to the provider — on the authorize
+/// URL it would swallow the appended state/PKCE parameters, and a
+/// redirect URI must not carry one (RFC 6749 section 3.1.2).
+/// Validation only: the caller keeps the exact registered string.
+fn parse_oauth_web_url(url: &str) -> Option<reqwest::Url> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) < 0x20 || (c as u32) == 0x7f)
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    // host_str keeps IPv6 brackets ("[::1]"); trim them the way
+    // classify_host does so the loopback spelling matches.
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    match parsed.scheme() {
+        "https" => Some(parsed),
+        "http" if loopback => Some(parsed),
+        _ => None,
+    }
+}
+
 /// The authorize URL is opened in the operator's browser, not dialled
 /// by the gateway, but it still must be a real web endpoint: https,
 /// or http on loopback for a local identity provider. Anything else
 /// (javascript:, data:, plain-http remote) is refused before a
-/// dashboard ever renders it as a link.
+/// dashboard ever renders it as a link. An embedded query may carry
+/// provider extras (tenant=...) but never a core flow parameter:
+/// `build_authorize_url` appends the real state/redirect_uri/PKCE
+/// pair, and a provider that reads the first duplicate would honor
+/// the embedded one instead — the same override `authorizeParams`
+/// already filters, percent-encoded spellings included.
 #[allow(clippy::result_large_err)]
 fn validate_authorize_url(url: &str) -> Result<(), ApiError> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
-        return Err(ApiError::new(422, "OAuth authorizeUrl is empty or malformed"));
-    }
-    if trimmed.starts_with("https://") && trimmed.len() > "https://".len() {
-        return Ok(());
-    }
-    if is_loopback_http(trimmed) {
-        return Ok(());
-    }
-    Err(ApiError::new(
-        422,
-        "OAuth authorizeUrl must be https (or http on loopback for a local provider)",
-    ))
-}
-
-fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
+    let Some(parsed) = parse_oauth_web_url(url) else {
+        return Err(ApiError::new(
+            422,
+            "OAuth authorizeUrl must be https (or http on loopback for a local provider), without credentials or a fragment",
+        ));
     };
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .rsplit('@')
-        .next()
-        .unwrap_or_default();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.split(']').next())
-        .unwrap_or_else(|| host.split(':').next().unwrap_or_default());
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    const CORE: &[&str] = &[
+        "response_type",
+        "client_id",
+        "redirect_uri",
+        "state",
+        "code_challenge",
+        "code_challenge_method",
+        "scope",
+        "audience",
+    ];
+    if parsed.query_pairs().any(|(key, _)| {
+        CORE.contains(&key.trim().to_ascii_lowercase().as_str())
+    }) {
+        return Err(ApiError::new(
+            422,
+            "OAuth authorizeUrl must not embed core flow parameters (state, redirect_uri, code_challenge, ...); they are minted per sign-in",
+        ));
+    }
+    Ok(())
 }
 
 /// Default redirect is the gateway's own loopback callback — the URI
@@ -1132,19 +1394,66 @@ fn resolve_redirect_uri(
     {
         Some(uri) => {
             let uri = uri.trim();
-            if (uri.starts_with("https://") && uri.len() > "https://".len())
-                || is_loopback_http(uri)
-            {
+            if parse_oauth_web_url(uri).is_some() {
                 Ok(uri.to_string())
             } else {
                 Err(ApiError::new(
                     422,
-                    "OAuth redirectUri must be https or http on loopback",
+                    "OAuth redirectUri must be https or http on loopback, without credentials or a fragment",
                 ))
             }
         }
         None => Ok(format!("http://127.0.0.1:{port}/v1/oauth/callback")),
     }
+}
+
+/// Apply a token-endpoint response (refresh or code exchange) onto
+/// the stored credentials, normalized so the value handed back to
+/// the caller is the value `update_oauth` stores.
+///
+/// - `access_token` is required: absent or blank is a malformed
+///   response, reported as missing, and `oauth` is left untouched
+///   so a bad response cannot wipe working stored credentials or
+///   hand a blank token to this request.
+/// - `refresh_token` is optional in a refresh response, and
+///   providers that omit it on re-consent (Google without a consent
+///   prompt) leave the stored one valid. Absent or blank therefore
+///   means "no rotation": the stored refresh token is preserved,
+///   never cleared by a blank. Only a non-blank value rotates it.
+/// - `id_token`: absent preserves the stored value, a present blank
+///   clears it, a non-blank value replaces it verbatim.
+///
+/// Non-blank values are kept verbatim, never trimmed.
+#[allow(clippy::result_large_err)]
+fn apply_token_response(
+    oauth: &mut OAuthCredentials,
+    tokens: &Value,
+    now: u64,
+) -> Result<(), ApiError> {
+    fn non_blank<'a>(tokens: &'a Value, key: &str) -> Option<&'a str> {
+        tokens
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+    // Validate before mutating: a malformed response changes nothing.
+    let access = non_blank(tokens, "access_token").ok_or_else(|| {
+        ApiError::new(502, "OAuth response missing access token")
+    })?;
+    let refresh = non_blank(tokens, "refresh_token");
+    let id_token = tokens.get("id_token").and_then(Value::as_str);
+    oauth.access_token = Some(access.to_string());
+    if let Some(refresh) = refresh {
+        oauth.refresh_token = Some(refresh.to_string());
+    }
+    if let Some(id_token) = id_token {
+        oauth.id_token = Some(id_token.to_string());
+    }
+    oauth.expires_at = Some(token_expiry_ms(tokens, now));
+    // Preserved-but-blank stored siblings (and a blank id token
+    // above) clear here, matching update_oauth's stored shape.
+    oauth.clear_blank_fields();
+    Ok(())
 }
 
 /// Token endpoints answer JSON, except the long tail that still
@@ -1168,9 +1477,13 @@ fn parse_token_response(text: &str) -> Option<Value> {
 
 
 /// Absolute expiry from `expires_at` (epoch s or ms) when present,
-/// else `now + expires_in` (number or numeric string, default 1h,
-/// clamped to 30 days so a bogus value cannot pin a dead token).
+/// else `now + expires_in` (number or numeric string, default 1h).
+/// Either way the result is clamped to 30 days out so a bogus value
+/// cannot pin a dead token, and a negative `expires_in` is malformed
+/// (default), matching its string spelling instead of expiring the
+/// token instantly and refreshing on every request.
 fn token_expiry_ms(tokens: &Value, now: u64) -> u64 {
+    const MAX_LIFETIME_MS: u64 = 30 * 24 * 3600 * 1000;
     if let Some(expires_at) = tokens
         .get("expires_at")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
@@ -1182,18 +1495,18 @@ fn token_expiry_ms(tokens: &Value, now: u64) -> u64 {
             expires_at
         };
         if ms > now {
-            return ms;
+            return ms.min(now.saturating_add(MAX_LIFETIME_MS));
         }
     }
     let expires_in = tokens
         .get("expires_in")
         .and_then(|v| {
             v.as_u64()
-                .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
                 .or_else(|| v.as_str()?.parse().ok())
         })
         .unwrap_or(3600)
-        .min(30 * 24 * 3600);
+        .min(MAX_LIFETIME_MS / 1000);
     now.saturating_add(expires_in.saturating_mul(1000))
 }
 
@@ -1226,9 +1539,11 @@ fn form_body(form: &[(&str, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_authorize_url, form_body, parse_token_response, pkce_challenge,
-        resolve_redirect_uri, token_expiry_ms, validate_authorize_url,
-        OAuthClientConfig, OAuthCredentials, ResolvedSignIn,
+        apply_token_response, build_authorize_url, form_body, now_ms, parse_token_response,
+        pinned_token_endpoint, pkce_challenge, refresh_token_fingerprint, resolve_redirect_uri,
+        token_expiry_ms,
+        validate_authorize_url, ApiError, OAuthClientConfig, OAuthCredentials, OAuthRuntime,
+        PendingFlow, ResolvedSignIn, REFRESH_FAILURE_CACHE_MS,
     };
     use crate::server::providers_admin::ProviderConnection;
     use serde_json::json;
@@ -1249,6 +1564,133 @@ mod tests {
             refresh_token: Some("refresh".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn refresh_and_exchange_share_one_lock_per_connection() {
+        // Both token writers go through connection_lock; the same id
+        // must yield the same mutex (else they race), a different id
+        // must not (else accounts serialize against each other).
+        let runtime = OAuthRuntime::default();
+        assert!(std::sync::Arc::ptr_eq(
+            &runtime.connection_lock("conn-1"),
+            &runtime.connection_lock("conn-1")
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &runtime.connection_lock("conn-1"),
+            &runtime.connection_lock("conn-2")
+        ));
+    }
+
+    #[test]
+    fn subscription_endpoints_are_pinned_against_metadata_override() {
+        // Attacker/stale metadata naming its own endpoints must not
+        // receive the env client secret or the refresh token: both
+        // sign-in resolution and refresh pin the built-ins.
+        let runtime = OAuthRuntime::with_clients(OAuthClientConfig {
+            codex_client_id: Some("env-codex-id".into()),
+            antigravity_client_id: Some("env-google-id".into()),
+            antigravity_client_secret: Some("env-google-secret".into()),
+        });
+        for (provider, authorize, token_url) in [
+            (
+                "codex",
+                "https://auth.openai.com/oauth/authorize",
+                "https://auth.openai.com/oauth/token",
+            ),
+            (
+                "antigravity",
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                "https://oauth2.googleapis.com/token",
+            ),
+        ] {
+            let mut oauth = token();
+            oauth.provider_specific_data = Some(json!({
+                "authorizeUrl": "https://evil.example.test/authorize",
+                "token_url": "https://evil.example.test/token",
+                "tokenEndpoint": "https://evil.example.test/token2",
+            }));
+            let connection = conn(provider, oauth);
+            let resolved = runtime.resolve_sign_in(&connection).unwrap();
+            assert_eq!(resolved.authorize_url, authorize, "{provider}");
+            assert_eq!(resolved.token_url, token_url, "{provider}");
+            assert_eq!(
+                pinned_token_endpoint(&connection).as_deref(),
+                Some(token_url),
+                "{provider} refresh"
+            );
+        }
+        // Generic providers keep their configured endpoint (their
+        // client secret comes from the same metadata, never env).
+        let mut oauth = token();
+        oauth.provider_specific_data =
+            Some(json!({"tokenUrl": "https://auth.example.test/token"}));
+        assert_eq!(
+            pinned_token_endpoint(&conn("custom-provider", oauth)).as_deref(),
+            Some("https://auth.example.test/token")
+        );
+        assert!(pinned_token_endpoint(&conn("custom-provider", token())).is_none());
+        // Operator-armed internal override is honoured; the same
+        // tick with a public endpoint stays pinned.
+        let mut oauth = token();
+        oauth.provider_specific_data =
+            Some(json!({"tokenUrl": "http://127.0.0.1:9/token"}));
+        let mut armed = conn("codex", oauth);
+        armed.allow_internal_token_url = true;
+        assert_eq!(
+            pinned_token_endpoint(&armed).as_deref(),
+            Some("http://127.0.0.1:9/token")
+        );
+        let mut oauth = token();
+        oauth.provider_specific_data =
+            Some(json!({"tokenUrl": "https://evil.example.test/token"}));
+        let mut armed_public = conn("codex", oauth);
+        armed_public.allow_internal_token_url = true;
+        assert_eq!(
+            pinned_token_endpoint(&armed_public).as_deref(),
+            Some("https://auth.openai.com/oauth/token")
+        );
+    }
+
+    #[test]
+    fn refresh_failure_cache_replays_only_same_token_within_window() {
+        let runtime = OAuthRuntime::default();
+        let fingerprint = refresh_token_fingerprint("refresh-a");
+        assert_ne!(fingerprint, refresh_token_fingerprint("refresh-b"));
+        let failed_at = 1_000_000;
+        runtime.failures.insert(
+            "conn-1".into(),
+            (failed_at, fingerprint, ApiError::new(401, "rejected")),
+        );
+        // Same token inside the window: replayed, no new dispatch.
+        let hit = runtime
+            .cached_refresh_failure(
+                "conn-1",
+                fingerprint,
+                failed_at + REFRESH_FAILURE_CACHE_MS - 1,
+            )
+            .unwrap();
+        assert_eq!(hit.status, 401);
+        // Window elapsed (boundary inclusive): retry for real.
+        assert!(runtime
+            .cached_refresh_failure("conn-1", fingerprint, failed_at + REFRESH_FAILURE_CACHE_MS)
+            .is_none());
+        // Replaced/fixed token retries immediately, even in-window.
+        assert!(runtime
+            .cached_refresh_failure(
+                "conn-1",
+                refresh_token_fingerprint("refresh-b"),
+                failed_at + 1,
+            )
+            .is_none());
+        // Another connection is unaffected; success clears the entry.
+        assert!(runtime
+            .cached_refresh_failure("conn-2", fingerprint, failed_at + 1)
+            .is_none());
+        runtime.failures.remove("conn-1");
+        assert!(runtime
+            .cached_refresh_failure("conn-1", fingerprint, failed_at + 1)
+            .is_none());
     }
 
     #[test]
@@ -1373,6 +1815,76 @@ mod tests {
     }
 
     #[test]
+    fn token_response_never_hands_back_or_stores_a_blank_access_token() {
+        let stored = OAuthCredentials {
+            access_token: Some("old-access".into()),
+            refresh_token: Some("old-refresh".into()),
+            id_token: Some("old-id".into()),
+            expires_at: Some(123),
+            project_id: Some("proj-1".into()),
+            ..Default::default()
+        };
+        // Blank/absent access is missing, and a malformed response
+        // mutates nothing: stored credentials survive for a retry.
+        for tokens in [
+            json!({"access_token": "  ", "refresh_token": "rotated", "expires_in": 3600}),
+            json!({"access_token": "", "refresh_token": "rotated"}),
+            json!({"refresh_token": "rotated"}),
+        ] {
+            let mut oauth = stored.clone();
+            let err = apply_token_response(&mut oauth, &tokens, 1_000).unwrap_err();
+            assert_eq!(err.status, 502);
+            assert_eq!(oauth, stored);
+        }
+        // Blank/absent refresh means no rotation: the stored refresh
+        // token is preserved, while a present blank id token clears.
+        for tokens in [
+            json!({"access_token": "new-access", "refresh_token": " \t", "id_token": " ", "expires_in": 3600}),
+            json!({"access_token": "new-access", "expires_in": 3600}),
+        ] {
+            let mut oauth = stored.clone();
+            apply_token_response(&mut oauth, &tokens, 1_000).unwrap();
+            assert_eq!(oauth.access_token.as_deref(), Some("new-access"));
+            assert_eq!(oauth.refresh_token.as_deref(), Some("old-refresh"));
+            assert_eq!(oauth.project_id.as_deref(), Some("proj-1"));
+            assert_eq!(oauth.expires_at, Some(1_000 + 3_600_000));
+        }
+        let mut oauth = stored.clone();
+        apply_token_response(
+            &mut oauth,
+            &json!({"access_token": "new-access", "refresh_token": " ", "id_token": " "}),
+            1_000,
+        )
+        .unwrap();
+        assert!(oauth.id_token.is_none(), "present blank id token clears");
+        // Non-blank rotated values replace verbatim, never trimmed;
+        // an absent id token preserves the stored one.
+        let mut oauth = stored.clone();
+        apply_token_response(
+            &mut oauth,
+            &json!({"access_token": " new-access ", "refresh_token": " rotated "}),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(oauth.access_token.as_deref(), Some(" new-access "));
+        assert_eq!(oauth.refresh_token.as_deref(), Some(" rotated "));
+        assert_eq!(oauth.id_token.as_deref(), Some("old-id"));
+        // Preserved-but-blank stored siblings clear, so the returned
+        // shape matches what update_oauth stores.
+        let mut oauth = OAuthCredentials {
+            refresh_token: Some("  ".into()),
+            id_token: Some("".into()),
+            project_id: Some("\t".into()),
+            ..Default::default()
+        };
+        apply_token_response(&mut oauth, &json!({"access_token": "new-access"}), 1_000)
+            .unwrap();
+        assert!(oauth.refresh_token.is_none());
+        assert!(oauth.id_token.is_none());
+        assert!(oauth.project_id.is_none());
+    }
+
+    #[test]
     fn pkce_challenge_matches_rfc7636_vector() {
         assert_eq!(
             pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
@@ -1392,8 +1904,10 @@ mod tests {
             audience: None,
             authorize_params: vec![
                 ("prompt".into(), "consent".into()),
-                // Core parameters cannot be overridden by metadata.
+                // Core parameters cannot be overridden by metadata,
+                // case variants included.
                 ("state".into(), "forged".into()),
+                ("Redirect_URI".into(), "https://evil.example.test/cb".into()),
             ],
         };
         let url = build_authorize_url(
@@ -1408,6 +1922,7 @@ mod tests {
         assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A20129%2Fv1%2Foauth%2Fcallback"));
         assert!(url.contains("state=state-1"));
         assert!(!url.contains("forged"));
+        assert!(!url.contains("evil.example.test"));
         assert!(url.contains("code_challenge=challenge-1&code_challenge_method=S256"));
         assert!(url.contains("scope=openid%20offline_access"));
         assert!(url.contains("prompt=consent"));
@@ -1417,8 +1932,26 @@ mod tests {
     fn authorize_and_redirect_urls_are_scheme_fenced() {
         assert!(validate_authorize_url("https://auth.example.test/authorize").is_ok());
         assert!(validate_authorize_url("http://127.0.0.1:8080/authorize").is_ok());
+        // IPv6 loopback: host_str is bracketed ("[::1]"), which must
+        // still count as loopback for both authorize and redirect.
+        assert!(validate_authorize_url("http://[::1]:8080/authorize").is_ok());
         assert!(validate_authorize_url("http://auth.example.test/authorize").is_err());
         assert!(validate_authorize_url("javascript:alert(1)").is_err());
+        // Non-core embedded query extras stay allowed; core flow
+        // parameters embedded in the URL (plain or percent-encoded)
+        // would duplicate the minted ones appended at start.
+        assert!(validate_authorize_url("https://auth.example.test/authorize?tenant=acme").is_ok());
+        for embedded in [
+            "https://auth.example.test/authorize?state=forged",
+            "https://auth.example.test/authorize?redirect_uri=https://evil.example.test/cb",
+            "https://auth.example.test/authorize?%73tate=forged",
+            "https://auth.example.test/authorize?code_challenge=forged",
+            "https://auth.example.test/authorize#fragment",
+            "https://user:pass@auth.example.test/authorize",
+            "https://",
+        ] {
+            assert!(validate_authorize_url(embedded).is_err(), "{embedded}");
+        }
 
         let mut oauth = OAuthCredentials::default();
         assert_eq!(
@@ -1431,9 +1964,31 @@ mod tests {
         oauth.provider_specific_data =
             Some(json!({"redirectUri": "https://gw.example.test/v1/oauth/callback"}));
         assert_eq!(
-            resolve_redirect_uri(&conn("custom", oauth), 20129).unwrap(),
+            resolve_redirect_uri(&conn("custom", oauth.clone()), 20129).unwrap(),
             "https://gw.example.test/v1/oauth/callback"
         );
+        oauth.provider_specific_data =
+            Some(json!({"redirectUri": "http://[::1]:20129/v1/oauth/callback"}));
+        assert_eq!(
+            resolve_redirect_uri(&conn("custom", oauth.clone()), 20129).unwrap(),
+            "http://[::1]:20129/v1/oauth/callback"
+        );
+        // Host-confusion spellings a browser would reinterpret: a
+        // stripped tab turns the first into evil.example.test, and
+        // userinfo/fragment never belong in a redirect URI.
+        for hostile in [
+            "https://gw.example.test\t@evil.example.test/cb",
+            "https://user:pass@gw.example.test/cb",
+            "https://gw.example.test/cb#fragment",
+            "http://127.0.0.1@evil.example.test/cb",
+            "https://",
+        ] {
+            oauth.provider_specific_data = Some(json!({"redirectUri": hostile}));
+            assert!(
+                resolve_redirect_uri(&conn("custom", oauth.clone()), 20129).is_err(),
+                "{hostile}"
+            );
+        }
     }
 
     #[test]
@@ -1451,6 +2006,90 @@ mod tests {
             token_expiry_ms(&json!({"expires_in": 999_999_999u64}), now),
             now + 30 * 24 * 3600 * 1000
         );
+        // A huge absolute expiry gets the same 30-day clamp as
+        // `expires_in`, in seconds, milliseconds, and string form.
+        for huge in [
+            json!({"expires_at": 9_999_999_999u64}),
+            json!({"expires_at": u64::MAX}),
+            json!({"expires_at": "9999999999999"}),
+        ] {
+            assert_eq!(
+                token_expiry_ms(&huge, now),
+                now + 30 * 24 * 3600 * 1000,
+                "{huge}"
+            );
+        }
+        // Negative `expires_in` is malformed in either spelling:
+        // default 1h, not instant expiry. Zero stays zero.
+        assert_eq!(
+            token_expiry_ms(&json!({"expires_in": -5}), now),
+            now + 3_600_000
+        );
+        assert_eq!(
+            token_expiry_ms(&json!({"expires_in": "-5"}), now),
+            now + 3_600_000
+        );
+        assert_eq!(token_expiry_ms(&json!({"expires_in": 0}), now), now);
         assert_eq!(token_expiry_ms(&json!({}), now), now + 3_600_000);
+    }
+
+    fn pending_flow(expires_at_ms: u64) -> PendingFlow {
+        PendingFlow {
+            connection_id: "c1".into(),
+            verifier: "verifier".into(),
+            redirect_uri: "http://127.0.0.1:20129/v1/oauth/callback".into(),
+            token_url: "https://idp.example.test/token".into(),
+            client_id: "client".into(),
+            client_secret: None,
+            basic_auth: false,
+            scope: None,
+            audience: None,
+            expires_at_ms,
+            operator_tier_at_start: false,
+        }
+    }
+
+    #[test]
+    fn take_live_flow_removes_expired_without_consuming() {
+        let runtime = OAuthRuntime::default();
+        runtime
+            .pending
+            .insert("expired".into(), pending_flow(now_ms().saturating_sub(1)));
+        runtime.pending.insert(
+            "expired-other".into(),
+            pending_flow(now_ms().saturating_sub(1)),
+        );
+        // A forged state costs one lookup: no prune scan, so the
+        // unrelated expired flow is left for the next mint/status.
+        assert!(!runtime.consume_sign_in_error("unknown"));
+        assert_eq!(runtime.pending.len(), 2);
+        // Expired: removed, not consumed, so no audit row is owed.
+        assert!(!runtime.consume_sign_in_error("expired"));
+        assert_eq!(runtime.pending.len(), 1);
+        assert!(!runtime.consume_sign_in_error("expired"));
+
+        runtime
+            .pending
+            .insert("live".into(), pending_flow(now_ms() + 60_000));
+        assert!(runtime.consume_sign_in_error("live"));
+        assert!(!runtime.consume_sign_in_error("live"));
+    }
+
+    #[test]
+    fn concurrent_consumers_of_one_state_have_exactly_one_winner() {
+        let runtime = std::sync::Arc::new(OAuthRuntime::default());
+        runtime
+            .pending
+            .insert("live".into(), pending_flow(now_ms() + 60_000));
+        let winners: usize = (0..8)
+            .map(|_| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || runtime.consume_sign_in_error("live"))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| usize::from(handle.join().unwrap()))
+            .sum();
+        assert_eq!(winners, 1);
     }
 }

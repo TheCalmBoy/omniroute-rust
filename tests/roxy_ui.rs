@@ -7,7 +7,7 @@ const TAURI_MAIN: &str = include_str!("../src-tauri/src/main.rs");
 
 #[test]
 fn service_worker_allowlists_dashboard_only() {
-    assert!(SW_JS.contains("omniroute-dashboard-v157"));
+    assert!(SW_JS.contains("omniroute-dashboard-v163"));
     assert!(SW_JS.contains("url.pathname === \"/dashboard\""));
     assert!(!SW_JS.contains("startsWith(\"/v1/\")"));
     assert!(SW_JS.contains("/dashboard/providers.json"));
@@ -44,7 +44,11 @@ fn tauri_spawn_forces_loopback_and_adopted_stop_latches() {
 #[test]
 fn allow_internal_checkbox_and_configured_label() {
     assert!(PROVIDERS_JS.contains("Allow internal address"));
-    assert!(PROVIDERS_JS.contains("body.allowInternal = true"));
+    assert!(PROVIDERS_JS.contains("if (f.allowInternal) body.allowInternal = true"));
+    // A donor/setup account's consent never spreads to a new account:
+    // blank-base copy takes base/models only, tick is explicit per account.
+    assert!(!PROVIDERS_JS.contains("donor.allowInternal"));
+    assert!(!PROVIDERS_JS.contains("donor.allow_internal"));
     assert!(PROVIDERS_JS.contains("label:'Configured'"));
     assert!(!PROVIDERS_JS.contains("label:'Connected'"));
 }

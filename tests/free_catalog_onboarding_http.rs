@@ -781,13 +781,17 @@ async fn admin_key_cannot_reonboard_over_internal_owned_connection() {
             false, None,
         )
         .unwrap();
+    // Literal public IP: the fixture means "public base URL", and a
+    // hostname would make that depend on the runner's DNS resolving
+    // it to a public address (fake-IP DNS answers 198.18.0.0/15,
+    // which the resolved-base guard classifies internal).
     let (status, body, _) = post(
         &client,
         &add_url,
         Some(&admin.key),
         json!({
             "apiKey": PROVIDER_KEY,
-            "baseUrl": "https://api.example.com/v1",
+            "baseUrl": "https://93.184.216.34/v1",
             "probe": false,
             "discover": false
         }),

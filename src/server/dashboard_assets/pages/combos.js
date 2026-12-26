@@ -51,7 +51,6 @@
   const stratLabel = (id) => { const key = savedStrategy(id);
     const f = STRATEGIES.find((x) => x[0] === key);
     return f ? f[1] : key; };
-  const stratDesc = (id) => { const f = STRATEGIES.find((x) => x[0] === canonicalStrategy(id)); return f ? f[2] : ''; };
 
   const ICON = (name, style) => `<span class="material-symbols-outlined" aria-hidden="true"${style ? ` style="${style}"` : ''}>${name}</span>`;
   const nf = (n) => (Number(n) || 0).toLocaleString('en-US');
@@ -380,8 +379,6 @@
       .cb-name-btn:hover { color: var(--color-primary); }
       .cb-card-sub { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
       .cb-switch-wrap { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; font-size: var(--fs-2); color: var(--color-text-muted); }
-      .cb-strategy-line { font-size: var(--fs-2); line-height: 1.5; color: var(--color-text-muted); }
-      .cb-strategy-line b { color: var(--color-text-main); font-weight: 600; }
       .cb-steps-preview { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
       .cb-steps-preview li { display: flex; align-items: center; gap: var(--sp-2); min-height: 28px; padding: 3px 0;
         border-bottom: 1px solid var(--table-cell-border); font-size: var(--fs-2); min-width: 0; }

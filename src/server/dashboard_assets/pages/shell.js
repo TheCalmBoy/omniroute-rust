@@ -196,7 +196,6 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
 .shell-pal-row .material-symbols-outlined { font-size: 17px; color: var(--color-text-muted); }
 .shell-pal-row[aria-selected="true"] .material-symbols-outlined { color: var(--color-primary); }
 .shell-pal-row b { font-weight: 550; }
-.shell-pal-row .shell-pal-sub { font-size: 11.5px; color: var(--color-text-muted); margin-top: 1px; }
 .shell-pal-row .shell-pal-sec { margin-left: auto; flex: 0 0 auto; font-size: 10.5px; color: var(--color-text-muted); letter-spacing: .04em; text-transform: uppercase; }
 .shell-pal-empty { padding: 22px 16px; text-align: center; color: var(--color-text-muted); font-size: 12.5px; }
 .shell-pal-foot {

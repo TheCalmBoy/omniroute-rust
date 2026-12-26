@@ -66,6 +66,12 @@ pub const MAX_SQLITE_BYTES: usize = 16 * 1024 * 1024 * 1024;
 /// a table past this is not a config database we should try to map.
 const MAX_ROWS: usize = 200_000;
 
+/// Cell cap for imported TEXT/BLOB values. Config and usage-metadata values
+/// are small; a cell past this is corrupt or not a config database, and
+/// copying it (or silently nulling it, dropping e.g. a credential) is worse
+/// than refusing the import, matching the row-cap refusals below.
+const MAX_CELL_BYTES: usize = 1_048_576;
+
 /// Skipped-entry list cap in the report; the counts stay exact.
 const MAX_SKIPS_LISTED: usize = 200;
 
@@ -765,6 +771,50 @@ fn table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
     .is_ok()
 }
 
+/// One SQLite cell as JSON. Oversize TEXT/BLOB cells refuse the whole
+/// import (fail closed, like the row caps): materialising them risks OOM
+/// on a hostile file, and nulling them would silently drop whatever the
+/// cell carried. The error names table/column/size only, never content —
+/// the column may hold a credential.
+#[allow(clippy::result_large_err)]
+fn cell_value(
+    table: &str,
+    column: &str,
+    cell: Result<rusqlite::types::ValueRef<'_>, rusqlite::Error>,
+) -> Result<Value, ImportError> {
+    let oversize = |len: usize| {
+        ImportError::bad(format!(
+            "table {table} column {} has a {len}-byte cell (cap {MAX_CELL_BYTES}); \
+             refusing to import a database with oversize cells",
+            crate::sanitize_log_field(column)
+        ))
+    };
+    match cell {
+        Ok(rusqlite::types::ValueRef::Null) => Ok(Value::Null),
+        Ok(rusqlite::types::ValueRef::Integer(n)) => Ok(json!(n)),
+        Ok(rusqlite::types::ValueRef::Real(f)) => {
+            Ok(serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number))
+        }
+        Ok(rusqlite::types::ValueRef::Text(t)) => {
+            if t.len() > MAX_CELL_BYTES {
+                Err(oversize(t.len()))
+            } else {
+                Ok(Value::String(String::from_utf8_lossy(t).into_owned()))
+            }
+        }
+        Ok(rusqlite::types::ValueRef::Blob(b)) => {
+            if b.len() > MAX_CELL_BYTES {
+                Err(oversize(b.len()))
+            } else {
+                Ok(Value::String(String::from_utf8_lossy(b).into_owned()))
+            }
+        }
+        Err(e) => Err(ImportError::bad(format!(
+            "could not read table {table}: {e}"
+        ))),
+    }
+}
+
 /// All rows of `table` as JSON objects keyed by column name, or `None` when
 /// the table is absent (older/newer TS schema). Column sets vary across TS
 /// versions, so mapping below reads by alias lists rather than fixed DDL.
@@ -791,26 +841,7 @@ fn table_rows(conn: &rusqlite::Connection, table: &str) -> Result<Option<Vec<Row
         }
         let mut map = Map::new();
         for (idx, column) in columns.iter().enumerate() {
-            let value = match row.get_ref(idx) {
-                Ok(rusqlite::types::ValueRef::Null) => Value::Null,
-                Ok(rusqlite::types::ValueRef::Integer(n)) => json!(n),
-                Ok(rusqlite::types::ValueRef::Real(f)) => {
-                    serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
-                }
-                Ok(rusqlite::types::ValueRef::Text(t)) => {
-                    Value::String(String::from_utf8_lossy(t).into_owned())
-                }
-                Ok(rusqlite::types::ValueRef::Blob(b)) => {
-                    // Never materialise a giant blob (a 40MB call-log
-                    // body) as a lossy string: config values are small.
-                    if b.len() > 1_048_576 {
-                        Value::Null
-                    } else {
-                        Value::String(String::from_utf8_lossy(b).into_owned())
-                    }
-                }
-                Err(_) => Value::Null,
-            };
+            let value = cell_value(table, column, row.get_ref(idx))?;
             map.insert(column.clone(), value);
         }
         rows.push(map);
@@ -2288,26 +2319,7 @@ fn map_usage(
     {
         let mut row = Map::new();
         for (idx, column) in selected.iter().enumerate() {
-            let value = match raw.get_ref(idx) {
-                Ok(rusqlite::types::ValueRef::Null) => Value::Null,
-                Ok(rusqlite::types::ValueRef::Integer(n)) => json!(n),
-                Ok(rusqlite::types::ValueRef::Real(f)) => {
-                    serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
-                }
-                Ok(rusqlite::types::ValueRef::Text(t)) => {
-                    Value::String(String::from_utf8_lossy(t).into_owned())
-                }
-                Ok(rusqlite::types::ValueRef::Blob(b)) => {
-                    // Never materialise a giant blob (a 40MB call-log
-                    // body) as a lossy string: config values are small.
-                    if b.len() > 1_048_576 {
-                        Value::Null
-                    } else {
-                        Value::String(String::from_utf8_lossy(b).into_owned())
-                    }
-                }
-                Err(_) => Value::Null,
-            };
+            let value = cell_value(table, column, raw.get_ref(idx))?;
             row.insert(column.to_string(), value);
         }
         let id_label = row_str(&row, &["id"])
@@ -3372,7 +3384,7 @@ fn read_doc<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
     name: &str,
 ) -> Result<Option<T>, ImportError> {
-    let text = match std::fs::read_to_string(data_dir.join(name)) {
+    let text = match crate::read_regular_file_to_string(&data_dir.join(name)) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -4529,7 +4541,8 @@ fn import_from_conn(
     // whatever is already there in merge mode.
     if !mapped.compression_patch.is_empty() {
         let existing = if mode == ImportMode::Merge {
-            let text = std::fs::read_to_string(data_dir.join("omniroute.toml")).unwrap_or_default();
+            let text = crate::read_regular_file_to_string(&data_dir.join("omniroute.toml"))
+                .unwrap_or_default();
             let root: Option<toml::Value> = toml::from_str(&text).ok();
             let table = root
                 .as_ref()
@@ -4952,6 +4965,80 @@ mod sqlite_import_tests {
         let err =
             import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, true, false).unwrap_err();
         assert!(err.message.contains("no OmniRoute tables"));
+    }
+
+    #[test]
+    fn oversize_text_and_blob_cells_refuse_instead_of_nulling() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE provider_connections (id TEXT, api_key TEXT);")
+            .unwrap();
+        let huge = "x".repeat(MAX_CELL_BYTES + 1);
+        conn.execute(
+            "INSERT INTO provider_connections VALUES ('c1', ?1)",
+            rusqlite::params![huge],
+        )
+        .unwrap();
+        let err = table_rows(&conn, "provider_connections").unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(
+            err.message.contains("provider_connections"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("api_key"), "{}", err.message);
+        assert!(err.message.contains("oversize"), "{}", err.message);
+        assert!(
+            !err.message.contains("xxxx"),
+            "cell content leaked: {}",
+            err.message
+        );
+
+        conn.execute("DELETE FROM provider_connections", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO provider_connections VALUES ('c1', ?1)",
+            rusqlite::params![vec![b'x'; MAX_CELL_BYTES + 1]],
+        )
+        .unwrap();
+        let err = table_rows(&conn, "provider_connections").unwrap_err();
+        assert!(err.message.contains("oversize"), "{}", err.message);
+
+        // Exactly at the cap still imports.
+        conn.execute("DELETE FROM provider_connections", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO provider_connections VALUES ('c1', ?1)",
+            rusqlite::params!["x".repeat(MAX_CELL_BYTES)],
+        )
+        .unwrap();
+        let rows = table_rows(&conn, "provider_connections").unwrap().unwrap();
+        assert_eq!(
+            rows[0].get("api_key").and_then(Value::as_str).map(str::len),
+            Some(MAX_CELL_BYTES)
+        );
+    }
+
+    #[test]
+    fn oversize_usage_text_cell_refuses_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_history (id INTEGER PRIMARY KEY, provider TEXT, timestamp TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_history VALUES (1, ?1, '2026-01-01T00:00:00Z')",
+            rusqlite::params!["x".repeat(MAX_CELL_BYTES + 1)],
+        )
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&path).unwrap();
+        let err =
+            import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, true, false).unwrap_err();
+        assert!(err.message.contains("usage_history"), "{}", err.message);
+        assert!(err.message.contains("provider"), "{}", err.message);
+        assert!(err.message.contains("oversize"), "{}", err.message);
     }
 
     #[test]

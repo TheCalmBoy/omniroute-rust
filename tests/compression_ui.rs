@@ -63,3 +63,28 @@ fn built_in_sample_is_generic() {
     assert!(!APP_JS.contains("The dashboard feels slow"));
     assert!(APP_JS.contains("three-day trip to the coast"));
 }
+
+#[test]
+fn preset_names_the_gateway_rejects_never_poison_migration_or_save() {
+    // cleanPresets must drop built-in-named legacy presets like
+    // other gateway-rejected entries (local copy kept for
+    // recovery), or the one migration PATCH fails forever. The
+    // custom-preset save check must reject control/bidi names
+    // with a clear message instead of a generic gateway failure;
+    // the migration-side ranges are pinned in dashboard.rs.
+    for needle in [
+        "['off', 'safe', 'balanced', 'strong', 'max'].includes(name.toLowerCase())",
+        "Preset names must not contain control characters — pick another",
+    ] {
+        assert!(APP_JS.contains(needle), "app.js missing {needle}");
+    }
+    // The save-side check uses the same ranges as cleanPresets:
+    // both occurrences of the character class must be present.
+    assert_eq!(
+        APP_JS
+            .matches(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]")
+            .count(),
+        2,
+        "control/bidi preset-name check must exist in cleanPresets and in the save handler"
+    );
+}
