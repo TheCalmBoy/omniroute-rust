@@ -1,0 +1,175 @@
+name: Heavy nightly (suspect-only)
+
+# Slow checks that do not belong on PRs. Output is
+# candidate/suspect only, never confirmed findings, and
+# artifacts on this public repo are public: short retention,
+# no secrets in these jobs. Scheduled runs execute the
+# default branch's workflow, so jobs check out catchup/main
+# explicitly; until this file reaches main, schedule is
+# unproven and dispatch is the real trigger.
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Which heavy suite"
+        required: true
+        type: choice
+        options: [all, mutants-diff, coverage, features]
+  schedule:
+    # 01:17 UTC = 04:47 Tehran, away from PR hours.
+    - cron: "17 1 * * 2"
+
+concurrency:
+  group: heavy-nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  features:
+    name: Feature matrix check
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'features'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", "secret-detector"]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'catchup/main' || '' }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-dev
+          save-if: false
+      - name: Check feature combination
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          if [[ -n "$FEATURES" ]]; then
+            cargo check --locked --all-targets --features "$FEATURES"
+          else
+            cargo check --locked --all-targets
+          fi
+
+  coverage:
+    name: Coverage (llvm-cov, suspect-only)
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'coverage'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LLVM_COV_VERSION: "0.9.4"
+      LLVM_COV_SHA256: "d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482"
+    steps:
+      - name: Install pinned cargo-llvm-cov
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "$RUNNER_TEMP/llvm-cov.tar.gz" \
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${LLVM_COV_SHA256}  $RUNNER_TEMP/llvm-cov.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/llvm-cov.tar.gz" -C "$RUNNER_TEMP/tools"
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'catchup/main' || '' }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Instrumented build gets its own cache entry.
+          shared-key: linux-coverage
+          save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
+      - name: Run coverage
+        run: |
+          "$RUNNER_TEMP/tools/cargo-llvm-cov" llvm-cov --locked \
+            --lcov --output-path lcov.info || true
+          test -s lcov.info
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          retention-days: 7
+          if-no-files-found: warn
+
+  mutants:
+    name: Mutants shard ${{ matrix.shard }}/8 (suspect-only)
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'mutants-diff'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      MUTANTS_VERSION: "27.1.0"
+      MUTANTS_SHA256: "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e"
+    steps:
+      - name: Install pinned cargo-mutants
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "$RUNNER_TEMP/mutants.tar.gz" \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v${MUTANTS_VERSION}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${MUTANTS_SHA256}  $RUNNER_TEMP/mutants.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/mutants.tar.gz" -C "$RUNNER_TEMP/tools"
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'catchup/main' || '' }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-dev
+          save-if: false
+      # Diff-scoped on dispatch (last commit), full shard on
+      # schedule. Missed mutants are suspects for triage, not
+      # a merge gate; exit code is recorded, not enforced.
+      - name: Run mutants shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set +e
+          if [[ "$EVENT" == "schedule" ]]; then
+            "$RUNNER_TEMP/tools/cargo-mutants" mutants --no-shuffle \
+              --shard "${SHARD}/8" --baseline=skip --timeout 300 \
+              --in-place -j 2 2>&1 | tee mutants.log
+          else
+            git diff HEAD^..HEAD > /tmp/pr.diff
+            "$RUNNER_TEMP/tools/cargo-mutants" mutants --no-shuffle \
+              --shard "${SHARD}/8" --baseline=skip --timeout 300 \
+              --in-place -j 2 --in-diff /tmp/pr.diff 2>&1 | tee mutants.log
+          fi
+          echo "mutants exit: ${PIPESTATUS[0]}" | tee -a mutants.log
+          test -s mutants.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: |
+            mutants.log
+            mutants.out/
+          retention-days: 7
+          if-no-files-found: warn

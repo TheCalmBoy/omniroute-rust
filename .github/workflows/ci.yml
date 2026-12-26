@@ -248,7 +248,7 @@ jobs:
             grep -hE 'FAIL|failed' shard-logs/*.log | head -50 || true
             exit 1
           }
-          ran="$(sed -e 's/\x1b\[[0-9;]*m//g' shard-logs/*.log | grep -hoE '[0-9]+ tests run' | grep -oE '^[0-9]+' | awk '{s+=$1} END {print s+0}')"
+          ran="$(sed -e 's/\x1b\[[0-9;]*m//g' shard-logs/*.log | grep -hoE '[0-9]+ tests run' | grep -oE '^[0-9]+' | awk '{s+=$1} END {print s+0}' || true)"
           echo "tests run across shards: $ran (archive total: $TEST_TOTAL)"
           [[ "$ran" == "$TEST_TOTAL" ]] || {
             echo "::error title=Test count mismatch::ran $ran of $TEST_TOTAL archived tests"
